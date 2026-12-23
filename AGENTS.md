@@ -1,7 +1,7 @@
 # Agent notes
 
-Read [`docs/CODEBASE.md`](docs/CODEBASE.md) first — it is the maintained map of
-this codebase (crates, public APIs, conventions, commands, roadmap).
+Read [`HANDOFF.md`](HANDOFF.md) (state + todos) and [`docs/CODEBASE.md`](docs/CODEBASE.md)
+(the maintained map: crates, public APIs, conventions, commands) first.
 
 Rules for changes:
 

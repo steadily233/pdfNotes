@@ -1,0 +1,97 @@
+# Handoff — pdfnotes
+
+> Read this first when picking up work. It is the "what exists, what is the state, what is next" summary.
+> The detailed code map lives in [`docs/CODEBASE.md`](docs/CODEBASE.md) — read that before touching code.
+
+## Project in one paragraph
+
+`pdfnotes` is a lightweight GoodNotes-style PDF annotation app written in Rust, targeting Android and iOS.
+Hard constraints: **PDF is the only file format** (annotations live in a separate layer *inside* the PDF, no
+sidecar files, no database), Rust core with thin native UI shells, pure Rust / no `unsafe` (must build on
+macOS, Linux, Windows, Android, iOS — the developer only has a Mac, so everything is testable headlessly on
+macOS), and a deliberately minimal feature set. Current state: a **desktop preview GUI** (eframe/egui) with
+working ink tools, plus a headless PNG preview CLI. Nothing is persisted yet.
+
+## Repo
+
+- Location: `pdfnotes` (git repo, 7 commits, latest `9cc24cf`)
+- Toolchain: rustc/cargo 1.94.0 (macOS arm64). `eframe` is pinned to `0.33` (0.34+ needs rustc 1.95 / new API).
+- Verification: `cargo test --workspace` → **150 tests**; `cargo clippy --workspace --all-targets` clean;
+  `cargo fmt --all` clean.
+- Start the app: `cargo run -p pdfnotes-desktop -- path/to/file.pdf` (release: `cargo build --release -p pdfnotes-desktop`,
+  binary `target/release/pdfnotes-desktop`; another multi-page PDF for testing:
+  `/path/to/sample.pdf`).
+
+## Crates & apps
+
+| Path | What it is | Deps | Tests |
+|---|---|---|---|
+| `crates/pdfnotes-core` | Value types: `PageSize`, `RenderSpec` (dpi 18–600, `pixel_size` truncates, max 16 384 px side / 32M px), `PixelSize`, `RenderedPage` (straight RGBA8), `Error`/`Result` | thiserror | 14 |
+| `crates/pdfnotes-render` | `PdfDocument::open(Vec<u8>)`, `page_count()`, `page_size(i0)`, `render_page(i0, RenderSpec) -> RenderedPage`; wraps **hayro 0.10** (pure-Rust CPU PDF rasterizer, white bg, alpha 255, Send+Sync, each render uses own cache) | hayro | 12 |
+| `crates/pdfnotes-testkit` | Dev-only fixture builder: `PdfBuilder::new().page(PageSpec::with_content(w,h,stream).rotate(Rotation::..)).build()` | – | 5 |
+| `crates/pdfnotes-preview` | Headless CLI `pdfnotes-preview info <pdf>` / `render <pdf> (--page N \| --all) [--dpi] [--out]` + PNG encode/decode (`png_encode::{encode_png, decode_png, write_png}`) + `ops::*` (1-based pages) | core, render, clap, png | 27 |
+| `crates/pdfnotes-viewer` | Headless view-model **v2 continuous vertical scrolling**: `ViewerState::new(Vec<PageSize>)`, pages stacked with `PAGE_GAP_PT=12`, `set_viewport_size`, `zoom()` (FitWidth = viewport width / widest page, or Manual 0.1–8), `scroll_by_px/scroll_pt`, `pan_x/pan_x_by`, `zoom_by/zoom_in/zoom_out/set_zoom/fit_width` (anchor = viewport centre), `goto_page/next_page/prev_page/current_page/visible_pages`, `page_rect(i)->(x,y,w,h)`, `page_at(x,y)->Option<(page,(px,py))>`, `page_to_screen/screen_to_page`. Render policy: `RenderKey{page, spec}`, `dpi_for_zoom(zoom, ppp)` (=zoom·ppp·72, clamped, ceil to `DPI_STEP=4`), `render_spec_for`, `needs_rerender` (page change or >5 % dpi) | core | 33 |
+| `crates/pdfnotes-ink` | Ink model + tool state machine (no GUI deps). `InkPoint{x,y}` (page pts, **top-left origin, y down**), geometry helpers. `Stroke{id, page, style, points, pressures}`, `StrokeStyle::{PEN (2.2 pt), HIGHLIGHTER (12 pt, alpha 120)}`, `StrokeSize::{Small, Medium, Large}` (0.6/1.0/1.8), `StrokeStyle::pen(size)/highlighter(size)`. `smoothing`: `Stabilizer` (exp. filter, default 0.5, max 0.9), `smooth_stroke`/`smooth_scalars` (3 Chaikin passes). `outline`: `pressures_for_stroke` (speed→pressure), `stroke_outline(&Stroke)->Outline{vertices,triangles}` (variable-width ribbon, round caps, taper). `InkCanvas` + `Tool{Pen,Highlighter,Eraser,Lasso}`: `pointer_down/move/up(point, PageSize)`, `cancel`, `undo/redo` (whole-canvas snapshots, `MAX_UNDO=100`), `delete_selection/clear_selection`, `set_tool/set_page/set_size/set_stabilizer_strength`, `strokes()/strokes_on_page(page)/selection()/active_stroke()/lasso_path()`, `can_undo/can_redo`. Object eraser (radius 8 pt + width/2, one gesture = one undo), lasso polygon (>=3 pts, inside or crossing; drag selected stroke to move, clamped; delete). On commit: last raw pointer point appended, pressures simulated+smoothed, points Chaikin-smoothed; live preview shows stabilized samples without pressures (outline simulates). | core | 59 |
+| `apps/pdfnotes-desktop` | eframe 0.33 GUI (`pdfnotes-desktop [file.pdf]`): light GoodNotes-like canvas (`theme.rs`), pages with shadow, **floating rounded toolbar at top centre** (`egui::Area`, `theme::toolbar_frame`), vector icons painted with the painter (`icons.rs`: Open, Pen, Marker, Eraser, Lasso, SizeDot(S/M/L), Undo/Redo corner arrows, Trash, Prev/Next, Minus, Plus, FitWidth, text button 100 %). `RenderWorker` thread renders one `RenderKey` per request; `PreviewApp` keeps `HashMap<page, PageTexture{key, texture}>` for visible pages (current page first, one request in flight, failed key not retried), ink painted as filled mesh per visible page, selection boxes + lasso preview. Input: press on page (`state.page_at`) → `ink.set_page` + ink gesture, else pan/scroll drag; wheel scrolls, pinch/ctrl+scroll zooms; `page_to_screen` via page rect. Shortcuts: P/H/E/L tools, Del/Backspace delete selection, Esc cancel, Cmd/Ctrl+Z undo, Shift+Cmd/Ctrl+Z redo, ←/→/PgUp/PgDn page, Home/End, ↑/↓ scroll, +/− zoom, 0 fit width, 1 100 %, Cmd/Ctrl+O open, Cmd/Ctrl+Q quit; drag&drop PDF opens; failed opens show error pill. | core, render, viewer, ink, eframe 0.33, rfd 0.18 | (compile only) |
+
+Total: 150 tests. Tests live in `crates/*/tests/*.rs` (public API only).
+
+## What was done, in order (git log)
+
+1. `ab05e3b` — M0 preview milestone: workspace, core types, hayro render backend, preview CLI, testkit, docs.
+2. `1562a7b` — docs fix.
+3. `0818d82` — desktop preview GUI (`eframe`/`egui`) + headless `pdfnotes-viewer` view-model (zoom/pan/navigation/render policy), worker thread.
+4. `cad304e` — ink tools: `pdfnotes-ink` crate, pen, highlighter, object eraser, lasso (select/move/delete), undo/redo, toolbar buttons + shortcuts, selection boxes/lasso preview.
+5. `37d7ea6` — stroke smoothing (Chaikin), stabilizer (input filter), 3 stroke sizes, viewer v2: continuous vertical scrolling of all pages, per-page texture cache in the app.
+6. `7d34741` — UI restyle: light GoodNotes-like theme, floating pill toolbar, minimal vector icons, page shadows, floating error pill.
+7. `9cc24cf` — toolbar moved to **top**, undo/redo icons redrawn as corner arrows, natural ink rendering (variable-width ribbon outline with round caps + speed-simulated pressure + heavier smoothing + stroke ends at raw pointer position).
+
+Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
+
+## Known limitations / gotchas
+
+- **Ink is in memory only** — closing the app loses annotations. No PDF persistence yet (this is M1 below).
+- Desktop only shows the canvas; no real stylus pressure (simulated from speed); highlighter uses plain alpha blending (no multiply); no eraser partial-stroke mode; no colours beyond defaults; stabilizer strength fixed at 0.5.
+- Viewer: fit-width based on widest page; zoom anchored at viewport centre (not cursor); no horizontal scrollbar (pan via scroll/drag/`pan_x`).
+- Encrypted PDFs → `InvalidPdf`. Sub-pixel pages (<1 px) rejected by `RenderSpec::pixel_size`.
+- Mobile toolchains are **not installed** on this machine (no Android SDK/NDK, no Xcode, no `aarch64-apple-ios` / `*-linux-android` rust targets, no UniFFI bindings or mobile app projects). Only the headless/desktop code can be built and tested here.
+- `eframe` pinned to 0.33 (rustc 1.94; 0.34+ requires 1.95 and has a different `App`/panel API).
+- Conventions: TDD (test first, in `crates/*/tests/`), `unsafe_code = "forbid"`, `missing_docs = "warn"`, errors via `pdfnotes_core::Error`, no `unwrap` in `src/`, update `docs/CODEBASE.md` when adding crates/changing APIs.
+
+## TODOs
+
+### Next up (in order)
+- [ ] **M1 — PDF write path** (new crate `pdfnotes-pdf`, likely `lopdf`): serialize `pdfnotes-ink::Stroke` (flip y: `y_pdf = height_pt - y`) into native `/Ink` annotations + `/AP` appearance streams, private stroke data in `/PieceInfo`, `/OC` layer, incremental save (append + `/Prev` XRef), compacting rewrite; read back on open (replace `InkCanvas` content with strokes from the file). Roundtrip tests + interop (Preview/Acrobat/Chrome). Deserialize back into `InkCanvas`.
+- [ ] Persist ink end-to-end in the desktop app (save on gesture end / open reloads annotations; "Autosave" to the same PDF, no sidecar).
+- [ ] **Colours & presets**: pen colour picker (small palette), highlighter colour, per-stroke colour persisted in `StrokeStyle` (already there); optional stabilizer strength slider.
+
+### Viewer / UX polish
+- [ ] Zoom anchored at the cursor position instead of the viewport centre (pdf.js-like).
+- [ ] Horizontal scrollbar / scroll wheel with shift for `pan_x`; optional per-page FitWidth for mixed page sizes.
+- [ ] Page thumbnails / page number overlay; "scroll to page N" input; keyboard page jump dialog.
+- [ ] Empty-state polish and better loading placeholder (render preview while loading).
+
+### Ink quality
+- [ ] Real stylus pressure/velocity input (Apple Pencil / `MotionEvent` pressure) feeding `Stroke.pressures`; palm rejection; prediction (`coalescedTouches` / `predictedTouches`).
+- [ ] Excalidraw-like stroke refinement tweaks: optional roughness (2 passes), highlighter multiply blending, pressure taper tuning, `StrokeStyle` per-tool defaults (colour palette × size).
+- [ ] Partial-stroke eraser mode (split strokes), lasso scale/rotate handles, multi-select via freehand polygon already exists.
+
+### Mobile / distribution (needs toolchains)
+- [ ] `notes-ffi` crate (UniFFI) exposing `PdfDocument`, `ViewerState`, `InkCanvas`, open/save.
+- [ ] Android app (Kotlin/Compose shell, SAF import, `MotionEvent` input, Vulkan/GLES canvas via wgpu or egui) with `cargo-ndk`; iOS app (SwiftUI shell, PencilKit/Core Graphics capture, Metal) with Xcode + `aarch64-apple-ios`/`aarch64-apple-ios-sim` targets.
+- [ ] CI matrix / release packaging, large-PDF performance pass, fuzzing of the PDF parser, golden-image tests.
+
+### Docs / repo hygiene
+- [ ] Keep `docs/CODEBASE.md`, `README.md`, `HANDOFF.md` updated on each milestone; refresh test counts.
+- [ ] Add screenshots of the desktop GUI to README once a way to capture the window (screen-recording permission) is available.
+
+## Quick commands
+
+```sh
+cd pdfnotes
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo run -p pdfnotes-desktop -- "path/to/file.pdf"
+cargo run -p pdfnotes-preview -- info "path/to/file.pdf"
+cargo run -p pdfnotes-preview -- render "path/to/file.pdf" --page 1 --dpi 144 --out page1.png
+```
