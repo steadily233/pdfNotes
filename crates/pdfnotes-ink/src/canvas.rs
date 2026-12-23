@@ -90,6 +90,9 @@ pub struct InkCanvas {
     gesture_snapshot: Option<Vec<Stroke>>,
     undo: Vec<Vec<Stroke>>,
     redo: Vec<Vec<Stroke>>,
+    /// Monotonic counter bumped on every change to the stroke list; lets
+    /// callers (autosave) detect edits cheaply.
+    revision: u64,
 }
 
 impl InkCanvas {
@@ -107,6 +110,7 @@ impl InkCanvas {
             gesture_snapshot: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            revision: 0,
         }
     }
 
@@ -143,6 +147,14 @@ impl InkCanvas {
         // stroke starts fresh.
         stabilizer.reset();
         self.stabilizer = stabilizer;
+    }
+
+    /// Monotonic revision counter, incremented whenever the stroke list
+    /// changes (stroke committed, moved, erased, deleted, undo/redo,
+    /// [`InkCanvas::replace_strokes`]). Selection, tool or page changes do not
+    /// bump it.
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// All strokes of all pages, in creation order.
@@ -355,6 +367,7 @@ impl InkCanvas {
                 stroke.pressures = smooth_scalars(&pressures);
                 stroke.points = smooth_stroke(&stroke.points);
                 self.strokes.push(stroke);
+                self.revision += 1;
             }
             Interaction::Lasso { points } => {
                 self.apply_lasso_selection(&points);
@@ -397,6 +410,7 @@ impl InkCanvas {
         let selection = std::mem::take(&mut self.selection);
         self.strokes
             .retain(|stroke| !selection.contains(&stroke.id));
+        self.revision += 1;
         true
     }
 
@@ -414,6 +428,7 @@ impl InkCanvas {
         let current = std::mem::replace(&mut self.strokes, previous);
         self.redo.push(current);
         self.selection.clear();
+        self.revision += 1;
         true
     }
 
@@ -426,6 +441,7 @@ impl InkCanvas {
         let current = std::mem::replace(&mut self.strokes, next);
         self.undo.push(current);
         self.selection.clear();
+        self.revision += 1;
         true
     }
 
@@ -496,9 +512,12 @@ impl InkCanvas {
             }
         }
 
-        if any_change && !*changed {
-            *changed = true;
-            self.record_undo();
+        if any_change {
+            self.revision += 1;
+            if !*changed {
+                *changed = true;
+                self.record_undo();
+            }
         }
     }
 
@@ -513,6 +532,7 @@ impl InkCanvas {
             !hit
         });
         if removed {
+            self.revision += 1;
             self.record_undo();
             self.selection
                 .retain(|id| self.strokes.iter().any(|stroke| stroke.id == *id));

@@ -754,3 +754,47 @@ fn replace_strokes_drops_the_active_gesture_and_selection() {
     assert!(canvas.selection().is_empty());
     assert!(canvas.strokes().is_empty());
 }
+
+#[test]
+fn revision_tracks_document_mutations_but_not_gestures_that_change_nothing() {
+    let mut canvas = InkCanvas::new(0);
+    let initial = canvas.revision();
+    assert_eq!(initial, 0);
+
+    // Merely moving the pointer or cancelling does not change the document.
+    canvas.pointer_down(p(10.0, 10.0), page());
+    canvas.pointer_move(p(30.0, 20.0), page());
+    canvas.cancel();
+    assert_eq!(canvas.revision(), initial);
+
+    // Committing a stroke does.
+    canvas.pointer_down(p(10.0, 10.0), page());
+    canvas.pointer_move(p(40.0, 20.0), page());
+    canvas.pointer_up();
+    let after_stroke = canvas.revision();
+    assert!(after_stroke > initial);
+
+    // Undo and redo change the document too.
+    canvas.undo();
+    assert!(canvas.revision() > after_stroke);
+    let after_undo = canvas.revision();
+    canvas.redo();
+    assert!(canvas.revision() > after_undo);
+    let after_redo = canvas.revision();
+
+    // Selecting (a view-only operation) does not.
+    canvas.set_tool(Tool::Lasso);
+    canvas.pointer_down(p(0.0, 0.0), page());
+    canvas.pointer_move(p(50.0, 0.0), page());
+    canvas.pointer_move(p(50.0, 50.0), page());
+    canvas.pointer_move(p(0.0, 50.0), page());
+    canvas.pointer_up();
+    assert!(!canvas.selection().is_empty());
+    assert_eq!(canvas.revision(), after_redo);
+
+    // Erasing a stroke changes it.
+    canvas.set_tool(Tool::Eraser);
+    canvas.pointer_down(p(20.0, 15.0), page());
+    canvas.pointer_up();
+    assert!(canvas.revision() > after_redo);
+}

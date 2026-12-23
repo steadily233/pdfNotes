@@ -2717,7 +2717,9 @@ dependencies = [
  "eframe",
  "pdfnotes-core",
  "pdfnotes-ink",
+ "pdfnotes-pdf",
  "pdfnotes-render",
+ "pdfnotes-session",
  "pdfnotes-viewer",
  "rfd",
 ]
@@ -2759,6 +2761,18 @@ dependencies = [
  "hayro",
  "pdfnotes-core",
  "pdfnotes-testkit",
+]
+
+[[package]]
+name = "pdfnotes-session"
+version = "0.1.0"
+dependencies = [
+ "pdfnotes-core",
+ "pdfnotes-ink",
+ "pdfnotes-pdf",
+ "pdfnotes-render",
+ "pdfnotes-testkit",
+ "tempfile",
 ]
 
 [[package]]

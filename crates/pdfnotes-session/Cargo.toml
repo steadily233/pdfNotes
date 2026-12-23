@@ -1,0 +1,20 @@
+[package]
+name = "pdfnotes-session"
+description = "Headless document session: opens a PDF with its ink annotations, tracks edits, autosaves back into the same PDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfnotes-core.workspace = true
+pdfnotes-render.workspace = true
+pdfnotes-ink.workspace = true
+pdfnotes-pdf.workspace = true
+
+[dev-dependencies]
+pdfnotes-testkit.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

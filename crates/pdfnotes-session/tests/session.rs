@@ -1,0 +1,257 @@
+//! Behavioural tests for the document session: open a PDF, draw ink on it,
+//! save the ink back into the same file (no sidecar), reopen and verify.
+
+use pdfnotes_core::{PageSize, RenderSpec};
+use pdfnotes_ink::{InkPoint, Stroke, StrokeStyle, Tool};
+use pdfnotes_session::Session;
+use pdfnotes_testkit::{PageSpec, PdfBuilder};
+
+fn blank_doc() -> Vec<u8> {
+    PdfBuilder::new()
+        .page(PageSpec::blank(595.0, 842.0))
+        .page(PageSpec::blank(595.0, 842.0))
+        .build()
+}
+
+fn page_size() -> PageSize {
+    PageSize::new(595.0, 842.0).unwrap()
+}
+
+fn draw(canvas: &mut pdfnotes_ink::InkCanvas) {
+    canvas.set_tool(Tool::Pen);
+    canvas.pointer_down(InkPoint::new(100.0, 100.0), page_size());
+    canvas.pointer_move(InkPoint::new(150.0, 130.0), page_size());
+    canvas.pointer_move(InkPoint::new(200.0, 110.0), page_size());
+    canvas.pointer_up();
+}
+
+#[test]
+fn opening_a_plain_pdf_yields_a_clean_empty_session() {
+    let session = Session::open(blank_doc()).unwrap();
+    assert_eq!(session.page_count(), 2);
+    assert_eq!(session.pdf().page_count(), 2);
+    assert!(session.ink().strokes().is_empty());
+    assert!(!session.is_dirty());
+}
+
+#[test]
+fn opening_invalid_bytes_fails() {
+    assert!(Session::open(b"not a pdf at all".to_vec()).is_err());
+}
+
+#[test]
+fn drawing_marks_the_session_dirty() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    assert!(session.is_dirty());
+}
+
+#[test]
+fn saving_writes_the_ink_into_the_pdf_and_clears_the_dirty_flag() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    let bytes = session.save().unwrap();
+    assert!(!session.is_dirty());
+    assert!(!session.ink().strokes().is_empty());
+
+    let reopened = Session::open(bytes).unwrap();
+    assert_eq!(
+        reopened.ink().strokes().len(),
+        session.ink().strokes().len()
+    );
+    assert_eq!(
+        reopened.ink().strokes()[0].points,
+        session.ink().strokes()[0].points
+    );
+    assert!(!reopened.is_dirty());
+}
+
+#[test]
+fn saving_an_unchanged_session_is_a_no_op() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    let before = session.current_bytes().to_vec();
+    assert!(session.save().unwrap().is_empty());
+    assert_eq!(session.current_bytes(), before.as_slice());
+}
+
+#[test]
+fn save_updates_the_session_bytes_for_further_saves() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    let first = session.save().unwrap();
+    assert_eq!(session.current_bytes(), first.as_slice());
+
+    // Draw a second stroke and save again: the second save must contain both.
+    {
+        let canvas = session.ink_mut();
+        canvas.set_page(1);
+        canvas.pointer_down(InkPoint::new(50.0, 50.0), page_size());
+        canvas.pointer_move(InkPoint::new(90.0, 70.0), page_size());
+        canvas.pointer_up();
+    }
+    session.sync(1_000);
+    let second_bytes = session.save().unwrap();
+    let reopened = Session::open(second_bytes).unwrap();
+    assert_eq!(reopened.ink().strokes().len(), 2);
+    assert_eq!(reopened.ink().strokes()[0].page, 0);
+    assert_eq!(reopened.ink().strokes()[1].page, 1);
+}
+
+#[test]
+fn an_erased_stroke_is_removed_from_the_saved_pdf() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    draw(session.ink_mut());
+    // Second stroke further down the page so erasing the first leaves it alone.
+    {
+        let canvas = session.ink_mut();
+        canvas.pointer_down(InkPoint::new(100.0, 300.0), page_size());
+        canvas.pointer_move(InkPoint::new(150.0, 330.0), page_size());
+        canvas.pointer_up();
+    }
+    session.sync(1_000);
+    let first = session.save().unwrap();
+    let mut session = Session::open(first).unwrap();
+    assert_eq!(session.ink().strokes().len(), 2);
+
+    {
+        let canvas = session.ink_mut();
+        canvas.set_tool(Tool::Eraser);
+        canvas.pointer_down(InkPoint::new(100.0, 100.0), page_size());
+        canvas.pointer_up();
+    }
+    session.sync(1_000);
+    assert!(session.is_dirty());
+    let bytes = session.save().unwrap();
+    let reopened = Session::open(bytes).unwrap();
+    assert_eq!(reopened.ink().strokes().len(), 1);
+}
+
+#[test]
+fn an_empty_ink_list_clears_all_annotations_from_the_pdf() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    let first = session.save().unwrap();
+    let mut session = Session::open(first).unwrap();
+    assert_eq!(session.ink().strokes().len(), 1);
+
+    {
+        let canvas = session.ink_mut();
+        canvas.set_tool(Tool::Lasso);
+        canvas.pointer_down(InkPoint::new(0.0, 0.0), page_size());
+        canvas.pointer_move(InkPoint::new(300.0, 0.0), page_size());
+        canvas.pointer_move(InkPoint::new(300.0, 300.0), page_size());
+        canvas.pointer_move(InkPoint::new(0.0, 300.0), page_size());
+        canvas.pointer_up();
+        canvas.delete_selection();
+    }
+    session.sync(1_000);
+    let bytes = session.save().unwrap();
+    let reopened = Session::open(bytes).unwrap();
+    assert!(reopened.ink().strokes().is_empty());
+}
+
+#[test]
+fn a_stroke_loaded_from_the_pdf_is_renderable_by_the_session_document() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    let bytes = session.save().unwrap();
+
+    let reopened = Session::open(bytes).unwrap();
+    let rendered = reopened
+        .pdf()
+        .render_page(0, RenderSpec::new(72.0).unwrap())
+        .unwrap();
+    assert!(rendered.width() > 0 && rendered.height() > 0);
+}
+
+#[test]
+fn replacing_strokes_with_the_same_content_does_not_dirty_the_session() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    let bytes = session.save().unwrap();
+
+    let mut reopened = Session::open(bytes).unwrap();
+    // Loading the same annotations again is not an edit.
+    let strokes: Vec<Stroke> = reopened.ink().strokes().to_vec();
+    reopened.ink_mut().replace_strokes(strokes);
+    reopened.sync(1_000);
+    assert!(!reopened.is_dirty());
+}
+
+#[test]
+fn autosave_writes_only_when_the_debounce_elapsed_after_the_last_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.pdf");
+    std::fs::write(&path, blank_doc()).unwrap();
+
+    let mut session = Session::open_file(&path).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    // Edit happened at t = 1000 ms: not yet due at +200 ms, due at +400 ms.
+    assert!(!session.autosave_due(1_200));
+    assert!(session.autosave_due(1_400));
+
+    let did_save = session.autosave_at(&path, 1_400).unwrap();
+    assert!(did_save);
+    assert!(!session.is_dirty());
+    assert!(!session.autosave_due(2_000));
+
+    // The file on disk now carries the ink.
+    let on_disk = std::fs::read(&path).unwrap();
+    let reopened = Session::open(on_disk).unwrap();
+    assert_eq!(reopened.ink().strokes().len(), 1);
+    // No sidecar files appeared next to the PDF.
+    let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(entries.len(), 1, "a sidecar file was created");
+}
+
+#[test]
+fn autosave_at_does_nothing_when_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.pdf");
+    std::fs::write(&path, blank_doc()).unwrap();
+
+    let mut session = Session::open_file(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(!session.autosave_at(&path, 10_000).unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn saving_to_a_path_writes_atomically_and_keeps_the_file_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.pdf");
+    std::fs::write(&path, blank_doc()).unwrap();
+
+    let mut session = Session::open_file(&path).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    session.save_to_file(&path).unwrap();
+
+    let reopened = Session::open_file(&path).unwrap();
+    assert_eq!(reopened.ink().strokes().len(), 1);
+    let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(entries.len(), 1);
+}
+
+#[test]
+fn a_stroke_keeps_its_style_through_the_session() {
+    let mut session = Session::open(blank_doc()).unwrap();
+    {
+        let canvas = session.ink_mut();
+        canvas.set_tool(Tool::Highlighter);
+        canvas.pointer_down(InkPoint::new(20.0, 40.0), page_size());
+        canvas.pointer_move(InkPoint::new(120.0, 40.0), page_size());
+        canvas.pointer_up();
+    }
+    session.sync(1_000);
+    let bytes = session.save().unwrap();
+    let reopened = Session::open(bytes).unwrap();
+    assert_eq!(reopened.ink().strokes()[0].style, StrokeStyle::HIGHLIGHTER);
+}

@@ -41,6 +41,8 @@ crates/
     src/policy.rs              RenderKey, dpi_for_zoom, render_spec_for, needs_rerender
   pdfnotes-pdf/                PDF annotation writer/reader (lopdf): /Ink annotations, /AP, /PieceInfo, /OC
     src/lib.rs                 AnnotatedPdf, PdfInk
+  pdfnotes-session/            headless document session: PDF + renderer + ink canvas + autosave
+    src/lib.rs                 Session
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
     src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
@@ -62,7 +64,7 @@ docs/CODEBASE.md               this file
 Tests live in `crates/*/tests/` (integration-style, public API only):
 `core_types.rs`, `render_document.rs`, `preview_cli.rs`, `ops.rs`, `png_encode.rs`, `pdf_builder.rs`,
 `viewer_scroll.rs`, `render_policy.rs`, `geometry.rs`, `outline.rs`, `smoothing.rs`, `tools.rs`,
-`roundtrip.rs` (pdfnotes-pdf).
+`roundtrip.rs` (pdfnotes-pdf), `session.rs` (pdfnotes-session).
 
 ## 3. Public API (what to call)
 
@@ -132,6 +134,14 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `save_compact() -> Result<Vec<u8>>` — full rewrite without stale revisions (`doc.save_to`).
 - `APP_KEY = "pdfnotes"`, `PRIVATE_KEY = "InkData"`, `FORMAT_VERSION = 1`, `LAYER_NAME = "pdfnotes Ink"`.
 
+`pdfnotes-session` (no GUI deps): `Session::open(bytes) -> Result<Self>` / `open_file(&Path)`
+(loads the PDF's ink into the canvas), `page_count()`, `pdf() -> &PdfDocument`,
+`pdf_arc() -> Arc<PdfDocument>` (for the render worker), `ink()/ink_mut()`, `current_bytes()`,
+`is_dirty()`, `sync(now_ms) -> bool` (detects edits via `InkCanvas::revision()`, records the
+edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Result<Vec<u8>>`
+(empty `Vec` when clean; writes the ink into the PDF incrementally), `save_to_file(&Path)`
+(atomic temp-file + rename, no sidecar), `autosave_at(&Path, now_ms)`.
+
 `pdfnotes-ink` (no GUI deps; page coordinates = PDF points, **origin top-left, y down**):
 - `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
   distance_to_polyline, point_in_polygon (even-odd), segments_intersect}`.
@@ -156,7 +166,9 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `pointer_down(point, PageSize)`, `pointer_move(point, PageSize)`, `pointer_up()`, `cancel()`,
   `delete_selection()`, `clear_selection()`, `undo()`, `redo()`, `can_undo()`, `can_redo()`,
   `replace_strokes(Vec<Stroke>)` (load external strokes, e.g. from a PDF: aborts the active
-  gesture, clears selection/undo/redo, keeps ids and avoids reusing them).
+  gesture, clears selection/undo/redo, keeps ids and avoids reusing them), `revision()` (monotonic
+  counter bumped on every stroke-list mutation — committed stroke, erase, move, delete,
+  undo/redo, replace; selecting or changing tool/page does not bump it).
 - Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (reset at pointer_down),
   kept if >= `MIN_POINT_DISTANCE_PT` from the last sample (the live preview shows these stabilized
   points); on `pointer_up` the last raw pointer position is appended (so the stroke ends at the pen
@@ -198,7 +210,14 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   points come from `state.screen_to_page(ink.page(), local)` (unclamped; ink clamps).
   Wheel scrolls (`-scroll.y`, `scroll.x` pans horizontally), pinch/ctrl+scroll zooms.
   Ink is painted per visible page as filled variable-width ribbon meshes (`stroke_outline` +
-  `egui::Mesh`); selection boxes and lasso preview are drawn on `ink.page()`. Ink is **in-memory only** (reset on open) until the PDF write path lands.
+  `egui::Mesh`); selection boxes and lasso preview are drawn on `ink.page()`.
+- Persistence: `PreviewApp` owns `session: Option<Session>` + `path: Option<PathBuf>` (plus a
+  short-lived bottom status pill "Saved"/"Autosaved"). `open_path` reads the PDF, loads its ink
+  annotations, and starts the worker from `session.pdf_arc()`. After each ink gesture ends and
+  on every frame `session.sync(now_ms)` detects edits; `session.autosave_at(path, now_ms)`
+  writes the PDF back (incremental update, 300 ms debounce). Cmd/Ctrl+S saves immediately,
+  Cmd/Ctrl+Q and window close (`close_requested` / `on_exit`) flush pending edits. No sidecar
+  files are ever created (the temp file of an atomic save is renamed over the same PDF).
 
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
@@ -216,7 +235,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 177)
+cargo test --workspace                 # all tests (currently 192)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

@@ -1,0 +1,196 @@
+//! Headless document session for pdfnotes.
+//!
+//! A [`Session`] bundles everything the UI shell needs for one open document:
+//! the rasterizer ([`pdfnotes_render::PdfDocument`]), the editable ink state
+//! ([`pdfnotes_ink::InkCanvas`]) and the PDF writer
+//! ([`pdfnotes_pdf::AnnotatedPdf`]). It loads the ink annotations stored in the
+//! PDF on open, tracks whether the user changed them, and writes them back
+//! into the same file — the PDF is the only file format, there are no sidecar
+//! files.
+//!
+//! The shell calls [`Session::sync`] once per frame (or after each input
+//! event) with a millisecond clock. When the canvas revision changed since the
+//! last sync, the session remembers the edit time and reports
+//! [`Session::autosave_due`] once the debounce interval has elapsed. Saving is
+//! explicit ([`Session::save`], [`Session::save_to_file`], [`Session::autosave_at`])
+//! so the shell controls I/O and can show errors.
+//!
+//! No GUI dependencies, no `unsafe`.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use pdfnotes_core::Result;
+use pdfnotes_ink::InkCanvas;
+use pdfnotes_pdf::AnnotatedPdf;
+use pdfnotes_render::PdfDocument;
+
+/// Milliseconds the session waits after the last edit before autosave is due.
+pub const AUTOSAVE_DEBOUNCE_MS: u64 = 300;
+
+/// One open document: renderer, editable ink and PDF writer.
+///
+/// See the [crate docs](crate) for the lifecycle.
+pub struct Session {
+    pdf: Arc<PdfDocument>,
+    annotated: AnnotatedPdf,
+    ink: InkCanvas,
+    bytes: Vec<u8>,
+    /// Canvas revision at the last [`Session::sync`].
+    synced_revision: u64,
+    /// Whether the ink changed since the file was opened or last saved.
+    dirty: bool,
+    /// Time (ms, shell clock) of the last edit, if the canvas is dirty.
+    last_edit_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("pages", &self.pdf.page_count())
+            .field("strokes", &self.ink.strokes().len())
+            .field("dirty", &self.is_dirty())
+            .finish()
+    }
+}
+
+impl Session {
+    /// Opens a PDF from its bytes and loads its ink annotations into the
+    /// canvas. The document is clean afterwards.
+    pub fn open(bytes: Vec<u8>) -> Result<Self> {
+        let pdf = Arc::new(PdfDocument::open(bytes.clone())?);
+        let annotated = AnnotatedPdf::open(bytes.clone())?;
+        let mut ink = InkCanvas::new(0);
+        annotated.read_into_canvas(&mut ink)?;
+        let synced_revision = ink.revision();
+        Ok(Self {
+            pdf,
+            annotated,
+            ink,
+            bytes,
+            synced_revision,
+            dirty: false,
+            last_edit_ms: None,
+        })
+    }
+
+    /// Opens a PDF from disk (reads the file into memory once).
+    pub fn open_file(path: &Path) -> Result<Self> {
+        Self::open(fs::read(path)?)
+    }
+
+    /// Number of pages in the document.
+    pub fn page_count(&self) -> usize {
+        self.pdf.page_count()
+    }
+
+    /// The rasterizer for this document.
+    pub fn pdf(&self) -> &PdfDocument {
+        &self.pdf
+    }
+
+    /// Shared handle to the rasterizer (for a background render worker).
+    pub fn pdf_arc(&self) -> Arc<PdfDocument> {
+        Arc::clone(&self.pdf)
+    }
+
+    /// The ink canvas, read-only.
+    pub fn ink(&self) -> &InkCanvas {
+        &self.ink
+    }
+
+    /// The ink canvas, mutable (the shell feeds pointer events into it).
+    pub fn ink_mut(&mut self) -> &mut InkCanvas {
+        &mut self.ink
+    }
+
+    /// The PDF bytes of the document as last opened or saved.
+    pub fn current_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Whether the ink changed since the file was opened or last saved.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Detects edits since the previous sync and records their time.
+    ///
+    /// Call with the current time in milliseconds whenever the shell polls
+    /// input (e.g. every frame). Returns `true` when this sync observed a new
+    /// edit.
+    pub fn sync(&mut self, now_ms: u64) -> bool {
+        let revision = self.ink.revision();
+        if revision == self.synced_revision {
+            return false;
+        }
+        self.synced_revision = revision;
+        self.dirty = true;
+        self.last_edit_ms = Some(now_ms);
+        true
+    }
+
+    /// Whether an autosave should run at `now_ms`: the ink is dirty and the
+    /// debounce interval has passed since the last edit.
+    pub fn autosave_due(&self, now_ms: u64) -> bool {
+        self.is_dirty()
+            && self
+                .last_edit_ms
+                .is_some_and(|edited| now_ms.saturating_sub(edited) >= AUTOSAVE_DEBOUNCE_MS)
+    }
+
+    /// Writes the ink annotations into the PDF and returns the new file
+    /// bytes; the session's bytes are updated. Returns an empty `Vec` when the
+    /// session is clean (nothing to save).
+    pub fn save(&mut self) -> Result<Vec<u8>> {
+        if !self.is_dirty() {
+            return Ok(Vec::new());
+        }
+        let strokes = self.ink.strokes().to_vec();
+        self.annotated.write_annotations(&strokes)?;
+        let bytes = self.annotated.save()?;
+        self.annotated = AnnotatedPdf::open(bytes.clone())?;
+        self.bytes = bytes.clone();
+        self.synced_revision = self.ink.revision();
+        self.dirty = false;
+        self.last_edit_ms = None;
+        Ok(bytes)
+    }
+
+    /// Writes the document to `path` (same file, atomic replace: a temporary
+    /// sibling file is renamed over the target, so an interrupted write never
+    /// leaves a truncated PDF). No-op when the session is clean.
+    pub fn save_to_file(&mut self, path: &Path) -> Result<bool> {
+        let bytes = self.save()?;
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        write_atomic(path, &bytes)?;
+        Ok(true)
+    }
+
+    /// Runs the autosave check for `now_ms` and writes to `path` if due.
+    /// Returns `true` when the file was written.
+    pub fn autosave_at(&mut self, path: &Path, now_ms: u64) -> Result<bool> {
+        if !self.autosave_due(now_ms) {
+            return Ok(false);
+        }
+        self.save_to_file(path)
+    }
+}
+
+/// Writes `bytes` to `path` via a temporary sibling file and a rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file_name = path.file_name().map_or_else(
+        || "document.pdf".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temp = path.with_file_name(format!(".{file_name}.pdfnotes-tmp"));
+    fs::write(&temp, bytes)?;
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    Ok(())
+}

@@ -9,12 +9,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use eframe::egui;
 use pdfnotes_core::{PageSize, RenderedPage};
 use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool, stroke_outline};
-use pdfnotes_render::PdfDocument;
+use pdfnotes_session::Session;
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
 use crate::icons::{self, Icon};
@@ -22,11 +21,6 @@ use crate::theme;
 use crate::worker::RenderWorker;
 
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
-
-struct Document {
-    pdf: Arc<PdfDocument>,
-    page_sizes: Vec<PageSize>,
-}
 
 struct PageTexture {
     key: RenderKey,
@@ -45,9 +39,11 @@ enum DragMode {
 
 /// The eframe application.
 pub struct PreviewApp {
-    document: Option<Document>,
+    /// The open document (rasterizer + ink canvas + PDF writer).
+    session: Option<Session>,
+    /// Path of the open document: autosave writes back to this same file.
+    path: Option<PathBuf>,
     state: ViewerState,
-    ink: InkCanvas,
     drag_mode: DragMode,
     last_pointer: Option<egui::Pos2>,
     worker: Option<RenderWorker>,
@@ -57,7 +53,13 @@ pub struct PreviewApp {
     /// Key whose render failed; not retried until the zoom/page changes.
     failed: Option<RenderKey>,
     error: Option<String>,
+    /// Short-lived status message (e.g. "Saved") and when it was shown.
+    status: Option<(String, f64)>,
     initial_path: Option<PathBuf>,
+    /// Whether a close was requested (save before really closing).
+    close_requested: bool,
+    /// Clock of the last frame in seconds (for status message expiry).
+    now_secs: f64,
 }
 
 impl PreviewApp {
@@ -65,9 +67,9 @@ impl PreviewApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
         let mut app = Self {
-            document: None,
+            session: None,
+            path: None,
             state: ViewerState::new(Vec::new()),
-            ink: InkCanvas::new(0),
             drag_mode: DragMode::None,
             last_pointer: None,
             worker: None,
@@ -75,7 +77,10 @@ impl PreviewApp {
             pending: None,
             failed: None,
             error: None,
+            status: None,
             initial_path,
+            close_requested: false,
+            now_secs: 0.0,
         };
         app.open_initial(&cc.egui_ctx);
         app
@@ -87,22 +92,22 @@ impl PreviewApp {
         }
     }
 
-    /// Loads a PDF from disk and resets the viewer and ink state.
+    /// Loads a PDF from disk, resets the viewer and reads the ink annotations
+    /// stored in the file.
     pub fn open_path(&mut self, path: PathBuf, ctx: &egui::Context) {
-        match self.load_document(&path) {
-            Ok(document) => {
-                let page_sizes = document.page_sizes.clone();
-                let pdf = Arc::clone(&document.pdf);
-
+        match self.load_session(&path) {
+            Ok((session, page_sizes)) => {
+                let pdf = session.pdf_arc();
                 self.state = ViewerState::new(page_sizes);
-                self.ink = InkCanvas::new(0);
                 self.drag_mode = DragMode::None;
                 self.last_pointer = None;
-                self.document = Some(document);
+                self.session = Some(session);
+                self.path = Some(path.clone());
                 self.textures.clear();
                 self.pending = None;
                 self.failed = None;
                 self.error = None;
+                self.status = None;
                 self.worker = Some(RenderWorker::spawn(pdf, ctx.clone()));
 
                 let title = format!(
@@ -120,10 +125,10 @@ impl PreviewApp {
         }
     }
 
-    fn load_document(&self, path: &Path) -> Result<Document, String> {
+    fn load_session(&self, path: &Path) -> Result<(Session, Vec<PageSize>), String> {
         let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let pdf = PdfDocument::open(bytes).map_err(|err| format!("{}: {err}", path.display()))?;
-
+        let session = Session::open(bytes).map_err(|err| format!("{}: {err}", path.display()))?;
+        let pdf = session.pdf();
         let mut page_sizes = Vec::with_capacity(pdf.page_count());
         for index in 0..pdf.page_count() {
             page_sizes.push(
@@ -134,11 +139,17 @@ impl PreviewApp {
         if page_sizes.is_empty() {
             return Err(format!("{}: document has no pages", path.display()));
         }
+        Ok((session, page_sizes))
+    }
 
-        Ok(Document {
-            pdf: Arc::new(pdf),
-            page_sizes,
-        })
+    /// Read access to the ink canvas of the open document.
+    fn ink(&self) -> Option<&InkCanvas> {
+        self.session.as_ref().map(Session::ink)
+    }
+
+    /// Mutable access to the ink canvas of the open document.
+    fn ink_mut(&mut self) -> Option<&mut InkCanvas> {
+        self.session.as_mut().map(Session::ink_mut)
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -194,38 +205,58 @@ impl PreviewApp {
             return;
         }
         if command && ctx.input(|i| i.key_pressed(egui::Key::Q)) {
+            self.save_on_exit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if command && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+        if command && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+            self.save_now();
+            return;
+        }
+        if command
+            && ctx.input(|i| i.key_pressed(egui::Key::Z))
+            && let Some(ink) = self.ink_mut()
+        {
             if shift {
-                self.ink.redo();
+                ink.redo();
             } else {
-                self.ink.undo();
+                ink.undo();
             }
         }
 
         if !command {
             if ctx.input(|i| i.key_pressed(egui::Key::P)) {
-                self.ink.set_tool(Tool::Pen);
+                if let Some(ink) = self.ink_mut() {
+                    ink.set_tool(Tool::Pen);
+                }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::H)) {
-                self.ink.set_tool(Tool::Highlighter);
+                if let Some(ink) = self.ink_mut() {
+                    ink.set_tool(Tool::Highlighter);
+                }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::E)) {
-                self.ink.set_tool(Tool::Eraser);
+                if let Some(ink) = self.ink_mut() {
+                    ink.set_tool(Tool::Eraser);
+                }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::L)) {
-                self.ink.set_tool(Tool::Lasso);
+                if let Some(ink) = self.ink_mut() {
+                    ink.set_tool(Tool::Lasso);
+                }
             }
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
-            self.ink.delete_selection();
+            if let Some(ink) = self.ink_mut() {
+                ink.delete_selection();
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.ink.cancel();
-            self.ink.clear_selection();
+            if let Some(ink) = self.ink_mut() {
+                ink.cancel();
+                ink.clear_selection();
+            }
             self.drag_mode = DragMode::None;
         }
 
@@ -263,6 +294,71 @@ impl PreviewApp {
         }
     }
 
+    /// Current time in milliseconds since the first frame (monotonic, shell
+    /// clock for the autosave debounce).
+    fn now_ms(&self, ctx: &egui::Context) -> u64 {
+        ctx.input(|i| i.time.max(0.0) as u64).saturating_mul(1_000)
+    }
+
+    /// Saves the open document into its own PDF file (incremental update) and
+    /// reports the outcome.
+    fn save_now(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        match session.save_to_file(&path) {
+            Ok(true) => {
+                self.status = Some(("Saved".to_string(), self.now_secs));
+                self.error = None;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.error = Some(format!("Save failed: {err}"));
+            }
+        }
+    }
+
+    /// Autosave check, called every frame: writes the PDF when the session has
+    /// unsaved edits and the debounce interval passed.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let now = self.now_ms(ctx);
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        match session.autosave_at(&path, now) {
+            Ok(true) => {
+                self.status = Some(("Autosaved".to_string(), self.now_secs));
+                self.error = None;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.error = Some(format!("Autosave failed: {err}"));
+            }
+        }
+    }
+
+    /// Saves before closing: flushes any dirty state (e.g. app quit).
+    fn save_on_exit(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.is_dirty() {
+            if let Err(err) = session.save_to_file(&path) {
+                self.error = Some(format!("Save failed: {err}"));
+                eprintln!("pdfnotes: save on exit failed: {err}");
+            }
+        }
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -278,6 +374,28 @@ impl PreviewApp {
 
     /// Floating UI layered over the canvas: the top toolbar and the error pill.
     fn overlay(&mut self, ctx: &egui::Context) {
+        const STATUS_TTL_SECS: f64 = 1.5;
+        if let Some((message, shown_at)) = self.status.clone() {
+            if self.now_secs - shown_at < STATUS_TTL_SECS {
+                egui::Area::new(egui::Id::new("status"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -18.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(theme::TOOLBAR_FILL)
+                            .stroke(egui::Stroke::new(1.0, theme::TOOLBAR_BORDER))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.colored_label(theme::TEXT_WEAK, message);
+                            });
+                    });
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.25));
+            } else {
+                self.status = None;
+            }
+        }
+
         if let Some(error) = self.error.clone() {
             egui::Area::new(egui::Id::new("error"))
                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 76.0))
@@ -311,62 +429,64 @@ impl PreviewApp {
             }
             toolbar_separator(ui);
 
-            let has_document = self.document.is_some();
-            for (icon, tool, hint) in [
+            let has_document = self.session.is_some();
+            let tool = self.ink().map_or(Tool::Pen, InkCanvas::tool);
+            let size = self.ink().map_or(StrokeSize::Medium, InkCanvas::size);
+            let can_undo = self.ink().is_some_and(InkCanvas::can_undo);
+            let can_redo = self.ink().is_some_and(InkCanvas::can_redo);
+            let has_selection = self.ink().is_some_and(|ink| !ink.selection().is_empty());
+
+            for (icon, candidate, hint) in [
                 (Icon::Pen, Tool::Pen, "Pen (P)"),
                 (Icon::Marker, Tool::Highlighter, "Marker (H)"),
                 (Icon::Eraser, Tool::Eraser, "Eraser (E)"),
                 (Icon::Lasso, Tool::Lasso, "Lasso (L)"),
             ] {
-                if icons::icon_button(ui, icon, self.ink.tool() == tool, has_document, hint) {
-                    self.ink.set_tool(tool);
+                if icons::icon_button(ui, icon, tool == candidate, has_document, hint)
+                    && let Some(ink) = self.ink_mut()
+                {
+                    ink.set_tool(candidate);
                 }
             }
             toolbar_separator(ui);
 
-            for (size, hint) in [
+            for (candidate, hint) in [
                 (StrokeSize::Small, "Small stroke"),
                 (StrokeSize::Medium, "Medium stroke"),
                 (StrokeSize::Large, "Large stroke"),
             ] {
                 if icons::icon_button(
                     ui,
-                    Icon::SizeDot(size),
-                    self.ink.size() == size,
+                    Icon::SizeDot(candidate),
+                    size == candidate,
                     has_document,
                     hint,
-                ) {
-                    self.ink.set_size(size);
+                ) && let Some(ink) = self.ink_mut()
+                {
+                    ink.set_size(candidate);
                 }
             }
             toolbar_separator(ui);
 
-            if icons::icon_button(
-                ui,
-                Icon::Undo,
-                false,
-                has_document && self.ink.can_undo(),
-                "Undo (Cmd/Ctrl+Z)",
-            ) {
-                self.ink.undo();
+            if icons::icon_button(ui, Icon::Undo, false, can_undo, "Undo (Cmd/Ctrl+Z)")
+                && let Some(ink) = self.ink_mut()
+            {
+                ink.undo();
             }
-            if icons::icon_button(
-                ui,
-                Icon::Redo,
-                false,
-                has_document && self.ink.can_redo(),
-                "Redo (Shift+Cmd/Ctrl+Z)",
-            ) {
-                self.ink.redo();
+            if icons::icon_button(ui, Icon::Redo, false, can_redo, "Redo (Shift+Cmd/Ctrl+Z)")
+                && let Some(ink) = self.ink_mut()
+            {
+                ink.redo();
             }
             if icons::icon_button(
                 ui,
                 Icon::Trash,
                 false,
-                has_document && !self.ink.selection().is_empty(),
+                has_selection,
                 "Delete selection (Del)",
-            ) {
-                self.ink.delete_selection();
+            ) && let Some(ink) = self.ink_mut()
+            {
+                ink.delete_selection();
             }
             toolbar_separator(ui);
 
@@ -445,7 +565,7 @@ impl PreviewApp {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::CANVAS_BACKGROUND);
 
-        if self.document.is_none() {
+        if self.session.is_none() {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -490,7 +610,7 @@ impl PreviewApp {
     /// Keeps textures for visible pages up to date (one render in flight).
     fn request_renders(&mut self, ctx: &egui::Context, visible: &[usize]) {
         self.textures.retain(|page, _| visible.contains(page));
-        if self.document.is_none() || self.pending.is_some() {
+        if self.session.is_none() || self.pending.is_some() {
             return;
         }
 
@@ -524,7 +644,7 @@ impl PreviewApp {
     /// Translates pointer input into ink tool calls, or scrolls/pans when the
     /// drag started outside a page.
     fn handle_pointer(&mut self, ui: &egui::Ui, rect: egui::Rect) {
-        if self.document.is_none() {
+        if self.session.is_none() {
             return;
         }
         let (pressed, down, pos) = ui.input(|i| {
@@ -543,9 +663,10 @@ impl PreviewApp {
             let local = pos - rect.min;
             if let Some((page, (page_x, page_y))) = self.state.page_at(local.x, local.y)
                 && let Some(size) = self.state.page_size(page)
+                && let Some(ink) = self.ink_mut()
             {
-                self.ink.set_page(page);
-                self.ink.pointer_down(InkPoint::new(page_x, page_y), size);
+                ink.set_page(page);
+                ink.pointer_down(InkPoint::new(page_x, page_y), size);
                 self.drag_mode = DragMode::Ink;
             } else {
                 self.drag_mode = DragMode::Pan;
@@ -557,13 +678,16 @@ impl PreviewApp {
             if let Some(pos) = pos {
                 match self.drag_mode {
                     DragMode::Ink => {
-                        let page = self.ink.page();
+                        let Some(page) = self.ink().map(InkCanvas::page) else {
+                            return;
+                        };
                         let local = pos - rect.min;
-                        if let (Some((page_x, page_y)), Some(size)) = (
+                        if let (Some((page_x, page_y)), Some(size), Some(ink)) = (
                             self.state.screen_to_page(page, local.x, local.y),
                             self.state.page_size(page),
+                            self.ink_mut(),
                         ) {
-                            self.ink.pointer_move(InkPoint::new(page_x, page_y), size);
+                            ink.pointer_move(InkPoint::new(page_x, page_y), size);
                         }
                     }
                     DragMode::Pan => {
@@ -579,7 +703,14 @@ impl PreviewApp {
             }
         } else if self.drag_mode != DragMode::None {
             if self.drag_mode == DragMode::Ink {
-                self.ink.pointer_up();
+                if let Some(ink) = self.ink_mut() {
+                    ink.pointer_up();
+                }
+                // Gesture ended: let the session decide when to autosave.
+                let now = self.now_ms(ui.ctx());
+                if let Some(session) = self.session.as_mut() {
+                    session.sync(now);
+                }
             }
             self.drag_mode = DragMode::None;
             self.last_pointer = None;
@@ -595,21 +726,25 @@ impl PreviewApp {
             )
         };
 
-        for stroke in self.ink.strokes_on_page(page) {
+        let Some(ink) = self.ink() else {
+            return;
+        };
+
+        for stroke in ink.strokes_on_page(page) {
             paint_stroke(painter, stroke, &to_screen);
         }
 
-        if page != self.ink.page() {
+        if page != ink.page() {
             return;
         }
 
-        if let Some(active) = self.ink.active_stroke() {
+        if let Some(active) = ink.active_stroke() {
             paint_stroke(painter, active, &to_screen);
         }
 
-        if !self.ink.selection().is_empty() {
-            let selection = self.ink.selection();
-            for stroke in self.ink.strokes_on_page(page) {
+        if !ink.selection().is_empty() {
+            let selection = ink.selection();
+            for stroke in ink.strokes_on_page(page) {
                 if !selection.contains(&stroke.id) {
                     continue;
                 }
@@ -630,7 +765,7 @@ impl PreviewApp {
             }
         }
 
-        if let Some(points) = self.ink.lasso_path()
+        if let Some(points) = ink.lasso_path()
             && points.len() >= 2
         {
             let screen_points: Vec<egui::Pos2> = points.iter().map(to_screen).collect();
@@ -654,7 +789,26 @@ impl eframe::App for PreviewApp {
                 self.canvas(ctx, ui);
             });
 
+        self.now_secs = ctx.input(|i| i.time);
+        // Pick up edits made by the toolbar / shortcuts and run the debounced
+        // autosave.
+        let now = self.now_ms(ctx);
+        if let Some(session) = self.session.as_mut() {
+            session.sync(now);
+        }
+        self.autosave(ctx);
+
+        // The window manager asked to close: flush pending ink first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_requested {
+            self.save_on_exit();
+            self.close_requested = true;
+        }
+
         self.overlay(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_on_exit();
     }
 }
 
