@@ -28,8 +28,12 @@ cargo run -p pdfnotes-preview -- render path/to/file.pdf --all --dpi 96
 cargo run -p pdfnotes-desktop -- path/to/file.pdf
 ```
 
+The desktop GUI follows a clean GoodNotes-like look: a light canvas with floating pages
+and one rounded floating toolbar at the bottom with minimalist icons (open, pen, marker,
+eraser, lasso, three sizes, undo/redo/delete, page navigation, zoom).
+
 GUI controls: the document scrolls continuously through all pages. Tools `P` pen,
-`H` marker, `E` eraser, `L` lasso; pen/marker have three sizes (toolbar S/M/L);
+`H` marker, `E` eraser, `L` lasso; pen/marker have three sizes (toolbar S/M/L dots);
 strokes are stabilized while drawing and smoothed on commit. Lasso selects strokes,
 drag a selected stroke to move it, `Del`/`Backspace` deletes the selection, `Esc`
 cancels/deselects, `Cmd/Ctrl+Z` undo, `Shift+Cmd/Ctrl+Z` redo. Navigation: `↑/↓`

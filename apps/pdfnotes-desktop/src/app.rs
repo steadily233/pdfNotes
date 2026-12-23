@@ -17,11 +17,10 @@ use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool};
 use pdfnotes_render::PdfDocument;
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
+use crate::icons::{self, Icon};
+use crate::theme;
 use crate::worker::RenderWorker;
 
-const CANVAS_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0x2b, 0x2d, 0x31);
-const PAGE_PLACEHOLDER: egui::Color32 = egui::Color32::from_gray(250);
-const SELECTION_COLOR: egui::Color32 = egui::Color32::from_rgb(0x4c, 0x8d, 0xff);
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
 
 struct Document {
@@ -65,6 +64,7 @@ pub struct PreviewApp {
 impl PreviewApp {
     /// Creates the app and opens `initial_path`, if given.
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+        theme::apply(&cc.egui_ctx);
         let mut app = Self {
             document: None,
             state: ViewerState::new(Vec::new()),
@@ -278,139 +278,159 @@ impl PreviewApp {
         }
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Open…")
-                .on_hover_text("Open a PDF (Cmd/Ctrl+O)")
-                .clicked()
-            {
+    /// Floating UI layered over the canvas: error pill, title pill, toolbar.
+    fn overlay(&mut self, ctx: &egui::Context) {
+        if let Some(error) = self.error.clone() {
+            egui::Area::new(egui::Id::new("error"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 58.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(theme::ERROR_FILL)
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.colored_label(theme::ERROR_TEXT, error);
+                        });
+                });
+        }
+
+        let name = self.document.as_ref().map_or_else(
+            || "pdfnotes".to_string(),
+            |d| {
+                d.path.file_name().map_or_else(
+                    || d.path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            },
+        );
+        egui::Area::new(egui::Id::new("doc-title"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                theme::pill_frame().show(ui, |ui| {
+                    ui.label(egui::RichText::new(name).size(13.0).color(theme::TEXT_WEAK));
+                });
+            });
+
+        egui::Area::new(egui::Id::new("toolbar"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                theme::toolbar_frame().show(ui, |ui| {
+                    self.floating_toolbar(ctx, ui);
+                });
+            });
+    }
+
+    fn floating_toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        ui.horizontal(|ui| {
+            if icons::icon_button(ui, Icon::Open, false, true, "Open a PDF (Cmd/Ctrl+O)") {
                 self.open_dialog(ctx);
             }
-            ui.separator();
+            toolbar_separator(ui);
 
             let has_document = self.document.is_some();
-            ui.add_enabled_ui(has_document, |ui| {
-                if ui.button("◀").on_hover_text("Previous page (←)").clicked() {
-                    self.state.prev_page();
+            for (icon, tool, hint) in [
+                (Icon::Pen, Tool::Pen, "Pen (P)"),
+                (Icon::Marker, Tool::Highlighter, "Marker (H)"),
+                (Icon::Eraser, Tool::Eraser, "Eraser (E)"),
+                (Icon::Lasso, Tool::Lasso, "Lasso (L)"),
+            ] {
+                if icons::icon_button(ui, icon, self.ink.tool() == tool, has_document, hint) {
+                    self.ink.set_tool(tool);
                 }
-                ui.label(format!(
-                    "Page {} / {}",
+            }
+            toolbar_separator(ui);
+
+            for (size, hint) in [
+                (StrokeSize::Small, "Small stroke"),
+                (StrokeSize::Medium, "Medium stroke"),
+                (StrokeSize::Large, "Large stroke"),
+            ] {
+                if icons::icon_button(
+                    ui,
+                    Icon::SizeDot(size),
+                    self.ink.size() == size,
+                    has_document,
+                    hint,
+                ) {
+                    self.ink.set_size(size);
+                }
+            }
+            toolbar_separator(ui);
+
+            if icons::icon_button(
+                ui,
+                Icon::Undo,
+                false,
+                has_document && self.ink.can_undo(),
+                "Undo (Cmd/Ctrl+Z)",
+            ) {
+                self.ink.undo();
+            }
+            if icons::icon_button(
+                ui,
+                Icon::Redo,
+                false,
+                has_document && self.ink.can_redo(),
+                "Redo (Shift+Cmd/Ctrl+Z)",
+            ) {
+                self.ink.redo();
+            }
+            if icons::icon_button(
+                ui,
+                Icon::Trash,
+                false,
+                has_document && !self.ink.selection().is_empty(),
+                "Delete selection (Del)",
+            ) {
+                self.ink.delete_selection();
+            }
+            toolbar_separator(ui);
+
+            if icons::icon_button(ui, Icon::PrevPage, false, has_document, "Previous page (←)") {
+                self.state.prev_page();
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} / {}",
                     self.state.current_page() + 1,
                     self.state.page_count()
-                ));
-                if ui.button("▶").on_hover_text("Next page (→)").clicked() {
-                    self.state.next_page();
-                }
-                ui.separator();
+                ))
+                .size(13.0)
+                .color(theme::TEXT_WEAK),
+            );
+            if icons::icon_button(ui, Icon::NextPage, false, has_document, "Next page (→)") {
+                self.state.next_page();
+            }
+            toolbar_separator(ui);
 
-                if ui.button("−").on_hover_text("Zoom out (-)").clicked() {
-                    self.state.zoom_out();
-                }
-                ui.label(format!("{:.0}%", self.state.zoom() * 100.0));
-                if ui.button("+").on_hover_text("Zoom in (+)").clicked() {
-                    self.state.zoom_in();
-                }
-                if ui
-                    .button("Fit width")
-                    .on_hover_text("Fit page width (0)")
-                    .clicked()
-                {
-                    self.state.fit_width();
-                }
-                if ui.button("100%").on_hover_text("Actual size (1)").clicked() {
-                    self.state.set_zoom(1.0);
-                }
-                ui.separator();
-
-                self.tool_buttons(ui);
-                self.size_buttons(ui);
-                ui.separator();
-
-                if ui
-                    .add_enabled(self.ink.can_undo(), egui::Button::new("Undo"))
-                    .on_hover_text("Undo (Cmd/Ctrl+Z)")
-                    .clicked()
-                {
-                    self.ink.undo();
-                }
-                if ui
-                    .add_enabled(self.ink.can_redo(), egui::Button::new("Redo"))
-                    .on_hover_text("Redo (Shift+Cmd/Ctrl+Z)")
-                    .clicked()
-                {
-                    self.ink.redo();
-                }
-                if ui
-                    .add_enabled(
-                        !self.ink.selection().is_empty(),
-                        egui::Button::new("Delete"),
-                    )
-                    .on_hover_text("Delete selection (Del)")
-                    .clicked()
-                {
-                    self.ink.delete_selection();
-                }
-                if !self.ink.selection().is_empty() {
-                    ui.label(format!("{} selected", self.ink.selection().len()));
-                }
-                ui.separator();
-
-                let name = self.document.as_ref().map_or_else(
-                    || "no document".to_string(),
-                    |d| {
-                        d.path.file_name().map_or_else(
-                            || d.path.display().to_string(),
-                            |n| n.to_string_lossy().into_owned(),
-                        )
-                    },
-                );
-                ui.label(egui::RichText::new(name).weak());
-            });
+            if icons::icon_button(ui, Icon::Minus, false, has_document, "Zoom out (-)") {
+                self.state.zoom_out();
+            }
+            ui.label(
+                egui::RichText::new(format!("{:.0}%", self.state.zoom() * 100.0))
+                    .size(13.0)
+                    .color(theme::TEXT_WEAK),
+            );
+            if icons::icon_button(ui, Icon::Plus, false, has_document, "Zoom in (+)") {
+                self.state.zoom_in();
+            }
+            if icons::icon_button(
+                ui,
+                Icon::FitWidth,
+                self.state.is_fit_width(),
+                has_document,
+                "Fit width (0)",
+            ) {
+                self.state.fit_width();
+            }
+            if icons::text_button(ui, "100%", false, has_document, "Actual size (1)") {
+                self.state.set_zoom(1.0);
+            }
         });
-    }
-
-    fn tool_buttons(&mut self, ui: &mut egui::Ui) {
-        let current = self.ink.tool();
-        let mut chosen = current;
-        for (tool, label, hint) in [
-            (Tool::Pen, "Pen", "Draw with the pen (P)"),
-            (Tool::Highlighter, "Marker", "Highlight with the marker (H)"),
-            (Tool::Eraser, "Eraser", "Erase whole strokes (E)"),
-            (Tool::Lasso, "Lasso", "Select and move strokes (L)"),
-        ] {
-            if ui
-                .selectable_label(current == tool, label)
-                .on_hover_text(hint)
-                .clicked()
-            {
-                chosen = tool;
-            }
-        }
-        if chosen != current {
-            self.ink.set_tool(chosen);
-        }
-    }
-
-    fn size_buttons(&mut self, ui: &mut egui::Ui) {
-        let current = self.ink.size();
-        let mut chosen = current;
-        for (size, label, hint) in [
-            (StrokeSize::Small, "S", "Small stroke"),
-            (StrokeSize::Medium, "M", "Medium stroke"),
-            (StrokeSize::Large, "L", "Large stroke"),
-        ] {
-            if ui
-                .selectable_label(current == size, label)
-                .on_hover_text(hint)
-                .clicked()
-            {
-                chosen = size;
-            }
-        }
-        if chosen != current {
-            self.ink.set_size(chosen);
-        }
     }
 
     fn canvas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -443,15 +463,15 @@ impl PreviewApp {
         self.request_renders(ctx, &visible);
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, CANVAS_BACKGROUND);
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::CANVAS_BACKGROUND);
 
         if self.document.is_none() {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Open a PDF with “Open…” or drop a file here",
-                egui::FontId::proportional(18.0),
-                egui::Color32::from_gray(180),
+                "Drop a PDF here or open one with the folder button",
+                egui::FontId::proportional(17.0),
+                theme::TEXT_WEAK,
             );
             return;
         }
@@ -462,7 +482,8 @@ impl PreviewApp {
             };
             let page_rect =
                 egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(width, height));
-            painter.rect_filled(page_rect, egui::CornerRadius::ZERO, PAGE_PLACEHOLDER);
+            painter.add(theme::page_shadow().as_shape(page_rect, egui::CornerRadius::ZERO));
+            painter.rect_filled(page_rect, egui::CornerRadius::ZERO, theme::PAGE_FILL);
             match self.textures.get(&page) {
                 Some(cached) => {
                     painter.image(
@@ -478,7 +499,7 @@ impl PreviewApp {
                         egui::Align2::CENTER_CENTER,
                         format!("Rendering page {}…", page + 1),
                         egui::FontId::proportional(16.0),
-                        egui::Color32::from_gray(120),
+                        theme::TEXT_WEAK,
                     );
                 }
             }
@@ -535,6 +556,7 @@ impl PreviewApp {
         });
 
         if pressed
+            && !ui.ctx().is_pointer_over_area()
             && let Some(pos) = pos
             && rect.contains(pos)
         {
@@ -622,7 +644,7 @@ impl PreviewApp {
                 painter.rect_stroke(
                     bounds,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(1.5, SELECTION_COLOR),
+                    egui::Stroke::new(1.5, theme::SELECTION),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -634,7 +656,7 @@ impl PreviewApp {
             let screen_points: Vec<egui::Pos2> = points.iter().map(to_screen).collect();
             painter.add(egui::Shape::closed_line(
                 screen_points,
-                egui::Stroke::new(1.5, SELECTION_COLOR),
+                egui::Stroke::new(1.5, theme::SELECTION),
             ));
         }
     }
@@ -646,24 +668,20 @@ impl eframe::App for PreviewApp {
         self.handle_shortcuts(ctx);
         self.poll_worker(ctx);
 
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            self.toolbar(ctx, ui);
-            ui.add_space(4.0);
-        });
-
-        if let Some(error) = self.error.clone() {
-            egui::TopBottomPanel::bottom("error").show(ctx, |ui| {
-                ui.colored_label(egui::Color32::from_rgb(0xff, 0x6b, 0x6b), error);
-            });
-        }
-
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 self.canvas(ctx, ui);
             });
+
+        self.overlay(ctx);
     }
+}
+
+fn toolbar_separator(ui: &mut egui::Ui) {
+    ui.add_space(5.0);
+    ui.separator();
+    ui.add_space(5.0);
 }
 
 fn paint_stroke(

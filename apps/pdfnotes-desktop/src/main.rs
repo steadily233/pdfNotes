@@ -15,6 +15,8 @@
 //! draws/erases/selects, dragging on the grey margin pans.
 
 mod app;
+mod icons;
+mod theme;
 mod worker;
 
 use std::path::PathBuf;
@@ -28,7 +30,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("pdfnotes")
             .with_inner_size([1100.0, 900.0])
-            .with_min_inner_size([640.0, 480.0]),
+            .with_min_inner_size([1000.0, 640.0]),
         ..Default::default()
     };
 

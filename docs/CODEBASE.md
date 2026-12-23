@@ -46,8 +46,10 @@ crates/
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
 apps/
   pdfnotes-desktop/            eframe/egui preview GUI (binary `pdfnotes-desktop`)
-    src/app.rs                 PreviewApp: toolbar, canvas, input -> ViewerState
-    src/worker.rs              background render thread (mpsc, drops stale jobs)
+    src/app.rs                 PreviewApp: floating toolbar, canvas, input -> ViewerState
+    src/icons.rs               minimal vector icons drawn with egui's painter + icon buttons
+    src/theme.rs               light GoodNotes-like theme (colors, shadows, frames)
+    src/worker.rs              background render thread (mpsc)
     src/main.rs                window setup, optional `[file.pdf]` argument
 docs/CODEBASE.md               this file
 ```
@@ -129,9 +131,14 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   snapshots, capped at `MAX_UNDO` (100).
 
 `pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`):
-- `pdfnotes-desktop [file.pdf]`. Open: toolbar / Cmd+O / drag-and-drop. Keys: ←/→/PgUp/PgDn page,
-  Home/End first/last, ↑/↓ pan, +/- zoom, 0 fit width, 1 actual size, Cmd+Q quit.
-  Mouse: scroll pan, pinch/Ctrl+scroll zoom, drag pan.
+- `pdfnotes-desktop [file.pdf]`. UI: full-window light canvas (pages with soft shadows), floating
+  title pill (top centre), floating rounded toolbar (bottom centre, `egui::Area` + `theme::toolbar_frame`)
+  with custom-painted vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots,
+  Undo/Redo/Trash, prev/next page, zoom −/+/FitWidth/100%. No panels — the canvas owns the whole window;
+  the toolbar is an overlay (`Area`, `Order::Foreground`), pointer presses over it are ignored by the
+  canvas (`ctx.is_pointer_over_area()`). Keys: ←/→/PgUp/PgDn page, Home/End first/last, ↑/↓ scroll,
+  +/- zoom, 0 fit width, 1 actual size, Cmd+O open, Cmd+Q quit. Mouse: wheel scrolls, pinch/Ctrl+scroll
+  zooms, drag on a page draws, drag on margins scrolls/pans, drag a PDF onto the window to open.
 - `PreviewApp` owns `ViewerState`, `InkCanvas`, `Arc<PdfDocument>`, `textures: HashMap<page,
   PageTexture{key, texture}>`, `pending: Option<RenderKey>`, `failed: Option<RenderKey>`,
   `drag_mode`, `last_pointer`. Flow per frame: poll worker results (upload texture by result key) →
