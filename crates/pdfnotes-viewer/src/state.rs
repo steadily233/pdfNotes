@@ -341,11 +341,22 @@ impl ViewerState {
     /// Indices of all pages whose rectangle overlaps the viewport, in order.
     pub fn visible_pages(&self) -> Vec<usize> {
         (0..self.page_count())
-            .filter(|&page| {
-                self.page_rect(page)
-                    .is_some_and(|(_, top, _, height)| top + height > 0.0 && top < self.viewport.1)
-            })
+            .filter(|&page| self.page_intersects_viewport(page))
             .collect()
+    }
+
+    /// Whether a page's rectangle intersects the viewport.
+    ///
+    /// Unlike [`ViewerState::visible_pages`], the horizontal position counts
+    /// too: when zoomed in and panned sideways a page can be off-screen to the
+    /// left or right and needs no rendering.
+    fn page_intersects_viewport(&self, page: usize) -> bool {
+        self.page_rect(page).is_some_and(|(left, top, width, height)| {
+            top + height > 0.0
+                && top < self.viewport.1
+                && left + width > 0.0
+                && left < self.viewport.0
+        })
     }
 
     /// Rectangle of a page in viewport-local logical pixels as

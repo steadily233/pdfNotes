@@ -105,7 +105,8 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `zoom_by(f)`, `zoom_in()`, `zoom_out()`, `set_zoom(z)`, `fit_width()` (zoom changes keep the
   content point at the viewport centre), `goto_page(i)` (page top -> viewport top, resets pan_x),
   `next_page()`, `prev_page()`, `current_page()` (largest visible area), `visible_pages()`,
-  `page_rect(i) -> (x, y, w, h)` (viewport-local logical px), `page_at(x, y) -> Option<(page, (px, pt)>`
+  `page_rect(i) -> (x, y, w, h)` (viewport-local logical px; `visible_pages()` requires both vertical
+  AND horizontal overlap with the viewport, so a page panned sideways out of view is not rendered), `page_at(x, y) -> Option<(page, (px, pt)>`
   (`None` in gaps/outside), `page_to_screen(i, px, py)`, `screen_to_page(i, x, y)`.
 - `RenderKey { page, spec }`, `dpi_for_zoom(zoom, pixels_per_point)` (=`zoom*ppp*72`, clamped to
   18..600, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,

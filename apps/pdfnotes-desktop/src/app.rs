@@ -181,7 +181,9 @@ impl DocumentTab {
         visible: &[usize],
         allow_dpi_upgrade: bool,
     ) -> Option<String> {
-        self.textures.retain(|page, _| visible.contains(page));
+        // Textures are evicted centrally (after all panes were drawn) so that
+        // two panes showing the same document do not discard each other's
+        // pages; a page already rendered for another pane is reused as-is.
         if self.pending.is_some() {
             return None;
         }
@@ -1472,6 +1474,33 @@ impl PreviewApp {
             );
         } else {
             self.draw_pane(ctx, ui, 0, rect);
+        }
+
+        // Keep the page textures of the tabs that are shown in ANY pane: when
+        // the same document is open in both panes, scrolling one pane must not
+        // throw away the pages the other pane still shows (or re-request them).
+        self.prune_textures_to_visible_panes();
+    }
+
+    /// Drops page textures of tabs/pages that no pane needs right now.
+    /// Textures are still only *requested* for pages visible in some pane;
+    /// `request_renders` no longer evicts per pane.
+    fn prune_textures_to_visible_panes(&mut self) {
+        let pane_count = if self.split { 2 } else { 1 };
+        let mut needed: HashMap<u64, std::collections::HashSet<usize>> = HashMap::new();
+        for pane in &self.panes[..pane_count] {
+            if let Some(tab_id) = pane.tab {
+                needed
+                    .entry(tab_id)
+                    .or_default()
+                    .extend(pane.state.visible_pages());
+            }
+        }
+        for tab in &mut self.tabs {
+            match needed.get(&tab.id) {
+                Some(pages) => tab.textures.retain(|page, _| pages.contains(page)),
+                None => tab.textures.clear(),
+            }
         }
     }
 

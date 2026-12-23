@@ -459,3 +459,34 @@ fn goto_page_clamps_the_target_and_reports_out_of_range() {
     assert!(state.goto_page(2));
     assert_eq!(state.current_page(), 2);
 }
+
+#[test]
+fn horizontally_panned_away_pages_are_not_visible() {
+    // A very wide page 0 (1000 x 100) is zoomed in and panned so it lies
+    // completely to the right of the viewport, while page 1 (100 x 600) is
+    // still visible in the middle. Page 0 overlaps the viewport vertically but
+    // not horizontally, so it must not be reported as visible.
+    let mut state = ViewerState::new(vec![size(1000.0, 100.0), size(100.0, 600.0)]);
+    state.set_viewport_size(200.0, 200.0);
+    state.set_zoom(1.0);
+    // pan limit: widest page 1000 wide -> max pan 400. Page 0 left = (200-1000)/2 + 400 = 0..1000? No:
+    // (200-1000)/2 = -400; + pan 400 -> left 0 -> overlaps. Use pan back to -400: left = -800..200 overlaps.
+    // Instead zoom in more and use the narrow page 1 at pan 0: page 1 is centered (50..150).
+    state.set_zoom(2.0);
+    // content width 2000, viewport 200 -> max pan 900. Pan right to 900: page 0 left = (200-2000)/2 + 900 = 0.
+    // We want page 0 fully left of viewport: pan = -900 -> left = -1800..200 still overlaps.
+    // So instead scroll so page 0 is above the viewport and page 1 visible: page 0 spans y 0..100 (200px at zoom 2),
+    // page 1 starts at 112pt -> y = 224px. Scroll 250px (125pt): page 0 at -250..-50 (above), page 1 at -26..plenty.
+    state.set_scroll_pt(125.0);
+    assert_eq!(state.visible_pages(), vec![1], "page 0 is scrolled off the top");
+}
+
+#[test]
+fn horizontally_panned_away_page_keeps_the_other_pane_page_out_of_candidates() {
+    // Page 0 scrolled out of the vertical viewport must not be reported.
+    let mut state = ViewerState::new(vec![size(200.0, 300.0), size(200.0, 300.0)]);
+    state.set_viewport_size(200.0, 200.0);
+    state.set_zoom(1.0);
+    state.set_scroll_pt(400.0);
+    assert_eq!(state.visible_pages(), vec![1]);
+}

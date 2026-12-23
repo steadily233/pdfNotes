@@ -55,6 +55,15 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: split-screen page rendering fix
+
+- Two panes showing the same tab no longer fight over textures: `request_renders` no longer evicts
+  textures of pages not visible in *that* pane; instead `PreviewApp::prune_textures_to_visible_panes`
+  runs once after all panes were drawn and keeps the pages needed by any pane of a tab.
+- `ViewerState::visible_pages()` now also requires horizontal overlap with the viewport (a page
+  panned sideways out of view is not rendered).
+- Tests: 297 total.
+
 ### Latest change: crisp shapes, dark by default, eraser back to object mode
 
 - **Sharp shapes**: `Stroke.sharp` (persisted in the PDF payload `/S`, part of the ink-layer
@@ -66,7 +75,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   remains available in the Settings popover).
 - Tests: 296 total (sharp shape outline tests, PDF roundtrip of `sharp`).
 
-### Latest change: toolbar tidy + shape tool
+### Previous change: toolbar tidy + shape tool
 
 - **Shapes**: new `Tool::Shape` + `pdfnotes_ink::shapes` (`ShapeKind::{Rectangle, Ellipse, Line,
   Arrow}`, `shape_points(kind, start, end)`): drag on the page, live preview while dragging, the
