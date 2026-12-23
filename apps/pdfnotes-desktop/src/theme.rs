@@ -33,6 +33,8 @@ pub const SCROLLBAR_TRACK: Color32 = Color32::from_black_alpha(12);
 pub const SCROLLBAR_HANDLE: Color32 = Color32::from_black_alpha(70);
 /// Scrollbar handle while hovered or dragged.
 pub const SCROLLBAR_HANDLE_ACTIVE: Color32 = Color32::from_black_alpha(120);
+/// Subtle accent frame around the focused pane while split.
+pub const FOCUS_BORDER: Color32 = Color32::from_rgba_premultiplied(0x1C, 0x49, 0x90, 150);
 /// Background of a tab that is shown in the non-focused split pane.
 pub const TAB_SECONDARY_FILL: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF4);
 /// Error text color.

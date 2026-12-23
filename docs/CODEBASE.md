@@ -234,15 +234,20 @@ one undo step per erase gesture).
   → save dialog → `Session::create_notebook_at` → opens in a tab. Popovers close on canvas press,
   Escape or toggling the button. The file name lives in the window title (focused tab).
 - **Tabs & panes**: `tabs: Vec<DocumentTab>` where `DocumentTab { id, title, path, session, worker,
-  textures, pending, failed }` (one session + renderer + texture cache per tab) and
-  `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. `split: bool` shows pane 0
-  (left) and pane 1 (right) side by side, each with its own camera; both panes may show the same tab
-  (shared ink, independent scroll/zoom). `focused_pane` receives toolbar actions, shortcuts and ink
-  input; pressing in a pane focuses it. Tab clicks assign the tab to the focused pane (in split mode
-  the other pane swaps to the previously shown tab). Closing a tab saves it if dirty, falls back to
-  a neighbouring tab and turns split off when fewer than two tabs remain (`×` or Cmd/Ctrl+W).
-  Opening a file that is already open focuses its tab. Every tab syncs/autosaves independently
-  (`save_all`, `save_on_exit`, `autosave` iterate all tabs); Cmd/Ctrl+S saves all dirty tabs.
+  textures, pending, failed, failed_save_revision }` (one session + renderer + texture cache per
+  tab) and `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. `split: bool`
+  shows pane 0 (left) and pane 1 (right) side by side, separated by a 6 px draggable divider
+  (`split_ratio`, clamped 0.15..=0.85); each pane has its own camera, and both panes may show the
+  same tab (shared ink, independent scroll/zoom). Split can be enabled with a single tab (same
+  document in both panes) and stays on across tab closes as long as any tab remains. The focused
+  pane gets a subtle accent frame (`theme::FOCUS_BORDER`) and receives toolbar actions, shortcuts
+  and ink input; pressing in a pane focuses it. Tab clicks assign the tab to the focused pane (in
+  split mode, if the other pane already shows that tab and this pane had one, the tabs swap).
+  Closing a tab saves it if dirty and falls back to a neighbouring tab (`×` or Cmd/Ctrl+W). Opening
+  a file that is already open focuses its tab. Every tab syncs/autosaves independently (`save_all`,
+  `save_on_exit`, `autosave` iterate all tabs); Cmd/Ctrl+S saves all dirty tabs. A failed autosave
+  is not retried for the same ink revision (`DocumentTab::failed_save_revision`), so permission
+  errors do not spam; new edits or manual save retry.
 - Rendering: the worker rasterizes pages with `PdfDocument::render_page_content` (no annotation
   appearances) so ink is always drawn from the editable canvas; `draw_pane` sets the pane viewport,
   handles wheel/pinch zoom at the cursor (Shift+wheel pans horizontally), pointer gestures and
@@ -273,7 +278,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 266)
+cargo test --workspace                 # all tests (currently 267)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

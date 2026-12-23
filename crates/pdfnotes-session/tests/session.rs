@@ -496,3 +496,36 @@ fn create_notebook_rejects_zero_pages() {
 
     assert!(matches!(err, pdfnotes_core::Error::InvalidSpec(_)), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn save_to_file_falls_back_to_writing_in_place_when_the_directory_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.pdf");
+    std::fs::write(&path, two_page_pdf()).unwrap();
+    let mut session = Session::open(two_page_pdf()).unwrap();
+    draw_dot_on(&mut session, 0);
+    session.sync(1);
+
+    // A read-only directory rejects the sibling temp file (EACCES); the
+    // existing target file itself is still writable.
+    let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(dir.path(), perms).unwrap();
+
+    let result = session.save_to_file(&path);
+
+    let mut restore = std::fs::metadata(dir.path()).unwrap().permissions();
+    restore.set_mode(0o755);
+    std::fs::set_permissions(dir.path(), restore).unwrap();
+
+    assert!(
+        result.unwrap(),
+        "the in-place fallback must save the document"
+    );
+    assert!(!dir.path().join(".doc.pdf.pdfnotes-tmp").exists());
+    let reopened = Session::open_file(&path).unwrap();
+    assert_eq!(reopened.ink().strokes().len(), 1);
+}

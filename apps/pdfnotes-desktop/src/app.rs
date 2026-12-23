@@ -100,6 +100,9 @@ struct DocumentTab {
     pending: Option<RenderKey>,
     /// Key whose render failed; not retried until the zoom/page changes.
     failed: Option<RenderKey>,
+    /// Ink revision at which the last autosave failed; autosave is not retried
+    /// for the same revision (manual save and new edits retry again).
+    failed_save_revision: Option<u64>,
 }
 
 impl DocumentTab {
@@ -118,6 +121,7 @@ impl DocumentTab {
             textures: HashMap::new(),
             pending: None,
             failed: None,
+            failed_save_revision: None,
         }
     }
 
@@ -223,6 +227,9 @@ pub struct PreviewApp {
     next_tab_id: u64,
     panes: [Pane; 2],
     split: bool,
+    /// Share of the workspace width given to the left pane while split
+    /// (0.15..=0.85, adjusted by dragging the divider).
+    split_ratio: f32,
     /// Pane that receives keyboard shortcuts and toolbar actions (0 = left).
     focused_pane: usize,
     drag_mode: DragMode,
@@ -256,6 +263,7 @@ impl PreviewApp {
             next_tab_id: 1,
             panes: [Pane::empty(), Pane::empty()],
             split: false,
+            split_ratio: 0.5,
             focused_pane: 0,
             drag_mode: DragMode::None,
             drag_pane: 0,
@@ -332,12 +340,13 @@ impl PreviewApp {
         let new_state = self.viewer_for_tab(Some(tab_id));
         if self.split {
             let other = 1 - pane;
-            if self.panes[other].tab == Some(tab_id) {
-                let previous = self.panes[pane].tab;
+            if self.panes[other].tab == Some(tab_id)
+                && let Some(previous) = self.panes[pane].tab
+            {
                 self.panes[pane].tab = Some(tab_id);
                 self.panes[pane].state = new_state;
-                self.panes[other].tab = previous;
-                self.panes[other].state = self.viewer_for_tab(previous);
+                self.panes[other].tab = Some(previous);
+                self.panes[other].state = self.viewer_for_tab(Some(previous));
                 return;
             }
         }
@@ -351,12 +360,20 @@ impl PreviewApp {
             self.focused_pane = 0;
             return;
         }
-        if self.tabs.len() < 2 {
+        if self.tabs.is_empty() {
             return;
         }
         self.split = true;
+        if self.panes[0].tab.is_none()
+            && let Some(first) = self.tabs.first().map(|tab| tab.id)
+        {
+            self.panes[0].tab = Some(first);
+            self.panes[0].state = self.viewer_for_tab(Some(first));
+        }
         let active = self.panes[0].tab;
         if self.panes[1].tab.is_none() || self.panes[1].tab == active {
+            // Prefer a second document; with only one tab both panes show it
+            // (shared ink, independent scroll/zoom).
             let secondary = self
                 .tabs
                 .iter()
@@ -487,17 +504,8 @@ impl PreviewApp {
                 self.panes[pane_index].state = self.viewer_for_tab(Some(fallback));
             }
         }
-        if self.split {
-            if self.tabs.len() < 2 {
-                self.split = false;
-                self.focused_pane = 0;
-            } else if self.panes[0].tab == self.panes[1].tab {
-                let first = self.panes[0].tab;
-                if let Some(other) = remaining.iter().copied().find(|id| Some(*id) != first) {
-                    self.panes[1].tab = Some(other);
-                    self.panes[1].state = self.viewer_for_tab(Some(other));
-                }
-            }
+        if !self.split {
+            self.focused_pane = 0;
         }
     }
 
@@ -518,10 +526,14 @@ impl PreviewApp {
                 continue;
             }
             match tab.session.save_to_file(&tab.path) {
-                Ok(true) => saved_any = true,
+                Ok(true) => {
+                    saved_any = true;
+                    tab.failed_save_revision = None;
+                }
                 Ok(false) => {}
                 Err(err) => {
                     error = Some(format!("Save failed: {err}"));
+                    tab.failed_save_revision = Some(tab.session.ink().revision());
                     break;
                 }
             }
@@ -557,11 +569,18 @@ impl PreviewApp {
         let mut error = None;
         for tab in &mut self.tabs {
             tab.session.sync(now);
-            if tab.session.autosave_due(now) {
+            let revision = tab.session.ink().revision();
+            if tab.session.autosave_due(now) && tab.failed_save_revision != Some(revision) {
                 match tab.session.save_to_file(&tab.path) {
-                    Ok(true) => autosaved = true,
+                    Ok(true) => {
+                        autosaved = true;
+                        tab.failed_save_revision = None;
+                    }
                     Ok(false) => {}
-                    Err(err) => error = Some(format!("Autosave failed: {err}")),
+                    Err(err) => {
+                        error = Some(format!("Autosave failed: {err}"));
+                        tab.failed_save_revision = Some(revision);
+                    }
                 }
             }
         }
@@ -1022,8 +1041,8 @@ impl PreviewApp {
                 ui,
                 Icon::SplitView,
                 self.split,
-                self.split || self.tabs.len() >= 2,
-                "Split screen: two documents side by side",
+                self.split || !self.tabs.is_empty(),
+                "Split screen: two panes side by side (different or same document)",
             ) {
                 toggle_split = true;
             }
@@ -1200,28 +1219,72 @@ impl PreviewApp {
     // --- canvas / panes ------------------------------------------------------
 
     /// Draws the workspace: one pane, or two panes side by side while split.
+    /// The divider can be dragged to resize the panes; the focused pane gets a
+    /// subtle accent frame.
     fn workspace(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let (rect, _response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        if self.split && rect.width() > 60.0 {
-            let gap = 2.0;
-            let half = (rect.width() - gap) / 2.0;
-            let left = egui::Rect::from_min_size(rect.min, egui::vec2(half, rect.height()));
-            let right = egui::Rect::from_min_size(
-                egui::pos2(rect.min.x + half + gap, rect.min.y),
-                egui::vec2(half, rect.height()),
+        if self.split && rect.width() > 160.0 {
+            const GAP: f32 = 6.0;
+            let usable = (rect.width() - GAP).max(1.0);
+            let left_width = (usable * self.split_ratio).clamp(80.0, (usable - 80.0).max(80.0));
+            let left = egui::Rect::from_min_size(rect.min, egui::vec2(left_width, rect.height()));
+            let divider_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + left_width, rect.min.y),
+                egui::vec2(GAP, rect.height()),
             );
+            let right = egui::Rect::from_min_size(
+                egui::pos2(divider_rect.max.x, rect.min.y),
+                egui::vec2(rect.width() - left_width - GAP, rect.height()),
+            );
+
+            // Interaction is registered inside the gap, which belongs to
+            // neither pane, so dragging the divider never draws on a page.
+            let divider = ui.interact(
+                divider_rect,
+                egui::Id::new("split-divider"),
+                egui::Sense::click_and_drag(),
+            );
+            let divider_active = divider.hovered() || divider.dragged();
+            if divider_active {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if divider.dragged()
+                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+            {
+                self.split_ratio = ((pos.x - rect.min.x) / rect.width()).clamp(0.15, 0.85);
+            }
+
             self.draw_pane(ctx, ui, 0, left);
             self.draw_pane(ctx, ui, 1, right);
-            let divider = egui::Rect::from_min_size(
-                egui::pos2(rect.min.x + half, rect.min.y),
-                egui::vec2(gap, rect.height()),
+
+            let painter = ui.painter();
+            let line = egui::Rect::from_center_size(
+                divider_rect.center(),
+                egui::vec2(
+                    if divider_active { 3.0 } else { 1.0 },
+                    divider_rect.height(),
+                ),
             );
-            ui.painter()
-                .rect_filled(divider, egui::CornerRadius::ZERO, theme::TOOLBAR_BORDER);
+            painter.rect_filled(
+                line,
+                egui::CornerRadius::ZERO,
+                if divider_active {
+                    theme::ACCENT
+                } else {
+                    theme::TOOLBAR_BORDER
+                },
+            );
+            let focused_rect = if self.focused_pane == 0 { left } else { right };
+            painter.rect_stroke(
+                focused_rect.shrink(1.0),
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(2.0, theme::FOCUS_BORDER),
+                egui::StrokeKind::Inside,
+            );
         } else {
             self.draw_pane(ctx, ui, 0, rect);
         }

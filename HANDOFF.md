@@ -55,7 +55,22 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
-### Latest change: new notebooks, tabs and split screen
+### Latest change: save fallback + split-screen rework
+
+- **`Autosave failed: … Operation not permitted`**: caused by saving into macOS TCC-protected
+  folders (`~/Downloads`, `~/Desktop`, `~/Documents`): the save/open dialog grants the target file
+  (`com.apple.macl`) but not the directory, so writing a sibling `.tmp` file + rename failed with
+  `EPERM`. `write_atomic` now falls back to overwriting the target in place when temp creation or
+  rename fails (atomic path stays primary when available). Failed autosaves are not retried for the
+  same ink revision (no error spam; new edits / Cmd+S retry). Stale `.pdfnotes-tmp` files from the
+  old version were removed from `~/Downloads`.
+- **Split screen reworked**: draggable divider (`split_ratio`, 6 px gap, `ResizeHorizontal` cursor,
+  accent highlight); focused pane framed subtly in accent; split works with a single tab (same
+  document in both panes, independent cameras); split stays on when tabs are closed as long as one
+  remains; tab click swaps only when the pane already had a tab (otherwise both panes may share it).
+  Test: session read-only-directory fallback test (267 total).
+
+### Previous change: new notebooks, tabs and split screen
 
 - **New notebook without an existing PDF**: `pdfnotes_pdf::{new_notebook, new_notebook_with_size}`
   (A4, `n` pages, blank or 5 mm grid content stream) + `Session::{create_notebook, create_notebook_at}`

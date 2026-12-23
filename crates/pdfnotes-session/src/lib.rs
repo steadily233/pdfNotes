@@ -222,17 +222,29 @@ impl Session {
     }
 }
 
-/// Writes `bytes` to `path` via a temporary sibling file and a rename.
+/// Writes `bytes` to `path`: first via a temporary sibling file and a rename
+/// (atomic replace, so an interrupted write never truncates the target).
+///
+/// Some locations — notably macOS TCC-protected folders like `Downloads`,
+/// where the open/save dialog granted access to the target file itself but not
+/// to the directory — allow writing the target file but reject creating or
+/// renaming a sibling temp file (`EPERM`). In that case the bytes are written
+/// directly into the existing target file instead.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let file_name = path.file_name().map_or_else(
         || "document.pdf".to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
     let temp = path.with_file_name(format!(".{file_name}.pdfnotes-tmp"));
-    fs::write(&temp, bytes)?;
-    if let Err(err) = fs::rename(&temp, path) {
+
+    if fs::write(&temp, bytes).is_ok() {
+        if fs::rename(&temp, path).is_ok() {
+            return Ok(());
+        }
+        // Rename over the target was rejected: drop the temp file and fall
+        // back to overwriting the target in place.
         let _ = fs::remove_file(&temp);
-        return Err(err.into());
     }
+    fs::write(path, bytes)?;
     Ok(())
 }
