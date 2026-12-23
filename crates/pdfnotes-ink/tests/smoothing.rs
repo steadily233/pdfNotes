@@ -1,7 +1,8 @@
 //! Tests for stroke stabilization (input smoothing) and curve smoothing.
 
 use pdfnotes_ink::smoothing::{
-    DEFAULT_STABILIZER_STRENGTH, MAX_STABILIZER_STRENGTH, Stabilizer, smooth_stroke,
+    CATCH_UP_DISTANCE_PT, DEFAULT_STABILIZER_STRENGTH, MAX_STABILIZER_STRENGTH, Stabilizer,
+    smooth_stroke,
 };
 use pdfnotes_ink::{InkPoint, StrokeSize, StrokeStyle};
 
@@ -184,4 +185,21 @@ fn three_sizes_are_ordered_for_pen_and_highlighter() {
     assert_eq!(StrokeSize::Small.scale(), 0.6);
     assert_eq!(StrokeSize::Medium.scale(), 1.0);
     assert_eq!(StrokeSize::Large.scale(), 1.8);
+}
+
+#[test]
+fn default_strength_is_a_gentle_filter() {
+    assert_eq!(DEFAULT_STABILIZER_STRENGTH, 0.35);
+}
+
+#[test]
+fn large_jumps_catch_up_immediately() {
+    let mut stabilizer = Stabilizer::new(0.9);
+    stabilizer.push(p(0.0, 0.0));
+    // Small step -> lagging smoothed position.
+    let small = stabilizer.push(p(6.0, 0.0));
+    assert!(small.x < 6.0);
+    // Jump beyond the catch-up threshold -> snaps to the raw pointer.
+    let jump = p(CATCH_UP_DISTANCE_PT + 30.0, 0.0);
+    assert_eq!(stabilizer.push(jump), jump);
 }

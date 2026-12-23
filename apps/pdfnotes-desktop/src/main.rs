@@ -25,6 +25,7 @@
 
 mod app;
 mod icons;
+mod ink_layer;
 mod prefs;
 mod theme;
 mod worker;

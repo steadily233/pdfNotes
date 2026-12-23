@@ -1,19 +1,20 @@
-//! Ink rendering: variable-width stroke outlines (Excalidraw look).
+//! Ink rendering front-end: triangle meshes for the live stroke and fill
+//! polygons for the rasterized ink layer.
 //!
-//! The outline is produced by [`freehand::stroke_shape`] — a port of
-//! `perfect-freehand` (the algorithm behind Excalidraw's freehand strokes) —
-//! and triangulated as a simple ribbon strip. Strip triangulation is linear in
-//! the point count and stays correct even when a stroke crosses itself, unlike
-//! ear-clipping a self-intersecting outline polygon.
+//! The geometry comes from [`crate::ribbon`] (GoodNotes-style smooth ribbons).
+//! Two consumers:
+//!
+//! * [`stroke_outline`] triangulates a ribbon into a mesh (painted with
+//!   `egui::Mesh` while a stroke is being drawn, cheap enough per frame),
+//! * [`stroke_fill_path`] returns the closed outline polygon for nonzero
+//!   winding rasterization (the committed ink layer is rendered into a texture
+//!   with `vello_cpu`; nonzero fill renders self-crossing strokes correctly).
 
-use crate::freehand::{self, StrokeShape, THINNING};
 use crate::geometry::InkPoint;
-use crate::stroke::{Stroke, StrokeKind};
+use crate::ribbon::{RibbonShape, build_ribbon};
+use crate::stroke::Stroke;
 
 /// Triangulated ink geometry of a stroke in page coordinates.
-///
-/// Vertices are in page points; triangles index into `vertices`. Painted as a
-/// filled triangle mesh.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Outline {
     /// Mesh vertices in page coordinates.
@@ -22,31 +23,40 @@ pub struct Outline {
     pub triangles: Vec<[u32; 3]>,
 }
 
-/// Builds the triangulated ink outline of a stroke.
-///
-/// Uses the stroke's stored pressures when they match its points, otherwise
-/// simulates pressure from the drawing speed (Excalidraw behaviour). The
-/// highlighter thins less than the pen (it stays wide and marker-like).
+/// Builds the triangulated mesh of a stroke (used for the live preview).
 pub fn stroke_outline(stroke: &Stroke) -> Outline {
-    // A single tap is a dot (a filled disc of the nominal stroke width).
-    if let [only] = stroke.points.as_slice() {
-        return disc(*only, stroke.style.width_pt / 2.0);
-    }
-
-    let thinning = match stroke.style.kind {
-        StrokeKind::Pen => THINNING,
-        StrokeKind::Highlighter => 0.15,
-    };
-    let pressures =
-        (stroke.pressures.len() == stroke.points.len()).then_some(stroke.pressures.as_slice());
-    let shape = freehand::stroke_shape(&stroke.points, pressures, stroke.style.width_pt, thinning);
-    triangulate(shape)
+    triangulate(build_ribbon(stroke))
 }
 
-/// Triangulates a [`StrokeShape`] into a mesh.
-fn triangulate(shape: StrokeShape) -> Outline {
+/// Builds the closed fill polygon of a stroke in page coordinates (no repeated
+/// closing point).
+///
+/// Intended for nonzero-winding fill: crossings and loops of the stroke are
+/// filled correctly without holes.
+pub fn stroke_fill_path(stroke: &Stroke) -> Vec<InkPoint> {
+    match build_ribbon(stroke) {
+        RibbonShape::Dot { ring, .. } => ring,
+        RibbonShape::Ribbon {
+            left,
+            right,
+            start_cap,
+            end_cap,
+        } => {
+            let mut polygon =
+                Vec::with_capacity(left.len() + right.len() + start_cap.len() + end_cap.len());
+            polygon.extend(left);
+            polygon.extend(end_cap);
+            polygon.extend(right.into_iter().rev());
+            polygon.extend(start_cap);
+            polygon
+        }
+    }
+}
+
+/// Triangulates a ribbon as a simple strip plus cap fans.
+fn triangulate(shape: RibbonShape) -> Outline {
     match shape {
-        StrokeShape::Dot { center, ring } => {
+        RibbonShape::Dot { center, ring } => {
             if ring.len() < 3 {
                 return Outline::default();
             }
@@ -57,9 +67,9 @@ fn triangulate(shape: StrokeShape) -> Outline {
             for point in ring {
                 ring_indices.push(push(&mut vertices, point));
             }
-            for i in 0..ring_indices.len() {
-                let a = ring_indices[i];
-                let b = ring_indices[(i + 1) % ring_indices.len()];
+            for index in 0..ring_indices.len() {
+                let a = ring_indices[index];
+                let b = ring_indices[(index + 1) % ring_indices.len()];
                 triangles.push([center_index, a, b]);
             }
             Outline {
@@ -67,38 +77,36 @@ fn triangulate(shape: StrokeShape) -> Outline {
                 triangles,
             }
         }
-        StrokeShape::Ribbon {
+        RibbonShape::Ribbon {
             left,
             right,
             start_cap,
             end_cap,
         } => {
             let count = left.len();
-            // A degenerate ribbon (one or no paired points) is a dot around the
-            // midpoint of its only rail pair.
-            if count < 2 {
-                return match (left.first(), right.first()) {
-                    (Some(&l), Some(&r)) => disc(
-                        InkPoint::new((l.0 + r.0) / 2.0, (l.1 + r.1) / 2.0),
-                        (r.0 - l.0).hypot(r.1 - l.1) / 2.0 + 1e-3,
-                    ),
-                    _ => Outline::default(),
-                };
+            if count < 2 || right.len() != count {
+                return Outline::default();
             }
             let mut vertices = Vec::with_capacity(count * 2 + start_cap.len() + end_cap.len());
             let mut triangles = Vec::with_capacity(count * 2 + start_cap.len() + end_cap.len());
 
             let mut left_index = Vec::with_capacity(count);
             let mut right_index = Vec::with_capacity(count);
-            for i in 0..count {
-                left_index.push(push(&mut vertices, left[i]));
-                right_index.push(push(&mut vertices, right[i]));
+            for index in 0..count {
+                left_index.push(push(&mut vertices, left[index]));
+                right_index.push(push(&mut vertices, right[index]));
             }
-
-            // Body strip between the left and right rails.
-            for i in 0..count - 1 {
-                triangles.push([left_index[i], right_index[i], right_index[i + 1]]);
-                triangles.push([left_index[i], right_index[i + 1], left_index[i + 1]]);
+            for index in 0..count - 1 {
+                triangles.push([
+                    left_index[index],
+                    right_index[index],
+                    right_index[index + 1],
+                ]);
+                triangles.push([
+                    left_index[index],
+                    right_index[index + 1],
+                    left_index[index + 1],
+                ]);
             }
 
             // Start cap fan: right[0] -> start_cap -> left[0].
@@ -109,7 +117,6 @@ fn triangulate(shape: StrokeShape) -> Outline {
                 left_index[0],
                 &start_cap,
             );
-
             // End cap fan: left[last] -> end_cap -> right[last].
             fan_cap(
                 &mut vertices,
@@ -127,13 +134,12 @@ fn triangulate(shape: StrokeShape) -> Outline {
     }
 }
 
-/// Triangulates a cap as a fan from `root` through `cap_points` to `end`.
 fn fan_cap(
     vertices: &mut Vec<InkPoint>,
     triangles: &mut Vec<[u32; 3]>,
     root: u32,
     end: u32,
-    cap_points: &[(f32, f32)],
+    cap_points: &[InkPoint],
 ) {
     let mut previous: Option<u32> = None;
     for point in cap_points {
@@ -148,34 +154,8 @@ fn fan_cap(
     }
 }
 
-/// A filled disc (single tap or degenerate ribbon).
-fn disc(center: InkPoint, radius: f32) -> Outline {
-    const SEGMENTS: usize = 24;
-    let mut vertices = Vec::with_capacity(SEGMENTS + 1);
-    let mut triangles = Vec::with_capacity(SEGMENTS);
-    let center_index = push(&mut vertices, (center.x, center.y));
-    let mut ring = Vec::with_capacity(SEGMENTS);
-    for i in 0..SEGMENTS {
-        let angle = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
-        ring.push(push(
-            &mut vertices,
-            (
-                center.x + radius * angle.cos(),
-                center.y + radius * angle.sin(),
-            ),
-        ));
-    }
-    for i in 0..SEGMENTS {
-        triangles.push([center_index, ring[i], ring[(i + 1) % SEGMENTS]]);
-    }
-    Outline {
-        vertices,
-        triangles,
-    }
-}
-
-fn push(vertices: &mut Vec<InkPoint>, point: (f32, f32)) -> u32 {
+fn push(vertices: &mut Vec<InkPoint>, point: InkPoint) -> u32 {
     let index = vertices.len() as u32;
-    vertices.push(InkPoint::new(point.0, point.1));
+    vertices.push(point);
     index
 }

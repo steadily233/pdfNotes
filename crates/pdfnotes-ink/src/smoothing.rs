@@ -10,10 +10,15 @@ use crate::geometry::InkPoint;
 
 /// Stabilizer strength used unless configured otherwise (0 = off, 0.9 = heavy).
 ///
-/// The default is `0.0`: the Excalidraw-like smoothing comes from
-/// `perfect-freehand`'s streamline, not from an input stabilizer. Users who
-/// prefer a GoodNotes-style "steady hand" can raise this in the settings.
-pub const DEFAULT_STABILIZER_STRENGTH: f32 = 0.0;
+/// The default is a gentle GoodNotes-like filter: hand jitter is damped, the
+/// pen follows with a barely noticeable lag, and fast flicks catch up
+/// immediately (see [`CATCH_UP_DISTANCE_PT`]). Users can change it in the
+/// settings.
+pub const DEFAULT_STABILIZER_STRENGTH: f32 = 0.35;
+/// Distance (in points) between the raw pointer and the smoothed position above
+/// which the stabilizer snaps to the raw position, so fast flicks stay
+/// responsive instead of lagging behind.
+pub const CATCH_UP_DISTANCE_PT: f32 = 14.0;
 /// Upper bound for the stabilizer strength.
 pub const MAX_STABILIZER_STRENGTH: f32 = 0.9;
 /// Number of Chaikin refinement passes applied by [`smooth_stroke`].
@@ -54,14 +59,25 @@ impl Stabilizer {
     }
 
     /// Feeds one raw pointer sample and returns the stabilized position.
+    ///
+    /// A small exponential filter (`strength`) removes hand jitter; when the
+    /// pointer jumps further than [`CATCH_UP_DISTANCE_PT`] away from the
+    /// smoothed position (a fast flick), it snaps to the raw position so the
+    /// stroke never lags noticeably behind the pen.
     pub fn push(&mut self, raw: InkPoint) -> InkPoint {
         let alpha = 1.0 - self.strength;
         let next = match self.current {
             None => raw,
-            Some(previous) => InkPoint::new(
-                previous.x + (raw.x - previous.x) * alpha,
-                previous.y + (raw.y - previous.y) * alpha,
-            ),
+            Some(previous) => {
+                if previous.distance_to(raw) > CATCH_UP_DISTANCE_PT {
+                    raw
+                } else {
+                    InkPoint::new(
+                        previous.x + (raw.x - previous.x) * alpha,
+                        previous.y + (raw.y - previous.y) * alpha,
+                    )
+                }
+            }
         };
         self.current = Some(next);
         next

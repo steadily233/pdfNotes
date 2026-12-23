@@ -531,3 +531,31 @@ fn save_to_file_falls_back_to_writing_in_place_when_the_directory_is_read_only()
     let reopened = Session::open_file(&path).unwrap();
     assert_eq!(reopened.ink().strokes().len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn incremental_saves_append_to_the_existing_file_in_place() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.pdf");
+    let mut session = Session::open(two_page_pdf()).unwrap();
+    draw_dot_on(&mut session, 0);
+    session.sync(1);
+
+    // First save of a new file: full write (atomic replace).
+    assert!(session.save_to_file(&path).unwrap());
+    let inode_after_first = std::fs::metadata(&path).unwrap().ino();
+
+    // Second save: incremental update -> appended in place, same inode.
+    draw_dot_on(&mut session, 1);
+    session.sync(2);
+    assert!(session.save_to_file(&path).unwrap());
+    let metadata = std::fs::metadata(&path).unwrap();
+    assert_eq!(metadata.ino(), inode_after_first, "no full rewrite");
+    assert_eq!(metadata.len() as usize, session.current_bytes().len());
+    assert_eq!(std::fs::read(&path).unwrap(), session.current_bytes());
+
+    let reopened = Session::open_file(&path).unwrap();
+    assert_eq!(reopened.ink().strokes().len(), 2);
+}

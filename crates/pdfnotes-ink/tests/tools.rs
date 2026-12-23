@@ -593,9 +593,9 @@ fn points_are_stored_raw_and_smoothed_only_at_render_time() {
 }
 
 #[test]
-fn default_stabilizer_is_off_for_excalidraw_like_ink() {
+fn default_stabilizer_is_a_gentle_goodnotes_like_filter() {
     let canvas = InkCanvas::new(0);
-    assert_eq!(canvas.stabilizer_strength(), 0.0);
+    assert_eq!(canvas.stabilizer_strength(), 0.35);
 }
 
 #[test]
@@ -687,8 +687,8 @@ fn the_stroke_ends_at_the_last_raw_pointer_position_despite_the_stabilizer() {
     assert!(canvas.stabilizer_strength() > 0.0);
 
     canvas.pointer_down(p(10.0, 10.0), page());
-    canvas.pointer_move(p(40.0, 10.0), page());
-    // The stabilizer lags behind: the active stroke ends before x = 40.
+    // A small step (below the catch-up distance) lags behind the pointer.
+    canvas.pointer_move(p(20.0, 10.0), page());
     let active_end = canvas
         .active_stroke()
         .unwrap()
@@ -697,8 +697,22 @@ fn the_stroke_ends_at_the_last_raw_pointer_position_despite_the_stabilizer() {
         .copied()
         .unwrap();
     assert!(
-        active_end.x < 39.0,
-        "stabilizer should still lag: {active_end:?}"
+        active_end.x < 19.0,
+        "stabilizer should still lag on small steps: {active_end:?}"
+    );
+    // A fast flick beyond the catch-up distance snaps to the pointer.
+    canvas.pointer_move(p(120.0, 10.0), page());
+    let flick_end = canvas
+        .active_stroke()
+        .unwrap()
+        .points
+        .last()
+        .copied()
+        .unwrap();
+    assert_eq!(
+        flick_end,
+        p(120.0, 10.0),
+        "fast flicks catch up immediately"
     );
     canvas.pointer_up();
 
@@ -706,7 +720,7 @@ fn the_stroke_ends_at_the_last_raw_pointer_position_despite_the_stabilizer() {
     assert_eq!(committed.points.first().copied(), Some(p(10.0, 10.0)));
     assert_eq!(
         committed.points.last().copied(),
-        Some(p(40.0, 10.0)),
+        Some(p(120.0, 10.0)),
         "the committed stroke must reach the pen position"
     );
 }

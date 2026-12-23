@@ -59,6 +59,7 @@ apps/
     src/prefs.rs               workspace preferences (last open tabs/focus/split), unit-tested
     src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
     src/worker.rs              background render thread (mpsc)
+    src/ink_layer.rs           retained raster ink layer per page (vello_cpu, dirty-rect updates)
     src/main.rs                window setup, optional `[file.pdf]` argument
 docs/CODEBASE.md               this file
 ```
@@ -153,7 +154,9 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 `is_dirty()`, `sync(now_ms) -> bool` (detects edits via `InkCanvas::revision()`, records the
 edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Result<Vec<u8>>`
 (empty `Vec` when clean; writes the ink into the PDF incrementally), `save_to_file(&Path)`
-(atomic temp-file + rename, no sidecar), `autosave_at(&Path, now_ms)`, compaction policy (compacts
+(atomic temp-file + rename, no sidecar; incremental saves **append the suffix to the existing file
+in place** when the file on disk is still the previous revision, avoiding full rewrites of large
+PDFs), `autosave_at(&Path, now_ms)`, compaction policy (compacts
 when incremental updates have grown the file >50 % + 64 KB over the last compact/open size; no
 re-parse after save),
 `insert_page_after(after, PageTemplate, now_ms) -> Result<usize>` (inserts a blank/grid page, shifts
@@ -175,24 +178,19 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
 `ERASER_RADIUS_PT + width/2`), splitting the stroke into pieces (crossing points and pressures
 are interpolated; the first piece keeps the original `StrokeId`, further pieces get fresh ids;
 one undo step per erase gesture).
-- `smoothing`: `Stabilizer::new(strength)` (0..=0.9, **default 0.0 = off**; exponential input
-  filter: `push(raw)` returns the smoothed point, first point passes through). `smooth_stroke` /
-  `smooth_scalars` (3 Chaikin passes) are kept as optional helpers but are **not** used by the
-  commit path anymore — the Excalidraw look comes from `freehand`.
-- `freehand` (faithful Rust port of `perfect-freehand`, the algorithm behind Excalidraw):
-  `stroke_polygon(points, pressures: Option<&[f32]>, width_pt, thinning) -> Vec<(f32,f32)>` returns
-  the closed outline polygon (variable width, round caps, rounded sharp corners, speed-simulated
-  pressure). Defaults match Excalidraw: thinning 0.6 (pen) / 0.15 (highlighter), smoothing 0.5,
-  streamline 0.5, easeOutSine easing; `size = width_pt / sqrt(2)` so the medium-pressure width is
-  the nominal `width_pt`. Pressure is simulated from velocity when no real pressures are given.
-- `outline`: `stroke_outline(&Stroke) -> Outline { vertices, triangles }` builds the perfect-freehand
-  outline and triangulates it as a **ribbon strip** (paired left/right rails + rounded cap fans) —
-  linear in the point count and correct even when a stroke crosses itself (no ear clipping, which
-  fills "holes" in self-intersecting outlines). Single taps become a disc. The desktop app paints
-  the mesh via `egui::Mesh`. Committed-stroke outlines are cached per tab, keyed by stroke id and a
-  cheap geometry signature (`CachedOutline`/`StrokeSignature`: point/pressure counts, first/last
-  point, width, kind): a stroke is only re-outlined when it actually changed; visible strokes are
-  merged into one `egui::Mesh` per page and frame (the active stroke is outlined live).
+- `smoothing`: `Stabilizer::new(strength)` (0..=0.9, **default 0.35** — gentle GoodNotes-like
+  filter; exponential input filter with adaptive catch-up: when the pointer jumps more than
+  `CATCH_UP_DISTANCE_PT` (14 pt) from the smoothed position it snaps to the raw point so fast
+  flicks never lag). `smooth_stroke` / `smooth_scalars` (Chaikin) are kept as optional helpers.
+- `ribbon` (GoodNotes-style ink renderer): turns the sampled centerline into a smooth ribbon —
+  Catmull-Rom spline resampled at ~1.25 pt spacing, nearly constant ballpoint width, gentle
+  touch-down ramp at the start (65 % → 100 % over 1.5 pt) and pen-lift taper at the end
+  (100 % → 30 % over 6 pt), real stylus pressure modulates pen width (65 %..100 %), highlighter is
+  constant-width, both caps are round (8 segments), single taps are discs.
+- `outline`: `stroke_outline(&Stroke) -> Outline { vertices, triangles }` triangulates that ribbon
+  as a strip (used for the live active-stroke preview) and `stroke_fill_path(&Stroke) -> Vec<InkPoint>`
+  returns the closed outline polygon for nonzero-winding rasterization (used by the retained ink
+  layer; crossings and loops fill correctly).
 - `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `size()`, `set_size`,
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
@@ -309,7 +307,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 277)
+cargo test --workspace                 # all tests (currently 281)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

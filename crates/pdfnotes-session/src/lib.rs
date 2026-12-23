@@ -42,6 +42,10 @@ pub struct Session {
     /// File size at open / after the last compacting save; once incremental
     /// updates have grown the file well past this, the session compacts once.
     compact_baseline_len: usize,
+    /// Whether the last [`Session::save`] produced an incremental update (the
+    /// previous bytes plus an appended suffix), so it can be written to disk
+    /// by appending only the suffix instead of rewriting the whole file.
+    last_save_incremental: bool,
     /// Canvas revision at the last [`Session::sync`].
     synced_revision: u64,
     /// Whether the ink changed since the file was opened or last saved.
@@ -76,6 +80,7 @@ impl Session {
             ink,
             bytes,
             compact_baseline_len,
+            last_save_incremental: false,
             synced_revision,
             dirty: false,
             last_edit_ms: None,
@@ -177,13 +182,15 @@ impl Session {
             // grown the file notably, compact once to keep it small.
             let grown_too_much = self.bytes.len()
                 > self.compact_baseline_len + self.compact_baseline_len / 2 + 64 * 1024;
-            if grown_too_much {
+            let (bytes, incremental) = if grown_too_much {
                 let compacted = self.annotated.save_compact()?;
                 self.compact_baseline_len = compacted.len();
-                compacted
+                (compacted, false)
             } else {
-                self.annotated.save()?
-            }
+                (self.annotated.save()?, true)
+            };
+            self.last_save_incremental = incremental;
+            bytes
         };
         self.bytes = bytes.clone();
         self.synced_revision = self.ink.revision();
@@ -196,9 +203,29 @@ impl Session {
     /// sibling file is renamed over the target, so an interrupted write never
     /// leaves a truncated PDF). No-op when the session is clean.
     pub fn save_to_file(&mut self, path: &Path) -> Result<bool> {
+        let previous_len = self.bytes.len();
         let bytes = self.save()?;
         if bytes.is_empty() {
             return Ok(false);
+        }
+        // Fast path: an incremental save is exactly the previous file bytes plus
+        // an appended suffix. If the file on disk is still that previous
+        // revision, append only the suffix — cheap even for huge PDFs and no
+        // full rewrite on every autosave.
+        if self.last_save_incremental && bytes.len() > previous_len {
+            let disk_matches =
+                fs::metadata(path).is_ok_and(|meta| meta.len() == previous_len as u64);
+            if disk_matches {
+                use std::io::Write as _;
+                let appended = (|| -> std::io::Result<()> {
+                    let mut file = fs::OpenOptions::new().append(true).open(path)?;
+                    file.write_all(&bytes[previous_len..])?;
+                    file.sync_data()
+                })();
+                if appended.is_ok() {
+                    return Ok(true);
+                }
+            }
         }
         write_atomic(path, &bytes)?;
         Ok(true)

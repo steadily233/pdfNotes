@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, Stroke, StrokeId, StrokeKind,
-    StrokeSize, Tool, palettes, stroke_outline,
+    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, StrokeSize, Tool, palettes,
+    stroke_outline,
 };
 use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
 use crate::icons::{self, Icon};
+use crate::ink_layer::InkLayer;
 use crate::prefs::{self, WorkspacePrefs};
 use crate::theme;
 use crate::worker::RenderWorker;
@@ -33,43 +34,6 @@ const NOTEBOOK_INITIAL_PAGES: usize = 1;
 struct PageTexture {
     key: RenderKey,
     texture: egui::TextureHandle,
-}
-
-/// A cached outline of one committed stroke plus the signature it was built
-/// from. Any edit (new points, move, scale, partial erase, style change)
-/// alters the signature and triggers a rebuild.
-struct CachedOutline {
-    signature: StrokeSignature,
-    outline: Outline,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct StrokeSignature {
-    points: usize,
-    pressures: usize,
-    first: (f32, f32),
-    last: (f32, f32),
-    width_bits: u32,
-    kind: StrokeKind,
-}
-
-fn stroke_signature(stroke: &Stroke) -> StrokeSignature {
-    let first = stroke
-        .points
-        .first()
-        .map_or((0.0, 0.0), |point| (point.x, point.y));
-    let last = stroke
-        .points
-        .last()
-        .map_or((0.0, 0.0), |point| (point.x, point.y));
-    StrokeSignature {
-        points: stroke.points.len(),
-        pressures: stroke.pressures.len(),
-        first,
-        last,
-        width_bits: stroke.style.width_pt.to_bits(),
-        kind: stroke.style.kind,
-    }
 }
 
 /// Real pointer pressure for this frame, if the platform reported one (e.g.
@@ -214,6 +178,7 @@ impl DocumentTab {
         zoom: f32,
         current_page: usize,
         visible: &[usize],
+        allow_dpi_upgrade: bool,
     ) -> Option<String> {
         self.textures.retain(|page, _| visible.contains(page));
         if self.pending.is_some() {
@@ -229,6 +194,12 @@ impl DocumentTab {
                 .get(&page)
                 .is_some_and(|cached| !needs_rerender(Some(cached.key), wanted));
             if up_to_date || self.failed == Some(wanted) {
+                continue;
+            }
+            // While a zoom gesture is in progress keep showing the existing
+            // texture scaled instead of uploading freshly rasterized pages on
+            // every zoom step (pages without any texture are still rendered).
+            if !allow_dpi_upgrade && self.textures.contains_key(&page) {
                 continue;
             }
             if self.worker.submit(wanted) {
@@ -290,10 +261,14 @@ pub struct PreviewApp {
     close_requested: bool,
     /// Last title sent to the window manager.
     window_title: String,
-    /// Cached ink outlines per tab, keyed by stroke id and a cheap geometry
-    /// signature: a stroke is only re-outlined when it actually changed (new
-    /// stroke, moved, scaled, partially erased), never per frame.
-    outline_cache: HashMap<u64, HashMap<StrokeId, CachedOutline>>,
+    /// Retained rasterized ink layer per `(tab, page)`: committed strokes are
+    /// rasterized once and updated incrementally; each frame draws one quad.
+    ink_layers: HashMap<(u64, usize), InkLayer>,
+    /// Time (seconds, shell clock) of the last zoom change; page rasters and
+    /// ink layer scales are re-rendered once zooming settles.
+    zoom_change_at: f64,
+    /// Last zoom per pane (to detect zoom changes).
+    last_zoom: [f32; 2],
     /// Encoded workspace last written to the preferences file (avoids writing
     /// the file on every frame).
     last_workspace: String,
@@ -322,7 +297,9 @@ impl PreviewApp {
             page_jump_focus: false,
             close_requested: false,
             window_title: String::new(),
-            outline_cache: HashMap::new(),
+            ink_layers: HashMap::new(),
+            zoom_change_at: 0.0,
+            last_zoom: [0.0, 0.0],
             last_workspace: String::new(),
             initial_path,
         };
@@ -1494,6 +1471,21 @@ impl PreviewApp {
             }
         }
 
+        // Detect zoom changes so that expensive re-rasterizations (page
+        // textures and ink layers) wait until zooming settles.
+        let now = ctx.input(|i| i.time);
+        let zoom_after_input = self.panes[pane_index].state.zoom();
+        if (zoom_after_input - self.last_zoom[pane_index]).abs()
+            > zoom_after_input.abs() * 1e-3 + 1e-6
+        {
+            self.zoom_change_at = now;
+            self.last_zoom[pane_index] = zoom_after_input;
+            // Schedule a frame for after the zoom gesture settles so the
+            // deferred sharp re-render actually runs.
+            ctx.request_repaint_after(std::time::Duration::from_millis(180));
+        }
+        let zoom_stable = now - self.zoom_change_at > 0.15;
+
         self.handle_pointer(ui, pane_index, rect);
 
         let painter = ui.painter_at(rect);
@@ -1519,11 +1511,29 @@ impl PreviewApp {
         let zoom = self.panes[pane_index].state.zoom();
         let current_page = self.panes[pane_index].state.current_page();
         let request_error = match self.tab_mut(tab_id) {
-            Some(tab) => tab.request_renders(ctx, zoom, current_page, &visible),
+            Some(tab) => tab.request_renders(ctx, zoom, current_page, &visible, zoom_stable),
             None => None,
         };
         if let Some(err) = request_error {
             self.error = Some(err);
+        }
+
+        // Keep the retained ink layers of the visible pages up to date before
+        // painting (scale changes only once zooming settled; ink edits update
+        // incrementally inside the layer).
+        let desired_layer_scale = zoom * ctx.pixels_per_point();
+        for &page in &visible {
+            let Some(page_size) = self.panes[pane_index].state.page_size(page) else {
+                continue;
+            };
+            self.ensure_ink_layer(
+                ctx,
+                tab_id,
+                page,
+                page_size,
+                desired_layer_scale,
+                zoom_stable,
+            );
         }
 
         for page in visible {
@@ -1551,7 +1561,16 @@ impl PreviewApp {
                     paint_loading_placeholder(&painter, page_rect, page, ctx);
                 }
             }
-            self.paint_ink(&painter, tab_id, pane_index, page, page_rect);
+            // Retained ink layer: one textured quad instead of all strokes.
+            if let Some(layer) = self.ink_layers.get(&(tab_id, page)) {
+                painter.image(
+                    layer.texture_id(),
+                    page_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            self.paint_ink_overlays(&painter, tab_id, pane_index, page, page_rect);
         }
 
         self.paint_eraser_cursor(ctx, &painter, pane_index, rect);
@@ -1714,6 +1733,18 @@ impl PreviewApp {
                 i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
             )
         });
+        // All pointer-move samples of this frame, in order: feeding every
+        // sample (instead of only the latest position) keeps strokes smooth
+        // with high-rate mice / trackpads and digitisers.
+        let moved_samples: Vec<egui::Pos2> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::PointerMoved(sample) => Some(*sample),
+                    _ => None,
+                })
+                .collect()
+        });
 
         if pressed
             && !ctx.is_pointer_over_area()
@@ -1776,19 +1807,39 @@ impl PreviewApp {
                         else {
                             return;
                         };
-                        let local = pos - rect.min;
-                        let mapped = self.panes[pane]
-                            .state
-                            .screen_to_page(page, local.x, local.y);
                         let size = self.panes[pane].state.page_size(page);
-                        if let (Some((page_x, page_y)), Some(size), Some(tab)) =
-                            (mapped, size, self.tab_mut(tab_id))
-                        {
-                            tab.session.ink_mut().pointer_move_with_pressure(
-                                InkPoint::new(page_x, page_y),
-                                pointer_pressure(ctx),
-                                size,
-                            );
+                        let pressure = pointer_pressure(ctx);
+                        let mut fed_last = false;
+                        for sample in &moved_samples {
+                            let local = *sample - rect.min;
+                            let mapped = self.panes[pane]
+                                .state
+                                .screen_to_page(page, local.x, local.y);
+                            if let (Some((page_x, page_y)), Some(size), Some(tab)) =
+                                (mapped, size, self.tab_mut(tab_id))
+                            {
+                                tab.session.ink_mut().pointer_move_with_pressure(
+                                    InkPoint::new(page_x, page_y),
+                                    pressure,
+                                    size,
+                                );
+                            }
+                            fed_last |= *sample == pos;
+                        }
+                        if !fed_last {
+                            let local = pos - rect.min;
+                            let mapped = self.panes[pane]
+                                .state
+                                .screen_to_page(page, local.x, local.y);
+                            if let (Some((page_x, page_y)), Some(size), Some(tab)) =
+                                (mapped, size, self.tab_mut(tab_id))
+                            {
+                                tab.session.ink_mut().pointer_move_with_pressure(
+                                    InkPoint::new(page_x, page_y),
+                                    pressure,
+                                    size,
+                                );
+                            }
                         }
                     }
                     DragMode::Pan => {
@@ -1889,8 +1940,49 @@ impl PreviewApp {
         }
     }
 
-    fn paint_ink(
+    /// Keeps the retained ink layer of one page in sync with the ink canvas.
+    ///
+    /// A layer is created when the page becomes visible; when the zoom scale
+    /// differs clearly from the layer's scale it is rebuilt once zooming has
+    /// settled (an extreme mismatch rebuilds immediately so the ink does not
+    /// stay blurry). Ink edits are applied incrementally by `InkLayer::sync`.
+    fn ensure_ink_layer(
         &mut self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        page: usize,
+        page_size: PageSize,
+        desired_scale: f32,
+        zoom_stable: bool,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let strokes = tab.session.ink().strokes();
+        let key = (tab_id, page);
+        let recreate = match self.ink_layers.get(&key) {
+            None => true,
+            Some(layer) => {
+                let current = layer.scale();
+                let extreme = desired_scale > current * 3.0 || desired_scale < current / 3.0;
+                let mismatch = desired_scale > current * 1.25 || desired_scale < current * 0.6;
+                layer.page_size() != page_size || extreme || (mismatch && zoom_stable)
+            }
+        };
+        if recreate {
+            self.ink_layers.insert(
+                key,
+                InkLayer::new(ctx, page, page_size, desired_scale, strokes),
+            );
+        } else if let Some(layer) = self.ink_layers.get_mut(&key) {
+            layer.sync(strokes);
+        }
+    }
+
+    /// Paints the vector ink preview (active stroke) and selection overlays
+    /// for one page. Committed strokes live in the retained ink layer texture.
+    fn paint_ink_overlays(
+        &self,
         painter: &egui::Painter,
         tab_id: u64,
         pane_index: usize,
@@ -1906,61 +1998,21 @@ impl PreviewApp {
             )
         };
 
-        // Update only the cached outlines of strokes that changed (or are new)
-        // and merge all strokes of this page into one mesh for painting.
-        let mut mesh = egui::Mesh::default();
-        {
-            let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
-                return;
-            };
-            let ink = tab.session.ink();
-            let cache = self.outline_cache.entry(tab_id).or_default();
-            for stroke in ink.strokes_on_page(page) {
-                let signature = stroke_signature(stroke);
-                let entry = cache.entry(stroke.id).or_insert_with(|| CachedOutline {
-                    signature,
-                    outline: stroke_outline(stroke),
-                });
-                if entry.signature != signature {
-                    entry.signature = signature;
-                    entry.outline = stroke_outline(stroke);
-                }
-                append_outline(&mut mesh, &entry.outline, stroke.style.color, &to_screen);
-            }
-        }
-
-        // Drop cache entries of strokes that no longer exist on any page.
-        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
-            let ink = tab.session.ink();
-            if let Some(cache) = self.outline_cache.get_mut(&tab_id) {
-                let count = ink.strokes().len();
-                if cache.len() > count {
-                    let ids: std::collections::HashSet<StrokeId> =
-                        ink.strokes().iter().map(|stroke| stroke.id).collect();
-                    cache.retain(|id, _| ids.contains(id));
-                }
-            }
-        }
-
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
         };
         let ink = tab.session.ink();
-
         if page != ink.page() {
-            if !mesh.is_empty() {
-                painter.add(egui::Shape::mesh(mesh));
-            }
             return;
         }
 
         if let Some(active) = ink.active_stroke() {
             let outline = stroke_outline(active);
+            let mut mesh = egui::Mesh::default();
             append_outline(&mut mesh, &outline, active.style.color, &to_screen);
-        }
-
-        if !mesh.is_empty() {
-            painter.add(egui::Shape::mesh(mesh));
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
         }
 
         if !ink.selection().is_empty() {
@@ -2058,6 +2110,18 @@ impl eframe::App for PreviewApp {
             .show(ctx, |ui| {
                 self.workspace(ctx, ui);
             });
+
+        // Drop ink layers of pages that are no longer visible in any pane.
+        let pane_count = if self.split { 2 } else { 1 };
+        let mut needed: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
+        for pane in &self.panes[..pane_count] {
+            if let Some(tab_id) = pane.tab {
+                for page in pane.state.visible_pages() {
+                    needed.insert((tab_id, page));
+                }
+            }
+        }
+        self.ink_layers.retain(|key, _| needed.contains(key));
 
         self.now_secs = ctx.input(|i| i.time);
         self.autosave(ctx);

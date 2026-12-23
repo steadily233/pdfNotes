@@ -55,6 +55,27 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: drawing engine redesign (GoodNotes feel + retained ink layer)
+
+- **GoodNotes-style ink renderer** (`pdfnotes_ink::ribbon`, replaces the Excalidraw/perfect-freehand
+  port): Catmull-Rom smoothed centerline resampled at ~1.25 pt, near-constant ballpoint width with
+  a gentle touch-down ramp and pen-lift taper, real stylus pressure modulates pen width, constant
+  highlighter width, round caps. `stroke_outline` -> mesh for the live preview,
+  `stroke_fill_path` -> closed polygon for nonzero-winding rasterization.
+- **Input feel**: stabilizer default 0.35 with adaptive catch-up (snaps on jumps > 14 pt, no lag on
+  fast flicks); all `Event::PointerMoved` samples per frame are fed to the canvas.
+- **Performance**: committed strokes are rasterized once per `(tab, page)` into an egui texture via
+  `vello_cpu` (`apps/pdfnotes-desktop/src/ink_layer.rs`). Each frame paints one textured quad per
+  page (+ live vector mesh for the active stroke); edits update only the dirty bbox via
+  `TextureHandle::set_partial` (benchmark: region 400x300 = 0.23 ms vs full 2000x2800 = 27 ms).
+  Zoom changes are debounced: page textures and ink-layer scales re-raster 150 ms after zooming
+  settles (scheduled repaint), old textures shown scaled in between. Non-visible layers evicted.
+- **Saving**: incremental saves append only the suffix directly to the file on disk when it still
+  matches the previous revision (no full rewrite of large PDFs; same inode, verified by a Unix
+  test).
+- Tests: 281 total (ribbon/outline rewritten, stabilizer catch-up, ink layer dirty-rect/scale
+  tests, append-write test).
+
 ### Latest change: eraser & save performance overhaul
 
 - **Eraser**: one single-pass `erase_along(from, to)` per pointer move instead of one
