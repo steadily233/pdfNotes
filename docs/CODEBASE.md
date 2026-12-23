@@ -64,7 +64,8 @@ docs/CODEBASE.md               this file
 Tests live in `crates/*/tests/` (integration-style, public API only):
 `core_types.rs`, `render_document.rs`, `preview_cli.rs`, `ops.rs`, `png_encode.rs`, `pdf_builder.rs`,
 `viewer_scroll.rs`, `render_policy.rs`, `geometry.rs`, `outline.rs`, `smoothing.rs`, `tools.rs`,
-`roundtrip.rs` (pdfnotes-pdf), `session.rs` (pdfnotes-session).
+`roundtrip.rs`, `pages.rs` (pdfnotes-pdf), `session.rs` (pdfnotes-session), `colors.rs`,
+`pressure.rs`, `partial_eraser.rs`, `lasso_scale.rs` (pdfnotes-ink).
 
 ## 3. Public API (what to call)
 
@@ -99,11 +100,6 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `next_page()`, `prev_page()`, `current_page()` (largest visible area), `visible_pages()`,
   `page_rect(i) -> (x, y, w, h)` (viewport-local logical px), `page_at(x, y) -> Option<(page, (px, pt)>`
   (`None` in gaps/outside), `page_to_screen(i, px, py)`, `screen_to_page(i, x, y)`.
-  `set_page_size`, `set_viewport_size`, `zoom()` (logical px per pt), `is_fit_width()`,
-  `content_size()`, `pan()`, `next_page()`, `prev_page()`, `goto_page(0)`, `zoom_in()`,
-  `zoom_out()`, `zoom_by(factor)`, `set_zoom(zoom)` (clamped to `MIN_ZOOM=0.1..=MAX_ZOOM=8`),
-  `fit_width()`, `pan_by(dx, dy)`. Pan = offset of page centre from viewport centre, clamped.
-  Changing pages resets pan; manual zoom survives viewport resizes.
 - `RenderKey { page, spec }`, `dpi_for_zoom(zoom, pixels_per_point)` (=`zoom*ppp*72`, clamped to
   18..600, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
   `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
@@ -132,6 +128,13 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 - `save() -> Result<Vec<u8>>` — incremental update: original bytes + appended objects + xref
   with `/Prev` (`lopdf::IncrementalDocument`); subsequent saves chain from the new bytes.
   `save_compact() -> Result<Vec<u8>>` — full rewrite without stale revisions (`doc.save_to`).
+- Page insertion: `PageTemplate { Blank, Grid }`, `GRID_STEP_PT = 14.173228` (5 mm),
+  `GRID_LINE_WIDTH_PT = 0.4`. `insert_page_after(after, template) -> Result<usize>`:
+  new page with the reference page's `/MediaBox`, inserted into the root page tree right after the
+  top-level kid containing `after` (keeps order for nested trees too; `/Count` +1), content stream
+  empty (`Blank`) or a light gray (`0.86 0.87 0.90 RG`) 5 mm square grid (`Grid`). Returns the new
+  index (`after + 1`); out-of-range `after` -> `PageOutOfRange`. Existing annotations/objects stay
+  untouched (page object ids do not change).
 - `APP_KEY = "pdfnotes"`, `PRIVATE_KEY = "InkData"`, `FORMAT_VERSION = 1`, `LAYER_NAME = "pdfnotes Ink"`.
 
 `pdfnotes-session` (no GUI deps): `Session::open(bytes) -> Result<Self>` / `open_file(&Path)`
@@ -140,7 +143,10 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 `is_dirty()`, `sync(now_ms) -> bool` (detects edits via `InkCanvas::revision()`, records the
 edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Result<Vec<u8>>`
 (empty `Vec` when clean; writes the ink into the PDF incrementally), `save_to_file(&Path)`
-(atomic temp-file + rename, no sidecar), `autosave_at(&Path, now_ms)`.
+(atomic temp-file + rename, no sidecar), `autosave_at(&Path, now_ms)`,
+`insert_page_after(after, PageTemplate, now_ms) -> Result<usize>` (inserts a blank/grid page, shifts
+ink via `InkCanvas::insert_page_at`, writes annotations + incremental save, rebuilds the rasterizer
+bytes, marks the session dirty at `now_ms`). Re-exports `PageTemplate`.
 
 `pdfnotes-ink` (no GUI deps; page coordinates = PDF points, **origin top-left, y down**):
 - `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
@@ -179,6 +185,9 @@ one undo step per erase gesture).
   page-clamped, one undo step) and the interactive gesture trio `begin_scale()`,
   `scale_gesture(factor, PageSize)` (live, absolute factor relative to the gesture snapshot),
   `end_scale()` (one undo step), `cancel_scale()`,
+  `insert_page_at(index)` (insert a blank page slot: strokes on `index` or later shift one page down,
+  same for the active page and undo/redo history; cancels the gesture, clears selection, bumps
+  revision),
   `replace_strokes(Vec<Stroke>)` (load external strokes, e.g. from a PDF: aborts the active
   gesture, clears selection/undo/redo, keeps ids and avoids reusing them), `revision()` (monotonic
   counter bumped on every stroke-list mutation — committed stroke, erase, move, delete,
@@ -208,19 +217,27 @@ one undo step per erase gesture).
 `pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`):
 - `pdfnotes-desktop [file.pdf]`. UI: full-window light canvas (pages with soft shadows), floating
   floating rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
-  vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots, Undo/Redo/Trash
-  (undo/redo = corner arrows), prev/next page, zoom −/+/FitWidth/100%, a "Split" toggle for the
-  partial eraser mode (`EraserMode`); colour swatches for the active tool
-  (`icons::color_swatch_button`, palette from `pdfnotes_ink::palettes`), a compact "Stabiliser"
-  slider (0..=0.9) mapped to `InkCanvas::set_stabilizer_strength`; the file name lives in the
-  window title. Lasso selection shows a blue scale handle at its bottom-right corner: dragging it
+  vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots, colour swatches
+  for the active tool (`icons::color_swatch_button`, palette from `pdfnotes_ink::palettes`),
+  Undo/Redo/Trash (undo/redo = corner arrows), AddPage and Settings, plus the page indicator
+  (`n / m`, click or `G` to jump). Two popovers (`Popover { None, Settings, AddPage }`, floating
+  `theme::popup_frame` area below the toolbar): **Settings** holds the Stabiliser slider (0..=0.9,
+  `InkCanvas::set_stabilizer_strength`) and the "Split eraser" checkbox (`EraserMode::Partial`);
+  **AddPage** offers "Blank page" / "Grid page" (`icons::menu_item`) → `insert_page` calls
+  `Session::insert_page_after(current, template, now)`, rebuilds `ViewerState` (keeps zoom mode,
+  viewport size and jumps to the new page), clears textures and respawns the render worker; the new
+  page is saved via autosave. Popovers close on canvas press, Escape or toggling the button. Zoom
+  has no toolbar controls anymore (pinch/Ctrl+scroll at the cursor, +/-/0/1 keys still work) and
+  there are no page arrow buttons (scroll or ←/→/PgUp/PgDn/Home/End still work). The file name lives
+  in the window title. Lasso selection shows a blue scale handle at its bottom-right corner: dragging it
   scales the selection (`begin_scale`/`scale_gesture`/`end_scale`). Touch/stylus events with
   `force` (`egui::Event::Touch`) are forwarded as pressure (`pointer_down_with_pressure`). No panels — the canvas owns the whole window;
   the toolbar is an overlay (`Area`, `Order::Foreground`), pointer presses over it are ignored by the
   canvas (`ctx.is_pointer_over_area()`). Keys: ←/→/PgUp/PgDn page, Home/End first/last, ↑/↓ scroll,
   +/- zoom, 0 fit width, 1 actual size, Cmd+O open, Cmd+Q quit. Mouse: wheel scrolls, pinch/Ctrl+scroll
   zooms, drag on a page draws, drag on margins scrolls/pans, drag a PDF onto the window to open.
-- `PreviewApp` owns `ViewerState`, `InkCanvas`, `Arc<PdfDocument>`, `textures: HashMap<page,
+- `PreviewApp` owns `session: Option<Session>` + `path`, `ViewerState`, `InkCanvas` (via session),
+  `textures: HashMap<page,
   PageTexture{key, texture}>`, `pending: Option<RenderKey>`, `failed: Option<RenderKey>`,
   `drag_mode`, `last_pointer`. Flow per frame: poll worker results (upload texture by result key) →
   in canvas `state.set_viewport_size` → wheel scroll/zoom → pointer handling → `request_renders`
@@ -265,7 +282,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 240)
+cargo test --workspace                 # all tests (currently 254)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

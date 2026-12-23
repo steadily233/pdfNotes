@@ -33,16 +33,14 @@ pub enum Icon {
     Redo,
     /// Trash can (delete selection).
     Trash,
-    /// Chevron left (previous page).
-    PrevPage,
-    /// Chevron right (next page).
-    NextPage,
-    /// Minus (zoom out).
-    Minus,
-    /// Plus (zoom in).
-    Plus,
-    /// Double arrow (fit width).
-    FitWidth,
+    /// Page with a plus (insert a new page).
+    AddPage,
+    /// Gear (settings menu).
+    Settings,
+    /// Empty page (blank page template).
+    PageBlank,
+    /// Squared page (grid page template).
+    PageGrid,
     /// Filled dot in one of the three stroke sizes.
     SizeDot(StrokeSize),
 }
@@ -85,49 +83,6 @@ pub fn icon_button(
     enabled && response.clicked()
 }
 
-/// A compact text button in the same style as [`icon_button`] (e.g. `100%`).
-/// Returns `true` when clicked.
-pub fn text_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    selected: bool,
-    enabled: bool,
-    tooltip: &str,
-) -> bool {
-    let width = 44.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, BUTTON_SIZE), egui::Sense::click());
-    let hovered = enabled && response.hovered();
-    let background = if selected && enabled {
-        theme::ACCENT
-    } else if hovered {
-        theme::ACCENT_SOFT
-    } else {
-        Color32::TRANSPARENT
-    };
-    let color = if !enabled {
-        theme::ICON_DISABLED
-    } else if selected {
-        theme::ICON_ACTIVE
-    } else {
-        theme::TEXT
-    };
-    {
-        let painter = ui.painter();
-        if background != Color32::TRANSPARENT {
-            painter.rect_filled(rect, egui::CornerRadius::same(9), background);
-        }
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional(12.0),
-            color,
-        );
-    }
-    let response = response.on_hover_text(tooltip);
-    enabled && response.clicked()
-}
-
 /// A round colour swatch button. The swatch is filled with `color`; when
 /// `selected` an accent ring is drawn around it. Returns `true` when clicked.
 pub fn color_swatch_button(
@@ -159,6 +114,35 @@ pub fn color_swatch_button(
         }
     }
     let response = response.on_hover_text(tooltip);
+    enabled && response.clicked()
+}
+
+/// A full-width row for popover menus: icon on the left, label text next to
+/// it. Returns `true` when clicked.
+pub fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(220.0, 36.0), egui::Sense::click());
+    let hovered = enabled && response.hovered();
+    let color = if enabled {
+        theme::TEXT
+    } else {
+        theme::ICON_DISABLED
+    };
+    {
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, egui::CornerRadius::same(8), theme::ACCENT_SOFT);
+        }
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.min.x + 18.0, rect.center().y), vec2(18.0, 18.0));
+        draw_icon(painter, icon_rect, icon, color);
+        painter.text(
+            pos2(rect.min.x + 38.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.5),
+            color,
+        );
+    }
     enabled && response.clicked()
 }
 
@@ -262,42 +246,54 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([norm(rect, 0.43, 0.42), norm(rect, 0.43, 0.72)], stroke);
             painter.line_segment([norm(rect, 0.57, 0.42), norm(rect, 0.57, 0.72)], stroke);
         }
-        Icon::PrevPage | Icon::NextPage => {
-            let flip = matches!(icon, Icon::NextPage);
-            let x = |value: f32| if flip { 1.0 - value } else { value };
-            painter.add(Shape::line(
+        Icon::AddPage => {
+            painter.add(Shape::closed_line(
                 vec![
-                    norm(rect, x(0.62), 0.22),
-                    norm(rect, x(0.36), 0.50),
-                    norm(rect, x(0.62), 0.78),
+                    norm(rect, 0.26, 0.86),
+                    norm(rect, 0.26, 0.16),
+                    norm(rect, 0.62, 0.16),
+                    norm(rect, 0.76, 0.30),
+                    norm(rect, 0.76, 0.86),
                 ],
-                Stroke::new(1.9, color),
+                stroke,
             ));
+            painter.line_segment([norm(rect, 0.36, 0.62), norm(rect, 0.66, 0.62)], stroke);
+            painter.line_segment([norm(rect, 0.51, 0.47), norm(rect, 0.51, 0.77)], stroke);
         }
-        Icon::Minus => {
-            painter.line_segment([norm(rect, 0.22, 0.50), norm(rect, 0.78, 0.50)], stroke);
+        Icon::Settings => {
+            painter.circle_stroke(rect.center(), rect.width() * 0.20, stroke);
+            for spoke in 0..8 {
+                let angle = std::f32::consts::TAU * spoke as f32 / 8.0;
+                let (sin, cos) = angle.sin_cos();
+                let inner =
+                    rect.center() + vec2(cos * rect.width() * 0.28, sin * rect.height() * 0.28);
+                let outer =
+                    rect.center() + vec2(cos * rect.width() * 0.42, sin * rect.height() * 0.42);
+                painter.line_segment([inner, outer], Stroke::new(1.5, color));
+            }
         }
-        Icon::Plus => {
-            painter.line_segment([norm(rect, 0.22, 0.50), norm(rect, 0.78, 0.50)], stroke);
-            painter.line_segment([norm(rect, 0.50, 0.22), norm(rect, 0.50, 0.78)], stroke);
-        }
-        Icon::FitWidth => {
-            painter.line_segment([norm(rect, 0.20, 0.50), norm(rect, 0.80, 0.50)], stroke);
-            for (tip_x, direction) in [(0.20, 1.0), (0.80, -1.0)] {
-                painter.line_segment(
-                    [
-                        norm(rect, tip_x, 0.50),
-                        norm(rect, tip_x + direction * 0.16, 0.34),
-                    ],
-                    stroke,
-                );
-                painter.line_segment(
-                    [
-                        norm(rect, tip_x, 0.50),
-                        norm(rect, tip_x + direction * 0.16, 0.66),
-                    ],
-                    stroke,
-                );
+        Icon::PageBlank | Icon::PageGrid => {
+            let page = Rect::from_min_max(norm(rect, 0.22, 0.12), norm(rect, 0.78, 0.88));
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            if matches!(icon, Icon::PageGrid) {
+                let grid = Stroke::new(1.0, color);
+                for fraction in [0.38, 0.62] {
+                    painter.line_segment(
+                        [norm(rect, fraction, 0.12), norm(rect, fraction, 0.88)],
+                        grid,
+                    );
+                }
+                for fraction in [0.37, 0.63] {
+                    painter.line_segment(
+                        [norm(rect, 0.22, fraction), norm(rect, 0.78, fraction)],
+                        grid,
+                    );
+                }
             }
         }
         Icon::SizeDot(size) => {

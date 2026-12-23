@@ -298,6 +298,25 @@ impl InkCanvas {
         &self.strokes
     }
 
+    /// Inserts a blank page at `index` (zero-based): all strokes on that page
+    /// or later move one page down, and so do the active page and the
+    /// undo/redo history.
+    ///
+    /// Cancels the active gesture, clears the selection and bumps
+    /// [`InkCanvas::revision`] (the document changed).
+    pub fn insert_page_at(&mut self, index: usize) {
+        self.abort_interaction();
+        self.selection.clear();
+        self.scale_gesture = None;
+        shift_pages(&mut self.strokes, index);
+        shift_pages_in_history(&mut self.undo, index);
+        shift_pages_in_history(&mut self.redo, index);
+        if self.page >= index {
+            self.page += 1;
+        }
+        self.revision += 1;
+    }
+
     /// Replaces the whole canvas content with external strokes (for example
     /// annotations loaded from a PDF).
     ///
@@ -1084,4 +1103,19 @@ fn stroke_intersects_polygon(stroke: &Stroke, polygon: &[InkPoint]) -> bool {
         (0..count)
             .any(|index| segments_intersect(a, b, polygon[index], polygon[(index + 1) % count]))
     })
+}
+
+/// Moves every stroke on `index` or later one page down.
+fn shift_pages(strokes: &mut [Stroke], index: usize) {
+    for stroke in strokes {
+        if stroke.page >= index {
+            stroke.page += 1;
+        }
+    }
+}
+
+fn shift_pages_in_history(history: &mut [Vec<Stroke>], index: usize) {
+    for snapshot in history {
+        shift_pages(snapshot, index);
+    }
 }

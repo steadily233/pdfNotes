@@ -26,6 +26,8 @@ use pdfnotes_ink::InkCanvas;
 use pdfnotes_pdf::AnnotatedPdf;
 use pdfnotes_render::PdfDocument;
 
+pub use pdfnotes_pdf::PageTemplate;
+
 /// Milliseconds the session waits after the last edit before autosave is due.
 pub const AUTOSAVE_DEBOUNCE_MS: u64 = 300;
 
@@ -168,6 +170,32 @@ impl Session {
         }
         write_atomic(path, &bytes)?;
         Ok(true)
+    }
+
+    /// Inserts a new page (blank or grid) directly after page `after`
+    /// (zero-based) and returns its index.
+    ///
+    /// The page is added to the PDF, existing ink annotations on later pages
+    /// are shifted along, the rasterizer is rebuilt from the updated bytes and
+    /// the session is marked dirty (with `now_ms` as the edit time) so the
+    /// shell writes the change to disk.
+    pub fn insert_page_after(
+        &mut self,
+        after: usize,
+        template: PageTemplate,
+        now_ms: u64,
+    ) -> Result<usize> {
+        let new_index = self.annotated.insert_page_after(after, template)?;
+        self.ink.insert_page_at(new_index);
+        self.annotated.write_annotations(self.ink.strokes())?;
+        let bytes = self.annotated.save()?;
+        self.annotated = AnnotatedPdf::open(bytes.clone())?;
+        self.pdf = Arc::new(PdfDocument::open(bytes.clone())?);
+        self.bytes = bytes;
+        self.synced_revision = self.ink.revision();
+        self.dirty = true;
+        self.last_edit_ms = Some(now_ms);
+        Ok(new_index)
     }
 
     /// Runs the autosave check for `now_ms` and writes to `path` if due.

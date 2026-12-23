@@ -255,3 +255,114 @@ fn a_stroke_keeps_its_style_through_the_session() {
     let reopened = Session::open(bytes).unwrap();
     assert_eq!(reopened.ink().strokes()[0].style, StrokeStyle::HIGHLIGHTER);
 }
+
+// --- page insertion ---------------------------------------------------------
+
+fn two_page_pdf() -> Vec<u8> {
+    pdfnotes_testkit::PdfBuilder::new()
+        .page(pdfnotes_testkit::PageSpec::blank(200.0, 300.0))
+        .page(pdfnotes_testkit::PageSpec::blank(400.0, 500.0))
+        .build()
+}
+
+fn draw_dot_on(session: &mut Session, page: usize) {
+    let size = session.pdf().page_size(page).unwrap();
+    let ink = session.ink_mut();
+    ink.set_page(page);
+    ink.pointer_down(pdfnotes_ink::InkPoint::new(20.0, 20.0), size);
+    ink.pointer_move(pdfnotes_ink::InkPoint::new(60.0, 40.0), size);
+    ink.pointer_up();
+}
+
+#[test]
+fn insert_blank_page_updates_pages_ink_and_persists() {
+    let mut session = Session::open(two_page_pdf()).unwrap();
+    draw_dot_on(&mut session, 0);
+    draw_dot_on(&mut session, 1);
+    session.sync(1_000);
+    assert!(session.is_dirty());
+
+    let index = session
+        .insert_page_after(0, pdfnotes_pdf::PageTemplate::Blank, 1_000)
+        .unwrap();
+
+    assert_eq!(index, 1);
+    assert_eq!(session.page_count(), 3);
+    let pages: Vec<usize> = session.ink().strokes().iter().map(|s| s.page).collect();
+    assert_eq!(pages, vec![0, 2]);
+    assert_eq!(
+        session.pdf().page_size(1).unwrap(),
+        pdfnotes_core::PageSize::new(200.0, 300.0).unwrap()
+    );
+    assert!(session.is_dirty(), "the new page must be written to disk");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.pdf");
+    std::fs::write(&path, session.current_bytes()).unwrap();
+    assert!(session.save_to_file(&path).unwrap());
+    assert!(!session.is_dirty());
+
+    let reopened = Session::open_file(&path).unwrap();
+    assert_eq!(reopened.page_count(), 3);
+    let pages: Vec<usize> = reopened.ink().strokes().iter().map(|s| s.page).collect();
+    assert_eq!(pages, vec![0, 2]);
+}
+
+#[test]
+fn insert_grid_page_survives_reopen_and_renders_lines() {
+    let mut session = Session::open(two_page_pdf()).unwrap();
+
+    let index = session
+        .insert_page_after(1, pdfnotes_pdf::PageTemplate::Grid, 1_000)
+        .unwrap();
+    assert_eq!(index, 2);
+    let rendered = session
+        .pdf()
+        .render_page(2, pdfnotes_core::RenderSpec::new(72.0).unwrap())
+        .unwrap();
+    let non_white = rendered
+        .rgba()
+        .chunks_exact(4)
+        .filter(|px| px[0] < 250 || px[1] < 250 || px[2] < 250)
+        .count();
+    assert!(non_white > 1_000, "grid lines expected, got {non_white}");
+
+    let bytes = session.save().unwrap();
+    let reopened = Session::open(bytes).unwrap();
+    assert_eq!(reopened.page_count(), 3);
+    assert_eq!(
+        reopened.pdf().page_size(2).unwrap(),
+        pdfnotes_core::PageSize::new(400.0, 500.0).unwrap()
+    );
+    let rendered = reopened
+        .pdf()
+        .render_page(2, pdfnotes_core::RenderSpec::new(72.0).unwrap())
+        .unwrap();
+    let non_white = rendered
+        .rgba()
+        .chunks_exact(4)
+        .filter(|px| px[0] < 250 || px[1] < 250 || px[2] < 250)
+        .count();
+    assert!(non_white > 1_000, "grid must be persisted in the PDF");
+}
+
+#[test]
+fn insert_page_rejects_out_of_range_indices() {
+    let mut session = Session::open(two_page_pdf()).unwrap();
+
+    let err = session
+        .insert_page_after(5, pdfnotes_pdf::PageTemplate::Blank, 1_000)
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            pdfnotes_core::Error::PageOutOfRange {
+                requested: 5,
+                count: 2
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(session.page_count(), 2);
+}

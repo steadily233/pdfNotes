@@ -24,6 +24,8 @@
 //! The crate is pure Rust on top of [`lopdf`], contains no `unsafe` and no
 //! platform-specific code.
 
+use std::fmt::Write as _;
+
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use pdfnotes_core::{Error, PageSize, Result};
 use pdfnotes_ink::{InkPoint, Rgba8, Stroke, StrokeId, StrokeKind, StrokeStyle};
@@ -38,6 +40,20 @@ pub const FORMAT_VERSION: u64 = 1;
 pub const LAYER_NAME: &str = "pdfnotes Ink";
 
 const MIN_HIGHLIGHTER_ALPHA: f32 = 0.12;
+
+/// Distance between the lines of a grid page in PDF points (5 mm).
+pub const GRID_STEP_PT: f32 = 14.173_228;
+/// Stroke width of the grid lines in PDF points.
+pub const GRID_LINE_WIDTH_PT: f32 = 0.4;
+
+/// Template of a page inserted via [`AnnotatedPdf::insert_page_after`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageTemplate {
+    /// Empty white page.
+    Blank,
+    /// White page with a light 5 mm square grid ("karriert").
+    Grid,
+}
 
 /// One ink annotation read from (or written to) a PDF page.
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +246,50 @@ impl AnnotatedPdf {
         Ok(out)
     }
 
+    /// Inserts a new page directly after page `after` (zero-based).
+    ///
+    /// The new page has the same size as the page it follows; its content is
+    /// chosen by `template` (blank or a light 5 mm square grid). Returns the
+    /// zero-based index of the inserted page (`after + 1`).
+    pub fn insert_page_after(&mut self, after: usize, template: PageTemplate) -> Result<usize> {
+        let page_count = self.page_count();
+        if after >= page_count {
+            return Err(Error::PageOutOfRange {
+                requested: after,
+                count: page_count,
+            });
+        }
+        let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
+        let media_box = page_media_box(&self.doc, page_ids[after]);
+
+        let content = match template {
+            PageTemplate::Blank => Vec::new(),
+            PageTemplate::Grid => grid_content(media_box),
+        };
+        let content_id = self.doc.add_object(Stream::new(Dictionary::new(), content));
+
+        let pages_root_id = self.root_pages_id()?;
+        let new_page_id = self.doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_root_id),
+            "MediaBox" => Object::Array(real_array(&media_box)),
+            "Resources" => Dictionary::new(),
+            "Contents" => Object::Reference(content_id),
+        });
+
+        let (mut kids, old_count) = self.root_pages_entry(pages_root_id)?;
+        let insert_at = insertion_index(&self.doc, &kids, after);
+        kids.insert(insert_at, Object::Reference(new_page_id));
+        let pages_root = self
+            .doc
+            .get_dictionary_mut(pages_root_id)
+            .map_err(pdf_err)?;
+        pages_root.set("Kids", Object::Array(kids));
+        pages_root.set("Count", Object::Integer(old_count + 1));
+
+        Ok(after + 1)
+    }
+
     /// Rewrites the complete document from scratch (no stale revisions).
     pub fn save_compact(&mut self) -> Result<Vec<u8>> {
         let mut doc = self.doc.clone();
@@ -239,6 +299,37 @@ impl AnnotatedPdf {
     }
 
     // --- internals ----------------------------------------------------------
+
+    fn root_pages_id(&self) -> Result<ObjectId> {
+        let catalog_id = self
+            .doc
+            .trailer
+            .get(b"Root")
+            .ok()
+            .and_then(|object| object.as_reference().ok())
+            .ok_or_else(|| pdf_err("PDF has no /Root catalog"))?;
+        self.doc
+            .get_dictionary(catalog_id)
+            .ok()
+            .and_then(|catalog| catalog.get(b"Pages").ok())
+            .and_then(|pages| pages.as_reference().ok())
+            .ok_or_else(|| pdf_err("PDF catalog has no /Pages tree"))
+    }
+
+    fn root_pages_entry(&self, pages_root_id: ObjectId) -> Result<(Vec<Object>, i64)> {
+        let dict = self.doc.get_dictionary(pages_root_id).map_err(pdf_err)?;
+        let kids = dict
+            .get(b"Kids")
+            .ok()
+            .and_then(|kids| resolve_array(&self.doc, kids))
+            .ok_or_else(|| pdf_err("page tree has no /Kids"))?;
+        let count = dict
+            .get(b"Count")
+            .ok()
+            .and_then(|count| count.as_i64().ok())
+            .unwrap_or_else(|| kids.iter().map(|kid| subtree_pages(&self.doc, kid)).sum());
+        Ok((kids, count))
+    }
 
     fn page_object(&self, page: usize) -> Option<ObjectId> {
         self.doc.get_pages().get(&(page as u32 + 1)).copied()
@@ -929,4 +1020,70 @@ fn malformed(reason: &str) -> Error {
 
 fn pdf_err(err: impl std::fmt::Display) -> Error {
     Error::InvalidPdf(err.to_string())
+}
+
+// --- page insertion plumbing ------------------------------------------------
+
+/// Number of pages in a page-tree node (1 for a leaf page, `/Count` or the
+/// recursive sum for a `/Pages` node).
+fn subtree_pages(doc: &Document, object: &Object) -> i64 {
+    let dict = match object {
+        Object::Reference(id) => match doc.get_dictionary(*id) {
+            Ok(dict) => dict,
+            Err(_) => return 0,
+        },
+        Object::Dictionary(dict) => dict,
+        _ => return 0,
+    };
+    let is_page = dict
+        .get(b"Type")
+        .ok()
+        .and_then(|kind| kind.as_name().ok())
+        .is_some_and(|name| name == b"Page");
+    if is_page {
+        return 1;
+    }
+    if let Ok(count) = dict.get(b"Count").and_then(|count| count.as_i64()) {
+        return count.max(0);
+    }
+    dict.get(b"Kids")
+        .ok()
+        .and_then(|kids| resolve_array(doc, kids))
+        .map(|kids| kids.iter().map(|kid| subtree_pages(doc, kid)).sum())
+        .unwrap_or(0)
+}
+
+/// Index in the root `/Kids` array after which a new page must be inserted so
+/// that it follows page `after` in document order.
+fn insertion_index(doc: &Document, kids: &[Object], after: usize) -> usize {
+    let mut cumulative = 0i64;
+    for (index, kid) in kids.iter().enumerate() {
+        cumulative += subtree_pages(doc, kid);
+        if cumulative > after as i64 {
+            return index + 1;
+        }
+    }
+    kids.len()
+}
+
+/// Builds the content stream of a squared grid page (light 5 mm grid covering
+/// the whole media box).
+fn grid_content(media_box: [f32; 4]) -> Vec<u8> {
+    let [x0, y0, x1, y1] = media_box;
+    let mut out = String::new();
+    let _ = writeln!(out, "q");
+    let _ = writeln!(out, "0.86 0.87 0.90 RG");
+    let _ = writeln!(out, "{GRID_LINE_WIDTH_PT} w");
+    let mut x = x0 + GRID_STEP_PT;
+    while x < x1 - 0.01 {
+        let _ = writeln!(out, "{x:.2} {y0:.2} m {x:.2} {y1:.2} l S");
+        x += GRID_STEP_PT;
+    }
+    let mut y = y0 + GRID_STEP_PT;
+    while y < y1 - 0.01 {
+        let _ = writeln!(out, "{x0:.2} {y:.2} m {x1:.2} {y:.2} l S");
+        y += GRID_STEP_PT;
+    }
+    let _ = writeln!(out, "Q");
+    out.into_bytes()
 }

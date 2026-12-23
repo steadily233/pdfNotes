@@ -55,6 +55,17 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change (toolbar cleanup + new pages)
+
+- Toolbar cleaned up: removed page arrows (←/→) and all zoom controls (pinch/Ctrl+scroll + keys
+  remain); Stabiliser slider and "Split eraser" moved into a **Settings popover** (gear icon);
+  new **Add page** button (page-plus icon) opens a popover with **Blank page** / **Grid page**
+  (5 mm squared grid drawn into the page content stream).
+- New APIs: `pdfnotes_pdf::{PageTemplate, GRID_STEP_PT, AnnotatedPdf::insert_page_after}`,
+  `InkCanvas::insert_page_at`, `Session::insert_page_after` (re-exports `PageTemplate`).
+  Tests: `crates/pdfnotes-pdf/tests/pages.rs`, plus ink/session tests (254 total).
+- Remaining page management: delete/reorder pages, page rotation handling, thumbnails.
+
 ## Known limitations / gotchas
 
 - Annotations on rotated pages (`/Rotate 90/180/270`) use the unrotated `/MediaBox` for the y-flip — not yet special-cased.

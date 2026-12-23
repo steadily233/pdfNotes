@@ -31,7 +31,9 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf
 
 The desktop GUI follows a clean GoodNotes-like look: a light canvas with floating pages
 and one rounded floating toolbar at the top with minimalist icons (open, pen, marker,
-eraser, lasso, three sizes, undo/redo/delete, page navigation, zoom). Strokes are rendered
+eraser, lasso, three sizes, colour swatches, undo/redo/delete, add page, settings, page
+indicator). Settings (stabiliser strength, split eraser) and "add page" (blank or 5 mm grid)
+live in small popovers under the toolbar; zooming works with pinch/Ctrl+scroll at the cursor. Strokes are rendered
 like natural ballpoint ink: stabilized while drawing, smoothed on commit and drawn as
 variable-width ribbons with round caps (Excalidraw-style; real stylus pressure is used
 when the platform reports it, otherwise pressure is simulated from speed).

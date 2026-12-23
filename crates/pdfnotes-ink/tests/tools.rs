@@ -798,3 +798,58 @@ fn revision_tracks_document_mutations_but_not_gestures_that_change_nothing() {
     canvas.pointer_up();
     assert!(canvas.revision() > after_redo);
 }
+
+// --- page insertion ---------------------------------------------------------
+
+#[test]
+fn inserting_a_page_shifts_strokes_and_active_page() {
+    let mut canvas = InkCanvas::new(0);
+    draw_line(&mut canvas, (10.0, 10.0), (50.0, 10.0));
+    canvas.set_page(1);
+    draw_line(&mut canvas, (10.0, 20.0), (50.0, 20.0));
+
+    canvas.insert_page_at(1);
+
+    let pages: Vec<usize> = canvas.strokes().iter().map(|stroke| stroke.page).collect();
+    assert_eq!(pages, vec![0, 2]);
+    assert_eq!(canvas.page(), 2, "the active page follows its strokes");
+    assert_eq!(canvas.strokes_on_page(1).count(), 0);
+
+    canvas.insert_page_at(0);
+    let pages: Vec<usize> = canvas.strokes().iter().map(|stroke| stroke.page).collect();
+    assert_eq!(pages, vec![1, 3]);
+    assert_eq!(canvas.page(), 3);
+}
+
+#[test]
+fn inserting_a_page_clears_the_selection_and_bumps_the_revision() {
+    let mut canvas = InkCanvas::new(0);
+    draw_line(&mut canvas, (20.0, 20.0), (60.0, 20.0));
+    canvas.set_tool(Tool::Lasso);
+    lasso_rect(&mut canvas, (10.0, 10.0), (100.0, 100.0));
+    assert_eq!(canvas.selection().len(), 1);
+    let revision = canvas.revision();
+
+    canvas.insert_page_at(0);
+
+    assert!(canvas.selection().is_empty());
+    assert!(canvas.revision() > revision);
+    assert_eq!(canvas.strokes()[0].page, 1);
+}
+
+#[test]
+fn undo_after_page_insertion_keeps_shifted_pages() {
+    let mut canvas = InkCanvas::new(0);
+    draw_line(&mut canvas, (10.0, 10.0), (50.0, 10.0));
+    canvas.set_page(1);
+    draw_line(&mut canvas, (10.0, 20.0), (50.0, 20.0));
+
+    canvas.insert_page_at(1);
+    assert!(canvas.undo());
+    assert_eq!(canvas.strokes().len(), 1);
+    assert_eq!(canvas.strokes()[0].page, 0);
+
+    assert!(canvas.redo());
+    let pages: Vec<usize> = canvas.strokes().iter().map(|stroke| stroke.page).collect();
+    assert_eq!(pages, vec![0, 2]);
+}

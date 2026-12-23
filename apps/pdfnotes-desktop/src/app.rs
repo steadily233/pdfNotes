@@ -15,7 +15,7 @@ use pdfnotes_core::{PageSize, RenderedPage};
 use pdfnotes_ink::{
     EraserMode, InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes, stroke_outline,
 };
-use pdfnotes_session::Session;
+use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
 use crate::icons::{self, Icon};
@@ -53,6 +53,15 @@ fn pointer_pressure(ctx: &egui::Context) -> Option<f32> {
         }
         pressure
     })
+}
+
+/// Which floating popover (if any) is open below the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Popover {
+    #[default]
+    None,
+    Settings,
+    AddPage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -98,6 +107,8 @@ pub struct PreviewApp {
     page_jump_focus: bool,
     /// Clock of the last frame in seconds (for status message expiry).
     now_secs: f64,
+    /// Open popover under the toolbar.
+    popover: Popover,
 }
 
 impl PreviewApp {
@@ -121,6 +132,7 @@ impl PreviewApp {
             page_jump: None,
             page_jump_focus: false,
             now_secs: 0.0,
+            popover: Popover::None,
         };
         app.open_initial(&cc.egui_ctx);
         app
@@ -148,6 +160,7 @@ impl PreviewApp {
                 self.failed = None;
                 self.error = None;
                 self.status = None;
+                self.popover = Popover::None;
                 self.worker = Some(RenderWorker::spawn(pdf, ctx.clone()));
 
                 let title = format!(
@@ -302,6 +315,7 @@ impl PreviewApp {
                 ink.clear_selection();
             }
             self.drag_mode = DragMode::None;
+            self.popover = Popover::None;
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown))
@@ -463,6 +477,134 @@ impl PreviewApp {
                     self.floating_toolbar(ctx, ui);
                 });
             });
+
+        if self.popover != Popover::None {
+            egui::Area::new(egui::Id::new("popover"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 78.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    theme::popup_frame().show(ui, |ui| match self.popover {
+                        Popover::None => {}
+                        Popover::Settings => self.settings_popover(ui),
+                        Popover::AddPage => self.add_page_popover(ctx, ui),
+                    });
+                });
+        }
+    }
+
+    /// Content of the settings popover: stabiliser strength and eraser mode.
+    fn settings_popover(&mut self, ui: &mut egui::Ui) {
+        let has_document = self.session.is_some();
+        ui.set_min_width(240.0);
+        ui.label(
+            egui::RichText::new("Settings")
+                .size(13.0)
+                .color(theme::TEXT_WEAK),
+        );
+        ui.add_space(6.0);
+
+        ui.label("Stabiliser");
+        let mut strength = self.ink().map_or(
+            pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
+            InkCanvas::stabilizer_strength,
+        );
+        let slider = ui.add_enabled(
+            has_document,
+            egui::Slider::new(&mut strength, 0.0..=0.9)
+                .show_value(true)
+                .fixed_decimals(2),
+        );
+        if slider.changed()
+            && let Some(ink) = self.ink_mut()
+        {
+            ink.set_stabilizer_strength(strength);
+        }
+        ui.add_space(6.0);
+
+        let mut partial = self
+            .ink()
+            .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
+        if ui
+            .add_enabled(
+                has_document,
+                egui::Checkbox::new(&mut partial, "Split eraser"),
+            )
+            .on_hover_text(
+                "Eraser mode: Split cuts only the part under the eraser; off removes whole strokes",
+            )
+            .changed()
+            && let Some(ink) = self.ink_mut()
+        {
+            ink.set_eraser_mode(if partial {
+                EraserMode::Partial
+            } else {
+                EraserMode::Object
+            });
+        }
+    }
+
+    /// Content of the add-page popover: blank or squared grid page.
+    fn add_page_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let has_document = self.session.is_some();
+        ui.label(
+            egui::RichText::new("Insert page after this one")
+                .size(12.5)
+                .color(theme::TEXT_WEAK),
+        );
+        ui.add_space(4.0);
+        if icons::menu_item(ui, Icon::PageBlank, "Blank page", has_document) {
+            self.popover = Popover::None;
+            self.insert_page(PageTemplate::Blank, ctx);
+        }
+        if icons::menu_item(ui, Icon::PageGrid, "Grid page", has_document) {
+            self.popover = Popover::None;
+            self.insert_page(PageTemplate::Grid, ctx);
+        }
+    }
+
+    /// Inserts a new page (blank or grid) after the current page and refreshes
+    /// viewer, rasterizer and ink state for the new document.
+    fn insert_page(&mut self, template: PageTemplate, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        let after = self.state.current_page();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        match session.insert_page_after(after, template, now) {
+            Ok(new_index) => {
+                let pdf = session.pdf_arc();
+                let page_count = pdf.page_count();
+                let mut pages = Vec::with_capacity(page_count);
+                for index in 0..page_count {
+                    if let Ok(size) = pdf.page_size(index) {
+                        pages.push(size);
+                    }
+                }
+                let old_zoom = self.state.zoom();
+                let was_fit = self.state.is_fit_width();
+                let (viewport_width, viewport_height) = self.state.viewport_size();
+                let mut state = ViewerState::new(pages);
+                state.set_viewport_size(viewport_width, viewport_height);
+                if !was_fit {
+                    state.set_zoom(old_zoom);
+                }
+                state.goto_page(new_index);
+                self.state = state;
+                self.textures.clear();
+                self.pending = None;
+                self.failed = None;
+                self.drag_mode = DragMode::None;
+                self.worker = Some(RenderWorker::spawn(pdf, ctx.clone()));
+                if let Some(ink) = self.session.as_mut().map(Session::ink_mut) {
+                    ink.set_page(new_index);
+                }
+                self.status = Some(("Page added".to_string(), self.now_secs));
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Add page failed: {err}"));
+            }
+        }
     }
 
     fn floating_toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -527,24 +669,6 @@ impl PreviewApp {
             }
             toolbar_separator(ui);
 
-            // Stabiliser strength (0 = raw input, 0.9 = strong smoothing).
-            let mut strength = self.ink().map_or(
-                pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
-                InkCanvas::stabilizer_strength,
-            );
-            let slider = ui.add_enabled(
-                has_document,
-                egui::Slider::new(&mut strength, 0.0..=0.9)
-                    .show_value(false)
-                    .text("Stabiliser"),
-            );
-            if slider.changed()
-                && let Some(ink) = self.ink_mut()
-            {
-                ink.set_stabilizer_strength(strength);
-            }
-            toolbar_separator(ui);
-
             if icons::icon_button(ui, Icon::Undo, false, can_undo, "Undo (Cmd/Ctrl+Z)")
                 && let Some(ink) = self.ink_mut()
             {
@@ -567,29 +691,34 @@ impl PreviewApp {
             }
             toolbar_separator(ui);
 
-            // Eraser mode toggle: whole object (default) or partial split.
-            let partial = self
-                .ink()
-                .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
-            if icons::text_button(
+            if icons::icon_button(
                 ui,
-                "Split",
-                partial,
+                Icon::AddPage,
+                self.popover == Popover::AddPage,
                 has_document,
-                "Eraser mode: Split cuts only the part under the eraser; off removes whole strokes",
-            ) && let Some(ink) = self.ink_mut()
-            {
-                ink.set_eraser_mode(if partial {
-                    EraserMode::Object
+                "Insert a blank or grid page after this one",
+            ) {
+                self.popover = if self.popover == Popover::AddPage {
+                    Popover::None
                 } else {
-                    EraserMode::Partial
-                });
+                    Popover::AddPage
+                };
+            }
+            if icons::icon_button(
+                ui,
+                Icon::Settings,
+                self.popover == Popover::Settings,
+                true,
+                "Settings: stabiliser and eraser mode",
+            ) {
+                self.popover = if self.popover == Popover::Settings {
+                    Popover::None
+                } else {
+                    Popover::Settings
+                };
             }
             toolbar_separator(ui);
 
-            if icons::icon_button(ui, Icon::PrevPage, false, has_document, "Previous page (←)") {
-                self.state.prev_page();
-            }
             if let Some(input) = self.page_jump.as_mut() {
                 // Inline page-jump edit: type a page number, Enter jumps,
                 // Escape or losing focus closes the field.
@@ -634,34 +763,6 @@ impl PreviewApp {
                     self.page_jump = Some((self.state.current_page() + 1).to_string());
                     self.page_jump_focus = true;
                 }
-            }
-            if icons::icon_button(ui, Icon::NextPage, false, has_document, "Next page (→)") {
-                self.state.next_page();
-            }
-            toolbar_separator(ui);
-
-            if icons::icon_button(ui, Icon::Minus, false, has_document, "Zoom out (-)") {
-                self.state.zoom_out();
-            }
-            ui.label(
-                egui::RichText::new(format!("{:.0}%", self.state.zoom() * 100.0))
-                    .size(13.0)
-                    .color(theme::TEXT_WEAK),
-            );
-            if icons::icon_button(ui, Icon::Plus, false, has_document, "Zoom in (+)") {
-                self.state.zoom_in();
-            }
-            if icons::icon_button(
-                ui,
-                Icon::FitWidth,
-                self.state.is_fit_width(),
-                has_document,
-                "Fit width (0)",
-            ) {
-                self.state.fit_width();
-            }
-            if icons::text_button(ui, "100%", false, has_document, "Actual size (1)") {
-                self.state.set_zoom(1.0);
             }
         });
     }
@@ -904,6 +1005,7 @@ impl PreviewApp {
             && let Some(pos) = pos
             && rect.contains(pos)
         {
+            self.popover = Popover::None;
             let local = pos - rect.min;
             // Scale handle of the lasso selection (bottom-right corner).
             if let Some((page, centre, start_distance)) =

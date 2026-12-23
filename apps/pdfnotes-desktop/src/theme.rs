@@ -68,6 +68,16 @@ pub fn toolbar_frame() -> egui::Frame {
         .inner_margin(Margin::symmetric(10, 6))
 }
 
+/// Frame of a floating popover (settings, add-page menu).
+pub fn popup_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(TOOLBAR_FILL)
+        .stroke(Stroke::new(1.0, TOOLBAR_BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .shadow(floating_shadow())
+        .inner_margin(Margin::symmetric(14, 12))
+}
+
 /// Applies the light theme to the egui context.
 pub fn apply(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
