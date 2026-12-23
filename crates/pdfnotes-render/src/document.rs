@@ -1,4 +1,4 @@
-use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::page::Page;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -36,14 +36,42 @@ impl PdfDocument {
         PageSize::new(dimensions.0, dimensions.1)
     }
 
-    /// Rasterizes a page into straight RGBA8 pixels, white background.
+    /// Rasterizes a page into straight RGBA8 pixels, white background,
+    /// including annotation appearance streams.
     pub fn render_page(&self, page: usize, spec: RenderSpec) -> Result<RenderedPage> {
+        self.render_page_inner(page, spec, true)
+    }
+
+    /// Rasterizes a page like [`PdfDocument::render_page`], but paints only the
+    /// page's own content and skips annotation appearance streams.
+    ///
+    /// Used by the editor: ink annotations are edited as an editable layer in
+    /// the canvas and painted on top of the page, so rendering them into the
+    /// page background as well would draw them twice and make erased ink look
+    /// "burned into" the page.
+    pub fn render_page_content(&self, page: usize, spec: RenderSpec) -> Result<RenderedPage> {
+        self.render_page_inner(page, spec, false)
+    }
+
+    fn render_page_inner(
+        &self,
+        page: usize,
+        spec: RenderSpec,
+        render_annotations: bool,
+    ) -> Result<RenderedPage> {
         let page_ref = self.page(page)?;
         let page_size = self.page_size(page)?;
         let expected = spec.pixel_size(page_size)?;
 
         let cache = RenderCache::new();
-        let interpreter_settings = InterpreterSettings::default();
+        let interpreter_settings = InterpreterSettings {
+            render_content: if render_annotations {
+                RenderContent::all()
+            } else {
+                RenderContent::PAGE
+            },
+            ..InterpreterSettings::default()
+        };
         let render_settings = RenderSettings::default();
         let pixmap_settings = PixmapSettings {
             x_scale: spec.scale(),

@@ -260,7 +260,8 @@ impl AnnotatedPdf {
             });
         }
         let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
-        let media_box = page_media_box(&self.doc, page_ids[after]);
+        let reference_id = page_ids[after];
+        let media_box = page_media_box(&self.doc, reference_id);
 
         let content = match template {
             PageTemplate::Blank => Vec::new(),
@@ -268,24 +269,64 @@ impl AnnotatedPdf {
         };
         let content_id = self.doc.add_object(Stream::new(Dictionary::new(), content));
 
-        let pages_root_id = self.root_pages_id()?;
+        // The new page becomes a sibling of the reference page: it is inserted
+        // right after it in the reference page's own /Pages node. Inserting at
+        // the root tree instead would place the page after the whole top-level
+        // subtree, i.e. at a wrong spot when the page tree is nested.
+        let parent_id = self
+            .doc
+            .get_dictionary(reference_id)
+            .ok()
+            .and_then(|page| page.get(b"Parent").ok())
+            .and_then(|parent| parent.as_reference().ok())
+            .unwrap_or(self.root_pages_id()?);
+
         let new_page_id = self.doc.add_object(dictionary! {
             "Type" => "Page",
-            "Parent" => Object::Reference(pages_root_id),
+            "Parent" => Object::Reference(parent_id),
             "MediaBox" => Object::Array(real_array(&media_box)),
             "Resources" => Dictionary::new(),
             "Contents" => Object::Reference(content_id),
         });
 
-        let (mut kids, old_count) = self.root_pages_entry(pages_root_id)?;
-        let insert_at = insertion_index(&self.doc, &kids, after);
+        let (mut kids, old_count) = self.node_entry(parent_id)?;
+        let insert_at = kids
+            .iter()
+            .position(|kid| kid.as_reference().ok() == Some(reference_id))
+            .map_or_else(
+                || insertion_index(&self.doc, &kids, after),
+                |position| position + 1,
+            );
         kids.insert(insert_at, Object::Reference(new_page_id));
-        let pages_root = self
+        let parent = self.doc.get_dictionary_mut(parent_id).map_err(pdf_err)?;
+        parent.set("Kids", Object::Array(kids));
+        parent.set("Count", Object::Integer(old_count + 1));
+
+        // Bump /Count on every ancestor up to the root page tree.
+        let mut ancestor = self
             .doc
-            .get_dictionary_mut(pages_root_id)
-            .map_err(pdf_err)?;
-        pages_root.set("Kids", Object::Array(kids));
-        pages_root.set("Count", Object::Integer(old_count + 1));
+            .get_dictionary(parent_id)
+            .ok()
+            .and_then(|node| node.get(b"Parent").ok())
+            .and_then(|node| node.as_reference().ok());
+        while let Some(id) = ancestor {
+            let (count, next) = {
+                let node = self.doc.get_dictionary(id).map_err(pdf_err)?;
+                let count = node
+                    .get(b"Count")
+                    .ok()
+                    .and_then(|count| count.as_i64().ok())
+                    .unwrap_or(0);
+                let next = node
+                    .get(b"Parent")
+                    .ok()
+                    .and_then(|node| node.as_reference().ok());
+                (count, next)
+            };
+            let node = self.doc.get_dictionary_mut(id).map_err(pdf_err)?;
+            node.set("Count", Object::Integer(count + 1));
+            ancestor = next;
+        }
 
         Ok(after + 1)
     }
@@ -316,8 +357,8 @@ impl AnnotatedPdf {
             .ok_or_else(|| pdf_err("PDF catalog has no /Pages tree"))
     }
 
-    fn root_pages_entry(&self, pages_root_id: ObjectId) -> Result<(Vec<Object>, i64)> {
-        let dict = self.doc.get_dictionary(pages_root_id).map_err(pdf_err)?;
+    fn node_entry(&self, node_id: ObjectId) -> Result<(Vec<Object>, i64)> {
+        let dict = self.doc.get_dictionary(node_id).map_err(pdf_err)?;
         let kids = dict
             .get(b"Kids")
             .ok()

@@ -76,7 +76,10 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 - `PixelSize { width, height }`, `RenderedPage { rgba (straight RGBA8, row-major, top-left), pixel(x,y) }`.
 
 `pdfnotes-render`:
-- `PdfDocument::open(Vec<u8>)`, `.page_count()`, `.page_size(index0)`, `.render_page(index0, RenderSpec) -> RenderedPage`.
+- `PdfDocument::open(Vec<u8>)`, `.page_count()`, `.page_size(index0)`, `.render_page(index0, RenderSpec) -> RenderedPage`
+  (page content **plus** annotation appearance streams, as a PDF viewer shows it),
+  `.render_page_content(index0, RenderSpec)` (page content only, `RenderContent::PAGE`, skips `/AP`
+  appearances — used by the editor so saved ink is never baked into the page background).
   Send+Sync; each render allocates its own scratch cache. White background, alpha always 255.
 
 `pdfnotes-preview`:
@@ -130,10 +133,11 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `save_compact() -> Result<Vec<u8>>` — full rewrite without stale revisions (`doc.save_to`).
 - Page insertion: `PageTemplate { Blank, Grid }`, `GRID_STEP_PT = 14.173228` (5 mm),
   `GRID_LINE_WIDTH_PT = 0.4`. `insert_page_after(after, template) -> Result<usize>`:
-  new page with the reference page's `/MediaBox`, inserted into the root page tree right after the
-  top-level kid containing `after` (keeps order for nested trees too; `/Count` +1), content stream
-  empty (`Blank`) or a light gray (`0.86 0.87 0.90 RG`) 5 mm square grid (`Grid`). Returns the new
-  index (`after + 1`); out-of-range `after` -> `PageOutOfRange`. Existing annotations/objects stay
+  new page with the reference page's `/MediaBox`, inserted as a **sibling of the reference page in
+  its own `/Pages` node**, directly behind it in that node's `/Kids` (works for nested page trees;
+  `/Count` is bumped on that node and all ancestors up to the root), content stream empty (`Blank`)
+  or a light gray (`0.86 0.87 0.90 RG`) 5 mm square grid (`Grid`). Returns the new index
+  (`after + 1`); out-of-range `after` -> `PageOutOfRange`. Existing annotations/objects stay
   untouched (page object ids do not change).
 - `APP_KEY = "pdfnotes"`, `PRIVATE_KEY = "InkData"`, `FORMAT_VERSION = 1`, `LAYER_NAME = "pdfnotes Ink"`.
 
@@ -236,6 +240,9 @@ one undo step per erase gesture).
   canvas (`ctx.is_pointer_over_area()`). Keys: ←/→/PgUp/PgDn page, Home/End first/last, ↑/↓ scroll,
   +/- zoom, 0 fit width, 1 actual size, Cmd+O open, Cmd+Q quit. Mouse: wheel scrolls, pinch/Ctrl+scroll
   zooms, drag on a page draws, drag on margins scrolls/pans, drag a PDF onto the window to open.
+- The render worker rasterizes pages with `PdfDocument::render_page_content` (no annotation
+  appearances): the ink layer is drawn by the app from the editable `InkCanvas`, so saving or
+  reopening a file never "bakes" ink into the page texture and erased strokes vanish immediately.
 - `PreviewApp` owns `session: Option<Session>` + `path`, `ViewerState`, `InkCanvas` (via session),
   `textures: HashMap<page,
   PageTexture{key, texture}>`, `pending: Option<RenderKey>`, `failed: Option<RenderKey>`,
@@ -282,7 +289,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 254)
+cargo test --workspace                 # all tests (currently 257)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

@@ -366,3 +366,87 @@ fn insert_page_rejects_out_of_range_indices() {
     );
     assert_eq!(session.page_count(), 2);
 }
+
+// --- persistence regressions ------------------------------------------------
+
+/// Dark pixels of a page rendered for the editor (content only, no baked-in
+/// annotation appearances).
+fn dark_pixels(pdf: &pdfnotes_render::PdfDocument, page: usize) -> usize {
+    let rendered = pdf
+        .render_page_content(page, pdfnotes_core::RenderSpec::new(72.0).unwrap())
+        .unwrap();
+    rendered
+        .rgba()
+        .chunks_exact(4)
+        .filter(|px| px[0] < 200)
+        .count()
+}
+
+/// Dark pixels of a full render including annotation appearances.
+fn dark_pixels_with_annotations(pdf: &pdfnotes_render::PdfDocument, page: usize) -> usize {
+    let rendered = pdf
+        .render_page(page, pdfnotes_core::RenderSpec::new(72.0).unwrap())
+        .unwrap();
+    rendered
+        .rgba()
+        .chunks_exact(4)
+        .filter(|px| px[0] < 200)
+        .count()
+}
+
+#[test]
+fn saved_strokes_can_be_erased_after_reopening_and_the_erase_persists() {
+    let bytes = two_page_pdf();
+    let mut session = Session::open(bytes).unwrap();
+    let size = session.pdf().page_size(0).unwrap();
+    {
+        let ink = session.ink_mut();
+        ink.pointer_down(pdfnotes_ink::InkPoint::new(20.0, 20.0), size);
+        ink.pointer_move(pdfnotes_ink::InkPoint::new(150.0, 20.0), size);
+        ink.pointer_up();
+    }
+    session.sync(1);
+    let saved = session.save().unwrap();
+    let saved_pdf = pdfnotes_render::PdfDocument::open(saved.clone()).unwrap();
+    assert!(
+        dark_pixels_with_annotations(&saved_pdf, 0) > 0,
+        "the ink annotation must be visible in the PDF"
+    );
+
+    // Reopen the saved file (a new session, like restarting the app): the
+    // editable page background must not contain the ink, only the canvas does.
+    let mut reopened = Session::open(saved).unwrap();
+    assert_eq!(reopened.ink().strokes().len(), 1);
+    assert_eq!(
+        dark_pixels(reopened.pdf(), 0),
+        0,
+        "editor page raster must not bake saved strokes in"
+    );
+
+    // Erase the loaded stroke, save, and check the PDF is clean again.
+    {
+        let ink = reopened.ink_mut();
+        ink.set_tool(pdfnotes_ink::Tool::Eraser);
+        ink.pointer_down(pdfnotes_ink::InkPoint::new(85.0, 20.0), size);
+        ink.pointer_up();
+    }
+    assert!(reopened.ink().strokes().is_empty());
+    reopened.sync(2);
+    let cleaned = reopened.save().unwrap();
+
+    let annotations = pdfnotes_pdf::AnnotatedPdf::open(cleaned.clone())
+        .unwrap()
+        .read_annotations()
+        .unwrap();
+    assert!(
+        annotations.is_empty(),
+        "annotation must be removed from the PDF"
+    );
+    let cleaned_pdf = pdfnotes_render::PdfDocument::open(cleaned).unwrap();
+    assert_eq!(
+        dark_pixels_with_annotations(&cleaned_pdf, 0),
+        0,
+        "erased stroke must not stay visible in the PDF"
+    );
+    assert_eq!(dark_pixels(&cleaned_pdf, 0), 0);
+}

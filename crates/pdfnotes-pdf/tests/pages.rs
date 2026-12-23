@@ -202,3 +202,108 @@ fn inserting_twice_keeps_everything_consistent() {
     assert_eq!(reopened.page_count(), 5);
     assert_eq!(page_sizes(&reopened)[4], (400.0, 500.0));
 }
+
+// --- regressions ------------------------------------------------------------
+
+#[test]
+fn insert_page_lands_directly_after_the_reference_page_in_a_nested_page_tree() {
+    use lopdf::{Dictionary, Document, Object};
+
+    let flat = PdfBuilder::new()
+        .page(PageSpec::blank(100.0, 100.0))
+        .page(PageSpec::blank(200.0, 200.0))
+        .page(PageSpec::blank(300.0, 300.0))
+        .page(PageSpec::blank(400.0, 400.0))
+        .page(PageSpec::blank(500.0, 500.0))
+        .build();
+    let mut doc = Document::load_mem(&flat).unwrap();
+    // Wrap pages 0..3 in a nested /Pages node: root /Kids = [nested, page3, page4].
+    let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let root_pages_id = doc
+        .get_dictionary(catalog_id)
+        .unwrap()
+        .get(b"Pages")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let mut nested = Dictionary::new();
+    nested.set("Type", Object::Name(b"Pages".to_vec()));
+    nested.set("Parent", Object::Reference(root_pages_id));
+    nested.set("Count", Object::Integer(3));
+    nested.set(
+        "Kids",
+        Object::Array(vec![
+            Object::Reference((3, 0)),
+            Object::Reference((5, 0)),
+            Object::Reference((7, 0)),
+        ]),
+    );
+    let nested_id = doc.add_object(Object::Dictionary(nested));
+    for page_object in [3u32, 5, 7] {
+        doc.get_dictionary_mut((page_object, 0))
+            .unwrap()
+            .set("Parent", Object::Reference(nested_id));
+    }
+    doc.get_dictionary_mut(root_pages_id).unwrap().set(
+        "Kids",
+        Object::Array(vec![
+            Object::Reference(nested_id),
+            Object::Reference((9, 0)),
+            Object::Reference((11, 0)),
+        ]),
+    );
+    let mut nested_bytes = Vec::new();
+    doc.save_to(&mut nested_bytes).unwrap();
+
+    let widths = |pdf: &AnnotatedPdf| -> Vec<f32> {
+        (0..pdf.page_count())
+            .map(|page| pdf.page_size(page).unwrap().width_pt())
+            .collect()
+    };
+
+    // Insert after page 1 (inside the nested node): the new page must land
+    // directly after page 1, not after the whole nested subtree.
+    let mut pdf = AnnotatedPdf::open(nested_bytes.clone()).unwrap();
+    assert_eq!(pdf.insert_page_after(1, PageTemplate::Blank).unwrap(), 2);
+    assert_eq!(widths(&pdf), vec![100.0, 200.0, 200.0, 300.0, 400.0, 500.0]);
+
+    // Insert after the last page of the nested node (page 2): still direct.
+    let mut pdf = AnnotatedPdf::open(nested_bytes.clone()).unwrap();
+    assert_eq!(pdf.insert_page_after(2, PageTemplate::Blank).unwrap(), 3);
+    assert_eq!(widths(&pdf), vec![100.0, 200.0, 300.0, 300.0, 400.0, 500.0]);
+
+    // Insert after a top-level page (page 3): also direct.
+    let mut pdf = AnnotatedPdf::open(nested_bytes).unwrap();
+    assert_eq!(pdf.insert_page_after(3, PageTemplate::Blank).unwrap(), 4);
+    assert_eq!(widths(&pdf), vec![100.0, 200.0, 300.0, 400.0, 400.0, 500.0]);
+}
+
+#[test]
+fn content_only_render_skips_ink_annotations() {
+    let mut pdf = AnnotatedPdf::open(two_pages()).unwrap();
+    pdf.write_annotations(&[stroke_on(0, 1)]).unwrap();
+    let bytes = pdf.save().unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    let spec = RenderSpec::new(72.0).unwrap();
+
+    let with_ink = doc.render_page(0, spec).unwrap();
+    let content_only = doc.render_page_content(0, spec).unwrap();
+
+    assert!(
+        non_white_pixels(&with_ink) > 0,
+        "normal render paints the ink annotation"
+    );
+    assert_eq!(
+        non_white_pixels(&content_only),
+        0,
+        "content-only render must not bake ink into the page background"
+    );
+    assert_eq!(with_ink.size(), content_only.size());
+    assert!(matches!(
+        doc.render_page_content(5, spec).unwrap_err(),
+        Error::PageOutOfRange {
+            requested: 5,
+            count: 2
+        }
+    ));
+}

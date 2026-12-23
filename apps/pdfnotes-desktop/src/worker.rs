@@ -17,7 +17,8 @@ pub struct Completed {
     pub result: Result<RenderedPage>,
 }
 
-/// Handle to the worker thread.
+/// Handle to the worker thread. Pages are rasterized without annotation
+/// appearances: the ink layer is drawn by the app from the editable canvas.
 ///
 /// Submitting never blocks. The UI keeps at most one request in flight; the
 /// worker renders it and wakes the UI via `ctx.request_repaint()`. Dropping the
@@ -38,7 +39,7 @@ impl RenderWorker {
             .name("pdfnotes-render".to_string())
             .spawn(move || {
                 while let Ok(key) = job_rx.recv() {
-                    let result = pdf.render_page(key.page, key.spec);
+                    let result = pdf.render_page_content(key.page, key.spec);
                     if res_tx.send(Completed { key, result }).is_err() {
                         break;
                     }

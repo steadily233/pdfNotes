@@ -55,7 +55,20 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
-### Latest change (toolbar cleanup + new pages)
+### Fixes after toolbar cleanup
+
+- **Page insertion position**: `AnnotatedPdf::insert_page_after` now inserts the new page as a
+  sibling of the reference page in its own `/Pages` node (and bumps `/Count` up the ancestor chain)
+  instead of at the root tree — new pages no longer land after a whole nested subtree. Regression
+  test with a nested page tree in `crates/pdfnotes-pdf/tests/pages.rs`.
+- **Saved ink looked burned into the page**: hayro rendered annotation `/AP` appearances into the
+  app's page textures, so after save/reopen the ink was part of the page background and could not be
+  erased. New `pdfnotes_render::PdfDocument::render_page_content` (content only, no annotations);
+  the desktop worker uses it; ink is always drawn from the editable canvas. Regression test in
+  `crates/pdfnotes-session/tests/session.rs` (draw → save → reopen → erase → save → PDF clean).
+  `render_page` still renders annotations (preview CLI, verification).
+
+### Previous change (toolbar cleanup + new pages)
 
 - Toolbar cleaned up: removed page arrows (←/→) and all zoom controls (pinch/Ctrl+scroll + keys
   remain); Stabiliser slider and "Split eraser" moved into a **Settings popover** (gear icon);
@@ -63,7 +76,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   (5 mm squared grid drawn into the page content stream).
 - New APIs: `pdfnotes_pdf::{PageTemplate, GRID_STEP_PT, AnnotatedPdf::insert_page_after}`,
   `InkCanvas::insert_page_at`, `Session::insert_page_after` (re-exports `PageTemplate`).
-  Tests: `crates/pdfnotes-pdf/tests/pages.rs`, plus ink/session tests (254 total).
+  Tests: `crates/pdfnotes-pdf/tests/pages.rs`, plus ink/session tests (257 total).
 - Remaining page management: delete/reorder pages, page rotation handling, thumbnails.
 
 ## Known limitations / gotchas
