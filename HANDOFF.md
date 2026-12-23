@@ -9,12 +9,14 @@
 Hard constraints: **PDF is the only file format** (annotations live in a separate layer *inside* the PDF, no
 sidecar files, no database), Rust core with thin native UI shells, pure Rust / no `unsafe` (must build on
 macOS, Linux, Windows, Android, iOS — the developer only has a Mac, so everything is testable headlessly on
-macOS), and a deliberately minimal feature set. Current state: a **desktop preview GUI** (eframe/egui) with
-working ink tools, plus a headless PNG preview CLI. Nothing is persisted yet.
+macOS), and a deliberately minimal feature set. Current state: a **desktop GUI** (eframe/egui) with
+working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, colours, sizes,
+stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
+annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
 ## Repo
 
-- Location: `pdfnotes` (git repo, 7 commits, latest `9cc24cf`)
+- Location: `pdfnotes` (git repo, 12 commits, latest `21b3f15`)
 - Toolchain: rustc/cargo 1.94.0 (macOS arm64). `eframe` is pinned to `0.33` (0.34+ needs rustc 1.95 / new API).
 - Verification: `cargo test --workspace` → **240 tests**; `cargo clippy --workspace --all-targets` clean;
   `cargo fmt --all` clean.
@@ -34,7 +36,6 @@ working ink tools, plus a headless PNG preview CLI. Nothing is persisted yet.
 | `crates/pdfnotes-session` | Headless document session (no GUI deps): `Session::open(Vec<u8>)/open_file(&Path)` (loads ink annotations into an `InkCanvas`), `page_count()`, `pdf()/pdf_arc()` (renderer), `ink()/ink_mut()`, `current_bytes()`, `is_dirty()`, `sync(now_ms) -> bool` (edit detection via `InkCanvas::revision()`, records edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS=300`), `save() -> Result<Vec<u8>>` (empty when clean; incremental PDF write), `save_to_file(&Path)` (atomic temp+rename, same file, no sidecar), `autosave_at(&Path, now_ms)`. | core, render, ink, pdf | 14 |
 | `crates/pdfnotes-ink` | Ink model + tool state machine (no GUI deps). `InkPoint{x,y}` (page pts, **top-left origin, y down**), geometry helpers. `Stroke{id, page, style, points, pressures}`, `StrokeStyle::{PEN (2.2 pt), HIGHLIGHTER (12 pt, alpha 120)}`, `StrokeSize::{Small, Medium, Large}` (0.6/1.0/1.8), `StrokeStyle::pen(size)/highlighter(size)`. `smoothing`: `Stabilizer` (exp. filter, default 0.5, max 0.9), `smooth_stroke`/`smooth_scalars` (3 Chaikin passes). `outline`: `pressures_for_stroke` (speed→pressure), `stroke_outline(&Stroke)->Outline{vertices,triangles}` (variable-width ribbon, round caps, taper). `InkCanvas` + `Tool{Pen,Highlighter,Eraser,Lasso}`: `pointer_down/move/up(point, PageSize)`, `cancel`, `replace_strokes(Vec<Stroke>)`, `revision()` (load external strokes, resets selection/undo/redo, ids kept, new ids above loaded), `undo/redo` (whole-canvas snapshots, `MAX_UNDO=100`), `delete_selection/clear_selection`, `set_tool/set_page/set_size/set_stabilizer_strength`, `strokes()/strokes_on_page(page)/selection()/active_stroke()/lasso_path()`, `can_undo/can_redo`. Object eraser (radius 8 pt + width/2, one gesture = one undo), lasso polygon (>=3 pts, inside or crossing; drag selected stroke to move, clamped; delete). On commit: last raw pointer point appended, pressures simulated+smoothed, points Chaikin-smoothed; live preview shows stabilized samples without pressures (outline simulates). | core | 66 |
 | `apps/pdfnotes-desktop` | eframe 0.33 GUI (`pdfnotes-desktop [file.pdf]`), **persistent**: opens PDF ink annotations via `Session`, autosaves after gestures, Cmd/Ctrl+S saves, save on quit/close, status pill, Cmd/Ctrl+O open: light GoodNotes-like canvas (`theme.rs`), pages with shadow, **floating rounded toolbar at top centre** (`egui::Area`, `theme::toolbar_frame`), vector icons painted with the painter (`icons.rs`: Open, Pen, Marker, Eraser, Lasso, SizeDot(S/M/L), Undo/Redo corner arrows, Trash, Prev/Next, Minus, Plus, FitWidth, text button 100 %). `RenderWorker` thread renders one `RenderKey` per request; `PreviewApp` keeps `HashMap<page, PageTexture{key, texture}>` for visible pages (current page first, one request in flight, failed key not retried), ink painted as filled mesh per visible page, selection boxes + lasso preview. Input: press on page (`state.page_at`) → `ink.set_page` + ink gesture, else pan/scroll drag; wheel scrolls, pinch/ctrl+scroll zooms; `page_to_screen` via page rect. Shortcuts: P/H/E/L tools, Del/Backspace delete selection, Esc cancel, Cmd/Ctrl+Z undo, Shift+Cmd/Ctrl+Z redo, ←/→/PgUp/PgDn page, Home/End, ↑/↓ scroll, +/− zoom, 0 fit width, 1 100 %, Cmd/Ctrl+O open, Cmd/Ctrl+Q quit; drag&drop PDF opens; failed opens show error pill. | core, render, viewer, ink, pdf, session, eframe 0.33, rfd 0.18 | (compile only) |
-
 | `crates/pdfnotes-pdf` | Native `/Ink` annotation writer/reader on **lopdf 0.48** (default features off): `AnnotatedPdf::open(Vec<u8>)`, `page_count()`, `page_size(i)`, `read_annotations() -> Vec<PdfInk{page,stroke,id}>`, `read_into_canvas(&mut InkCanvas)`, `write_annotations(&[Stroke])` (replaces pdfnotes-owned annotations; keeps foreign ones), `save()` (incremental, `/Prev` chain, chains from last save), `save_compact()` (full rewrite). Per annotation: `/Subtype /Ink`, `/InkList` (y flipped), `/Rect`, `/AP /N` Form XObject (BBox at origin, stroked round-cap polyline), `/PieceInfo /pdfnotes /Private` lossless payload, `/OC` layer (`pdfnotes Ink` OCG), `/C /CA /BS /Contents /NM`. Foreign `/Ink` read best-effort. | core, ink, lopdf | 25 |
 
 ## What was done, in order (git log)
@@ -46,16 +47,20 @@ working ink tools, plus a headless PNG preview CLI. Nothing is persisted yet.
 5. `37d7ea6` — stroke smoothing (Chaikin), stabilizer (input filter), 3 stroke sizes, viewer v2: continuous vertical scrolling of all pages, per-page texture cache in the app.
 6. `7d34741` — UI restyle: light GoodNotes-like theme, floating pill toolbar, minimal vector icons, page shadows, floating error pill.
 7. `9cc24cf` — toolbar moved to **top**, undo/redo icons redrawn as corner arrows, natural ink rendering (variable-width ribbon outline with round caps + speed-simulated pressure + heavier smoothing + stroke ends at raw pointer position).
-8. — M1: `pdfnotes-pdf` crate (native `/Ink` annotations, appearance streams, `/PieceInfo`, `/OC` layer, incremental + compacting save, read back into `InkCanvas`).
-9. — Persistence in the desktop app: `pdfnotes-session` (`Session` with edit tracking + debounced autosave + atomic save-to-file), desktop app opens annotations, autosaves and saves on Cmd+S/quit, status pill.
+8. `3944e10` — M1: `pdfnotes-pdf` crate (native `/Ink` annotations, appearance streams, `/PieceInfo`, `/OC` layer, incremental + compacting save, read back into `InkCanvas`).
+9. `11bc1e3` — Persistence: `pdfnotes-session` (`Session` with edit tracking via `InkCanvas::revision`, debounced autosave, atomic save-to-file), desktop app loads annotations on open, autosaves, Cmd/Ctrl+S, saves on quit/close, status pill.
+10. `5b1e1e4` — Colours & presets: pen/highlighter palettes (`pdfnotes_ink::palettes`), `InkCanvas::color()/set_color()`, toolbar swatches, stabiliser slider.
+11. `5f7ae21` — Viewer/UX polish: cursor-anchored zoom (`zoom_at`/`zoom_by_at`), horizontal + vertical scrollbars, Shift+wheel pan, inline page jump (`G` or click the page indicator), shimmer loading placeholder.
+12. `21b3f15` — Ink quality: pressure API (`pointer_down_with_pressure`/`pointer_move_with_pressure`, touch `force` forwarding), partial eraser (`EraserMode::Partial` + "Split" toggle), highlighter multiply via ExtGState `/BM /Multiply`, lasso scale handle (`begin_scale`/`scale_gesture`/`end_scale`).
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
 ## Known limitations / gotchas
 
-- PDF write path exists (`pdfnotes-pdf`), but the desktop app does not use it yet — closing the app still loses annotations until persistence is wired up (next TODO).
-- Desktop only shows the canvas; no real stylus pressure (simulated from speed); highlighter uses plain alpha blending (no multiply); no eraser partial-stroke mode; no colours beyond defaults; stabilizer strength fixed at 0.5.
-- Viewer: fit-width based on widest page; zoom anchored at viewport centre (not cursor); no horizontal scrollbar (pan via scroll/drag/`pan_x`).
+- Annotations on rotated pages (`/Rotate 90/180/270`) use the unrotated `/MediaBox` for the y-flip — not yet special-cased.
+- Desktop preview paints highlighters with plain alpha blending (egui has no blend modes); the PDF appearance stream uses `/BM /Multiply` so viewers show the correct multiply look. egui on macOS delivers no stylus pressure for the mouse; touch/pen devices deliver `Event::Touch { force }` which the app forwards.
+- Desktop: no page thumbnails / page overlay yet, no lasso rotation handles, no palm rejection/prediction (mobile shells).
+- Viewer: fit-width based on widest page (no per-page fit for mixed page sizes).
 - Encrypted PDFs → `InvalidPdf`. Sub-pixel pages (<1 px) rejected by `RenderSpec::pixel_size`.
 - Mobile toolchains are **not installed** on this machine (no Android SDK/NDK, no Xcode, no `aarch64-apple-ios` / `*-linux-android` rust targets, no UniFFI bindings or mobile app projects). Only the headless/desktop code can be built and tested here.
 - `eframe` pinned to 0.33 (rustc 1.94; 0.34+ requires 1.95 and has a different `App`/panel API).
