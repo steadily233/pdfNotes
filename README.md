@@ -28,12 +28,14 @@ cargo run -p pdfnotes-preview -- render path/to/file.pdf --all --dpi 96
 cargo run -p pdfnotes-desktop -- path/to/file.pdf
 ```
 
-GUI controls: tools `P` pen, `H` marker, `E` eraser, `L` lasso; lasso selects strokes,
+GUI controls: the document scrolls continuously through all pages. Tools `P` pen,
+`H` marker, `E` eraser, `L` lasso; pen/marker have three sizes (toolbar S/M/L);
+strokes are stabilized while drawing and smoothed on commit. Lasso selects strokes,
 drag a selected stroke to move it, `Del`/`Backspace` deletes the selection, `Esc`
-cancels/deselects, `Cmd/Ctrl+Z` undo, `Shift+Cmd/Ctrl+Z` redo. Navigation:
-`←/→`/`PgUp`/`PgDn` pages, `Home`/`End` first/last, `↑/↓` pan, `+`/`-` zoom, `0` fit
-width, `1` 100 %, `Cmd/Ctrl+O` open, `Cmd/Ctrl+Q` quit. Mouse: scroll pans,
-pinch/`Ctrl`+scroll zooms, dragging on the page draws/erases/selects, dragging on the
+cancels/deselects, `Cmd/Ctrl+Z` undo, `Shift+Cmd/Ctrl+Z` redo. Navigation: `↑/↓`
+scroll, `←/→`/`PgUp`/`PgDn` pages, `Home`/`End` first/last, `+`/`-` zoom, `0` fit
+width, `1` 100 %, `Cmd/Ctrl+O` open, `Cmd/Ctrl+Q` quit. Mouse: wheel scrolls,
+pinch/`Ctrl`+scroll zooms, dragging on a page draws/erases/selects, dragging on the
 grey margin pans; PDFs can also be dropped onto the window. Annotations are currently
 kept in memory only.
 

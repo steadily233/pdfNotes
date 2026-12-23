@@ -1,0 +1,324 @@
+//! Behavioural tests for the continuously scrolling viewer view-model.
+
+use pdfnotes_core::PageSize;
+use pdfnotes_viewer::{MAX_ZOOM, MIN_ZOOM, PAGE_GAP_PT, ViewerState};
+
+fn size(width_pt: f32, height_pt: f32) -> PageSize {
+    PageSize::new(width_pt, height_pt).unwrap()
+}
+
+fn assert_close(actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() < 1e-3,
+        "actual {actual}, expected {expected}"
+    );
+}
+
+fn assert_rect(actual: Option<(f32, f32, f32, f32)>, expected: (f32, f32, f32, f32)) {
+    let actual = actual.expect("page exists");
+    assert!(
+        (actual.0 - expected.0).abs() < 1e-3
+            && (actual.1 - expected.1).abs() < 1e-3
+            && (actual.2 - expected.2).abs() < 1e-3
+            && (actual.3 - expected.3).abs() < 1e-3,
+        "actual {actual:?}, expected {expected:?}"
+    );
+}
+
+/// Three pages (200x300, 200x400, 200x200), viewport 400x500 -> fit zoom 2.0.
+fn three_pages() -> ViewerState {
+    let mut state = ViewerState::new(vec![
+        size(200.0, 300.0),
+        size(200.0, 400.0),
+        size(200.0, 200.0),
+    ]);
+    state.set_viewport_size(400.0, 500.0);
+    state
+}
+
+// --- basics -----------------------------------------------------------------
+
+#[test]
+fn empty_document_gets_a_placeholder_page() {
+    let state = ViewerState::new(Vec::new());
+
+    assert_eq!(state.page_count(), 1);
+    assert!(state.page_size(0).is_some());
+    assert!(state.page_size(1).is_none());
+}
+
+#[test]
+fn starts_at_the_top_in_fit_width_mode() {
+    let state = three_pages();
+
+    assert!(state.is_fit_width());
+    assert_close(state.scroll_pt(), 0.0);
+    assert_close(state.pan_x(), 0.0);
+    assert_eq!(state.current_page(), 0);
+}
+
+#[test]
+fn fit_width_uses_the_widest_page() {
+    let mut state = ViewerState::new(vec![size(200.0, 300.0), size(400.0, 200.0)]);
+    state.set_viewport_size(400.0, 500.0);
+
+    assert_close(state.zoom(), 1.0);
+    assert_eq!(state.pages(), &[size(200.0, 300.0), size(400.0, 200.0)]);
+}
+
+// --- vertical stacking ------------------------------------------------------
+
+#[test]
+fn pages_are_stacked_vertically_with_gaps() {
+    let state = three_pages();
+
+    assert_close(state.zoom(), 2.0);
+    assert_close(state.content_height_pt(), 924.0);
+    assert_rect(state.page_rect(0), (0.0, 0.0, 400.0, 600.0));
+    // Page 1 starts at 300 + 12 pt, scaled by zoom 2.
+    assert_rect(state.page_rect(1), (0.0, 624.0, 400.0, 800.0));
+    // Page 2 starts at 300 + 12 + 400 + 12 pt.
+    assert_rect(state.page_rect(2), (0.0, 1448.0, 400.0, 400.0));
+    assert_eq!(state.page_rect(3), None);
+    assert_eq!(PAGE_GAP_PT, 12.0);
+}
+
+#[test]
+fn scroll_by_px_converts_pixels_to_points() {
+    let mut state = three_pages();
+
+    state.scroll_by_px(100.0);
+
+    // zoom 2 -> 100 px = 50 pt.
+    assert_close(state.scroll_pt(), 50.0);
+    assert_rect(state.page_rect(0), (0.0, -100.0, 400.0, 600.0));
+}
+
+#[test]
+fn scroll_offset_is_clamped_to_the_content() {
+    let mut state = three_pages();
+
+    state.scroll_by_px(100_000.0);
+    // Max scroll = 924 pt - 500 px / 2 = 674 pt.
+    assert_close(state.scroll_pt(), 674.0);
+    assert_rect(state.page_rect(2), (0.0, 100.0, 400.0, 400.0));
+
+    state.scroll_by_px(-100_000.0);
+    assert_close(state.scroll_pt(), 0.0);
+}
+
+#[test]
+fn short_documents_do_not_scroll_beyond_the_top() {
+    let mut state = ViewerState::new(vec![size(200.0, 100.0)]);
+    state.set_viewport_size(400.0, 500.0);
+
+    state.scroll_by_px(200.0);
+    assert_close(state.scroll_pt(), 0.0);
+
+    state.scroll_by_px(-200.0);
+    assert_close(state.scroll_pt(), 0.0);
+}
+
+// --- visible pages & current page -------------------------------------------
+
+#[test]
+fn visible_pages_lists_pages_overlapping_the_viewport() {
+    let mut state = three_pages();
+    assert_eq!(state.visible_pages(), vec![0]);
+
+    // 600 px = 300 pt: page 0 ends exactly at the viewport top.
+    state.scroll_by_px(600.0);
+    assert_eq!(state.visible_pages(), vec![1]);
+
+    state.scroll_by_px(100_000.0);
+    // Bottom: tail of page 1 plus page 2.
+    assert_eq!(state.visible_pages(), vec![1, 2]);
+}
+
+#[test]
+fn current_page_is_the_one_with_the_largest_visible_area() {
+    let mut state = three_pages();
+    assert_eq!(state.current_page(), 0);
+
+    // 300 px = 150 pt: page 0 shows 324 px, page 1 shows 176 px.
+    state.scroll_by_px(300.0);
+    assert_eq!(state.current_page(), 0);
+
+    // 400 px = 200 pt: page 0 shows 224 px, page 1 shows 276 px.
+    state.scroll_by_px(100.0);
+    assert_eq!(state.current_page(), 1);
+
+    state.scroll_by_px(100_000.0);
+    assert_eq!(state.current_page(), 2);
+}
+
+#[test]
+fn goto_page_scrolls_the_target_page_to_the_top() {
+    let mut state = three_pages();
+
+    assert!(state.goto_page(1));
+    assert_close(state.scroll_pt(), 312.0);
+    assert_rect(state.page_rect(1), (0.0, 0.0, 400.0, 800.0));
+
+    // The last page cannot reach the viewport top: scroll clamps.
+    assert!(state.goto_page(2));
+    assert_close(state.scroll_pt(), 674.0);
+    assert_rect(state.page_rect(2), (0.0, 100.0, 400.0, 400.0));
+
+    assert!(!state.goto_page(3));
+    assert_eq!(state.current_page(), 2);
+
+    assert!(state.goto_page(0));
+    assert_close(state.scroll_pt(), 0.0);
+}
+
+#[test]
+fn next_and_prev_page_follow_the_current_page() {
+    let mut state = three_pages();
+
+    assert_eq!(state.prev_page(), None);
+    assert_eq!(state.next_page(), Some(1));
+    assert_eq!(state.current_page(), 1);
+    assert_eq!(state.next_page(), Some(2));
+    assert_eq!(state.next_page(), None);
+    assert_eq!(state.prev_page(), Some(1));
+    assert_eq!(state.prev_page(), Some(0));
+    assert_eq!(state.prev_page(), None);
+}
+
+#[test]
+fn goto_page_resets_the_horizontal_pan() {
+    let mut state = three_pages();
+    state.set_zoom(4.0);
+    state.pan_x_by(5000.0);
+    assert!(state.pan_x() > 0.0);
+
+    state.goto_page(1);
+
+    assert_close(state.pan_x(), 0.0);
+}
+
+// --- zoom -------------------------------------------------------------------
+
+#[test]
+fn zoom_is_clamped_and_ignores_invalid_values() {
+    let mut state = three_pages();
+
+    state.zoom_by(1_000_000.0);
+    assert_close(state.zoom(), MAX_ZOOM);
+
+    state.zoom_by(0.000_000_1);
+    assert_close(state.zoom(), MIN_ZOOM);
+
+    state.set_zoom(3.0);
+    state.zoom_by(f32::NAN);
+    state.zoom_by(-2.0);
+    state.zoom_by(0.0);
+    state.set_zoom(f32::INFINITY);
+    assert_close(state.zoom(), 3.0);
+    assert!(!state.is_fit_width());
+}
+
+#[test]
+fn zoom_steps_are_multiplicative() {
+    let mut state = three_pages();
+    state.set_zoom(1.0);
+
+    state.zoom_in();
+    let zoomed_in = state.zoom();
+    state.zoom_out();
+
+    assert!(zoomed_in > 1.0);
+    assert_close(state.zoom(), 1.0);
+}
+
+#[test]
+fn zooming_keeps_the_content_point_at_the_viewport_center() {
+    let mut state = three_pages();
+    // Fit zoom 2.0 at scroll 0: viewport centre (y = 250 px) is 125 pt into the stack.
+    assert_close(state.scroll_pt(), 0.0);
+    state.set_zoom(4.0);
+
+    // New scroll = 125 pt - 250 px / 4 = 62.5 pt.
+    assert_close(state.scroll_pt(), 62.5);
+    let (_, centre_y) = state.page_to_screen(0, 0.0, 125.0).unwrap();
+    assert_close(centre_y, 250.0);
+
+    // Zooming out again clamps the scroll back into range.
+    state.set_zoom(2.0);
+    assert_close(state.scroll_pt(), 0.0);
+}
+
+#[test]
+fn zooming_out_clamps_scroll_at_the_bottom() {
+    let mut state = three_pages();
+    state.goto_page(2);
+    assert_close(state.scroll_pt(), 674.0);
+
+    state.set_zoom(1.0);
+
+    // Content height 924 pt, viewport 500 px = 500 pt -> max scroll 424 pt.
+    assert_close(state.scroll_pt(), 424.0);
+}
+
+#[test]
+fn fit_width_returns_to_fit_zoom_and_centers_horizontally() {
+    let mut state = three_pages();
+    state.set_zoom(4.0);
+    state.pan_x_by(5000.0);
+    assert_close(state.pan_x(), 200.0);
+
+    state.fit_width();
+
+    assert!(state.is_fit_width());
+    assert_close(state.zoom(), 2.0);
+    assert_close(state.pan_x(), 0.0);
+}
+
+#[test]
+fn horizontal_pan_is_clamped_and_zero_when_content_fits() {
+    let mut state = three_pages();
+    // Fit width: content width equals the viewport.
+    state.pan_x_by(500.0);
+    assert_close(state.pan_x(), 0.0);
+
+    // Zoom 4: content 800 px wide -> max pan 200 px.
+    state.set_zoom(4.0);
+    state.pan_x_by(5000.0);
+    assert_close(state.pan_x(), 200.0);
+    // Zoom anchored at the centre (scroll 62.5 pt), pan 200 px: x = -200 + 200.
+    assert_rect(state.page_rect(0), (0.0, -250.0, 800.0, 1200.0));
+
+    state.pan_x_by(-99_999.0);
+    assert_close(state.pan_x(), -200.0);
+}
+
+#[test]
+fn viewport_resize_updates_fit_zoom_and_clamps_scroll() {
+    let mut state = three_pages();
+    state.scroll_by_px(100_000.0);
+    assert_close(state.scroll_pt(), 674.0);
+
+    // Wider viewport -> fit zoom 3.0. The centre point (674 + 125 = 799 pt)
+    // stays at the viewport centre, so scroll = 799 - 250 / 3.
+    state.set_viewport_size(600.0, 500.0);
+
+    assert_close(state.zoom(), 3.0);
+    assert_close(state.scroll_pt(), 799.0 - 250.0 / 3.0);
+
+    // Narrower viewport -> fit zoom 1.0 -> max scroll 924 - 500 = 424.
+    state.set_viewport_size(200.0, 500.0);
+    assert_close(state.zoom(), 1.0);
+    assert_close(state.scroll_pt(), 424.0);
+}
+
+#[test]
+fn manual_zoom_is_not_changed_by_viewport_resizes() {
+    let mut state = three_pages();
+    state.set_zoom(3.0);
+
+    state.set_viewport_size(300.0, 300.0);
+
+    assert_close(state.zoom(), 3.0);
+    assert!(!state.is_fit_width());
+}

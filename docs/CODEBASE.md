@@ -34,12 +34,13 @@ crates/
     src/ops.rs                 file-level ops, 1-based page numbers
     src/png_encode.rs          encode/decode/write PNG (png crate)
     src/lib.rs, main.rs        run(Cli) + thin binary
-  pdfnotes-viewer/             headless view-model: navigation, zoom, pan, projection, render policy
-    src/state.rs               ViewerState (incl. screen<->page mapping)
+  pdfnotes-viewer/             headless view-model: continuous vertical scroll, zoom, projection, render policy
+    src/state.rs               ViewerState (page stack, scroll, zoom anchor, page_at/page_rect)
     src/policy.rs              RenderKey, dpi_for_zoom, render_spec_for, needs_rerender
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
-    src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, Rgba8
+    src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
+    src/smoothing.rs           Stabilizer (input filter), smooth_stroke (Chaikin)
     src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
@@ -74,15 +75,25 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 - CLI: `pdfnotes-preview info <pdf>` and `pdfnotes-preview render <pdf> (--page N | --all) [--dpi D] [--out PATH]`.
   Default outputs: `<dir>/<stem>-page<N>.png`; `--all` -> `<dir>/<stem>-pages/<stem>-page<N>.png`.
 
-`pdfnotes-viewer` (no GUI deps):
-- `ViewerState::new(page_count, PageSize)` — page (0-based), zoom mode (FitWidth default), pan.
+`pdfnotes-viewer` (no GUI deps) — **v2: continuous vertical scrolling**:
+- `ViewerState::new(Vec<PageSize>)` (empty list -> one A4-ish placeholder page). Pages are stacked
+  vertically with `PAGE_GAP_PT = 12` pt between them; `content_height_pt()` is the stack height.
+  State = zoom mode (`FitWidth` default: `viewport_width / widest page width`, or `Manual`,
+  `MIN_ZOOM=0.1..=MAX_ZOOM=8`), `scroll_pt` (vertical scroll offset in pt from the stack top) and
+  `pan_x` (horizontal offset in logical px, clamped to the widest page).
+- `pages()`, `page_count()`, `page_size(i)`, `viewport_size()`, `set_viewport_size(w, h)`
+  (recomputes fit zoom, keeps centre content point, clamps), `zoom()`, `is_fit_width()`,
+  `scroll_pt()`, `scroll_by_px(dy)` (positive = down the document), `pan_x()`, `pan_x_by(dx)`,
+  `zoom_by(f)`, `zoom_in()`, `zoom_out()`, `set_zoom(z)`, `fit_width()` (zoom changes keep the
+  content point at the viewport centre), `goto_page(i)` (page top -> viewport top, resets pan_x),
+  `next_page()`, `prev_page()`, `current_page()` (largest visible area), `visible_pages()`,
+  `page_rect(i) -> (x, y, w, h)` (viewport-local logical px), `page_at(x, y) -> Option<(page, (px, pt)>`
+  (`None` in gaps/outside), `page_to_screen(i, px, py)`, `screen_to_page(i, x, y)`.
   `set_page_size`, `set_viewport_size`, `zoom()` (logical px per pt), `is_fit_width()`,
   `content_size()`, `pan()`, `next_page()`, `prev_page()`, `goto_page(0)`, `zoom_in()`,
   `zoom_out()`, `zoom_by(factor)`, `set_zoom(zoom)` (clamped to `MIN_ZOOM=0.1..=MAX_ZOOM=8`),
   `fit_width()`, `pan_by(dx, dy)`. Pan = offset of page centre from viewport centre, clamped.
   Changing pages resets pan; manual zoom survives viewport resizes.
-- Projection (viewport-local logical px <-> page pt, top-left origin): `content_rect() -> (x, y, w, h)`,
-  `screen_to_page(x, y)`, `page_to_screen(page_x, page_y)`. The page is centered in the viewport plus pan.
 - `RenderKey { page, spec }`, `dpi_for_zoom(zoom, pixels_per_point)` (=`zoom*ppp*72`, clamped to
   18..600, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
   `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
@@ -91,12 +102,22 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 - `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
   distance_to_polyline, point_in_polygon (even-odd), segments_intersect}`.
 - `Stroke { id: StrokeId, page, style: StrokeStyle, points }` (`bounds() -> Option<(min_x,min_y,max_x,max_y)>`);
-  `StrokeStyle::{PEN (near-black, 2.2 pt), HIGHLIGHTER (yellow, alpha 120, 12 pt)}`; `StrokeKind`.
-- `Tool { Pen, Highlighter, Eraser, Lasso }`; `Tool::stroke_style()`.
-- `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `strokes()`,
+  `StrokeStyle::{PEN, HIGHLIGHTER}` (= medium), `StrokeStyle::pen(size)`, `StrokeStyle::highlighter(size)`,
+  `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=2.2`,
+  `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
+- `Tool { Pen, Highlighter, Eraser, Lasso }`; `Tool::stroke_style(size)`.
+- `smoothing`: `Stabilizer::new(strength)` (0..=0.9, default 0.5; exponential input filter: `push(raw)`
+  returns smoothed point, first point passes through), `smooth_stroke(&points)` (2 Chaikin passes,
+  keeps endpoints, <3 points unchanged).
+- `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `size()`, `set_size`,
+  `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
   `pointer_down(point, PageSize)`, `pointer_move(point, PageSize)`, `pointer_up()`, `cancel()`,
   `delete_selection()`, `clear_selection()`, `undo()`, `redo()`, `can_undo()`, `can_redo()`.
+- Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (reset at pointer_down),
+  kept if >= `MIN_POINT_DISTANCE_PT` from the last sample (the live preview shows these stabilized
+  points); on `pointer_up` `smooth_stroke` refines the polyline before the stroke is committed.
+  New strokes use `Tool::stroke_style(canvas.size())`; existing strokes keep their width.
 - Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
   apart; all points clamp to the page. **Eraser is object-based**: removes whole strokes whose
   polyline is within `ERASER_RADIUS_PT` (8) + `width_pt/2`; one gesture = one undo step.
@@ -111,16 +132,21 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 - `pdfnotes-desktop [file.pdf]`. Open: toolbar / Cmd+O / drag-and-drop. Keys: ←/→/PgUp/PgDn page,
   Home/End first/last, ↑/↓ pan, +/- zoom, 0 fit width, 1 actual size, Cmd+Q quit.
   Mouse: scroll pan, pinch/Ctrl+scroll zoom, drag pan.
-- `PreviewApp` owns `ViewerState`, `InkCanvas`, `Arc<PdfDocument>`, one `TextureHandle`
-  (`shown: RenderKey`), `pending: Option<RenderKey>`, `last_request_id`, `drag_mode`, `last_pointer`.
-  Flow per frame: poll worker results → upload texture if id is current → in canvas compute
-  `RenderKey{page, render_spec_for(zoom, ppp)}` → if `needs_rerender(shown, wanted)` and not already
-  pending, submit to `RenderWorker`. Worker skips stale queued jobs and calls `ctx.request_repaint()`.
-- Pointer handling in `canvas`: `primary_pressed` inside the canvas → if on the page, `DragMode::Ink`
-  (`ink.pointer_down/move/up` with points from `state.screen_to_page`); outside the page,
-  `DragMode::Pan` (`state.pan_by`). Zoom: pinch/ctrl+scroll; wheel scroll pans. Ink is painted by
-  `paint_ink` in page coordinates (mapped via `image_rect`), selection as bounding boxes, lasso as
-  closed line. Ink is **in-memory only** (reset on open) until the PDF write path lands.
+- `PreviewApp` owns `ViewerState`, `InkCanvas`, `Arc<PdfDocument>`, `textures: HashMap<page,
+  PageTexture{key, texture}>`, `pending: Option<RenderKey>`, `failed: Option<RenderKey>`,
+  `drag_mode`, `last_pointer`. Flow per frame: poll worker results (upload texture by result key) →
+  in canvas `state.set_viewport_size` → wheel scroll/zoom → pointer handling → `request_renders`
+  (evicts textures of non-visible pages, picks the first visible page whose cached key is missing or
+  stale per `needs_rerender`, current page first, at most one request in flight) → paint each
+  visible page rect (placeholder gray while loading) + its ink via `paint_ink(page, page_rect)`.
+  Worker renders one key per request and calls `ctx.request_repaint()`.
+- Pointer handling in `canvas`: `primary_pressed` inside the canvas → `state.page_at(local)`:
+  if on a page, `ink.set_page(page)` + `ink.pointer_down` with `DragMode::Ink`; otherwise
+  `DragMode::Pan` (`state.scroll_by_px(-delta.y)`, `state.pan_x_by(delta.x)`). While dragging ink,
+  points come from `state.screen_to_page(ink.page(), local)` (unclamped; ink clamps).
+  Wheel scrolls (`-scroll.y`, `scroll.x` pans horizontally), pinch/ctrl+scroll zooms.
+  Ink is painted per visible page in page coordinates; selection boxes and lasso preview are drawn
+  on `ink.page()`. Ink is **in-memory only** (reset on open) until the PDF write path lands.
 
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
@@ -138,7 +164,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 127)
+cargo test --workspace                 # all tests (currently 138)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

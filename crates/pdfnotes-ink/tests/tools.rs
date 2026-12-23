@@ -2,7 +2,9 @@
 //! lasso), undo/redo, selection and page handling.
 
 use pdfnotes_core::PageSize;
-use pdfnotes_ink::{InkCanvas, InkPoint, MAX_UNDO, Stroke, StrokeKind, StrokeStyle, Tool};
+use pdfnotes_ink::{
+    InkCanvas, InkPoint, MAX_UNDO, Stroke, StrokeKind, StrokeSize, StrokeStyle, Tool,
+};
 
 fn p(x: f32, y: f32) -> InkPoint {
     InkPoint::new(x, y)
@@ -16,11 +18,15 @@ fn dot_points(stroke: &Stroke) -> Vec<(f32, f32)> {
     stroke.points.iter().map(|pt| (pt.x, pt.y)).collect()
 }
 
-/// Draws a straight single-segment stroke with the current tool.
+/// Draws a straight single-segment stroke with the current tool, without the
+/// stabilizer so that exact coordinates can be asserted.
 fn draw_line(canvas: &mut InkCanvas, from: (f32, f32), to: (f32, f32)) {
+    let previous = canvas.stabilizer_strength();
+    canvas.set_stabilizer_strength(0.0);
     canvas.pointer_down(p(from.0, from.1), page());
     canvas.pointer_move(p(to.0, to.1), page());
     canvas.pointer_up();
+    canvas.set_stabilizer_strength(previous);
 }
 
 /// Draws a closed square lasso around the given rectangle (clockwise).
@@ -35,8 +41,9 @@ fn lasso_rect(canvas: &mut InkCanvas, min: (f32, f32), max: (f32, f32)) {
 // --- drawing ----------------------------------------------------------------
 
 #[test]
-fn pen_draws_a_stroke_from_pointer_down_move_up() {
+fn pen_draws_a_smoothed_stroke_from_pointer_down_move_up() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.0);
 
     canvas.pointer_down(p(10.0, 10.0), page());
     canvas.pointer_move(p(20.0, 12.0), page());
@@ -48,8 +55,18 @@ fn pen_draws_a_stroke_from_pointer_down_move_up() {
     assert_eq!(stroke.page, 0);
     assert_eq!(stroke.style, StrokeStyle::PEN);
     assert_eq!(
-        dot_points(stroke),
-        vec![(10.0, 10.0), (20.0, 12.0), (30.0, 14.0)]
+        stroke.points.first().copied(),
+        Some(p(10.0, 10.0)),
+        "start point must be kept"
+    );
+    assert_eq!(
+        stroke.points.last().copied(),
+        Some(p(30.0, 14.0)),
+        "end point must be kept"
+    );
+    assert!(
+        stroke.points.len() > 3,
+        "committed strokes are refined into a smooth curve"
     );
 }
 
@@ -66,6 +83,7 @@ fn pen_defaults_to_tool_pen() {
 #[test]
 fn points_closer_than_the_minimum_distance_are_dropped() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.0);
 
     canvas.pointer_down(p(10.0, 10.0), page());
     canvas.pointer_move(p(10.1, 10.1), page());
@@ -92,6 +110,7 @@ fn a_single_click_creates_a_dot_stroke() {
 #[test]
 fn points_are_clamped_to_the_page() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.0);
 
     canvas.pointer_down(p(-20.0, -20.0), page());
     canvas.pointer_move(p(500.0, 900.0), page());
@@ -120,6 +139,7 @@ fn highlighter_uses_the_highlighter_style() {
 #[test]
 fn active_stroke_is_visible_while_drawing_and_gone_afterwards() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.0);
 
     canvas.pointer_down(p(10.0, 10.0), page());
     canvas.pointer_move(p(20.0, 10.0), page());
@@ -547,4 +567,91 @@ fn changing_the_page_clears_the_selection_and_aborts_interactions() {
     assert!(canvas.active_stroke().is_none());
     canvas.pointer_up();
     assert_eq!(canvas.strokes().len(), 1);
+}
+
+// --- smoothing, stabilizer and sizes ---------------------------------------
+
+#[test]
+fn smoothing_is_applied_on_commit_but_not_to_the_active_stroke() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.0);
+
+    canvas.pointer_down(p(0.0, 0.0), page());
+    canvas.pointer_move(p(50.0, 0.0), page());
+    canvas.pointer_move(p(50.0, 50.0), page());
+    let active_len = canvas.active_stroke().unwrap().points.len();
+    canvas.pointer_up();
+
+    let committed = &canvas.strokes()[0];
+    assert_eq!(active_len, 3, "the live preview shows the sampled points");
+    assert!(committed.points.len() > 3, "committed stroke is smoothed");
+    assert_eq!(committed.points.first().copied(), Some(p(0.0, 0.0)));
+    assert_eq!(committed.points.last().copied(), Some(p(50.0, 50.0)));
+}
+
+#[test]
+fn default_stabilizer_reduces_jitter_while_drawing() {
+    let mut canvas = InkCanvas::new(0);
+    assert!(canvas.stabilizer_strength() > 0.0);
+
+    canvas.pointer_down(p(100.0, 100.0), page());
+    canvas.pointer_move(p(108.0, 100.0), page());
+    canvas.pointer_move(p(92.0, 100.0), page());
+    canvas.pointer_move(p(108.0, 100.0), page());
+
+    let active = canvas.active_stroke().unwrap();
+    let max_deviation = active
+        .points
+        .iter()
+        .map(|pt| (pt.x - 100.0).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_deviation <= 4.5,
+        "stabilizer should halve the 8 pt jitter, got {max_deviation}"
+    );
+    assert!(active.points.len() >= 2);
+    canvas.pointer_up();
+}
+
+#[test]
+fn stabilizer_strength_is_clamped_and_restored_between_gestures() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.3);
+    assert_eq!(canvas.stabilizer_strength(), 0.3);
+
+    canvas.set_stabilizer_strength(5.0);
+    assert_eq!(canvas.stabilizer_strength(), 0.9);
+    canvas.set_stabilizer_strength(-1.0);
+    assert_eq!(canvas.stabilizer_strength(), 0.0);
+}
+
+#[test]
+fn set_size_changes_the_width_of_new_strokes_only() {
+    let mut canvas = InkCanvas::new(0);
+    assert_eq!(canvas.size(), StrokeSize::Medium);
+
+    draw_line(&mut canvas, (10.0, 10.0), (50.0, 10.0));
+    let medium_pen_width = canvas.strokes()[0].style.width_pt;
+    assert_eq!(medium_pen_width, StrokeStyle::PEN.width_pt);
+
+    canvas.set_size(StrokeSize::Large);
+    draw_line(&mut canvas, (10.0, 30.0), (50.0, 30.0));
+    assert!(canvas.strokes()[1].style.width_pt > medium_pen_width);
+    assert_eq!(
+        canvas.strokes()[0].style.width_pt,
+        medium_pen_width,
+        "existing strokes keep their width"
+    );
+
+    canvas.set_tool(Tool::Highlighter);
+    draw_line(&mut canvas, (10.0, 60.0), (50.0, 60.0));
+    assert!(canvas.strokes()[2].style.width_pt > StrokeStyle::HIGHLIGHTER.width_pt);
+    assert_eq!(
+        canvas.strokes()[2].style.width_pt,
+        StrokeStyle::highlighter(StrokeSize::Large).width_pt
+    );
+
+    canvas.set_size(StrokeSize::Small);
+    draw_line(&mut canvas, (10.0, 80.0), (50.0, 80.0));
+    assert!(canvas.strokes()[3].style.width_pt < StrokeStyle::HIGHLIGHTER.width_pt);
 }

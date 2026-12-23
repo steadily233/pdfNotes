@@ -1,27 +1,28 @@
-//! The desktop preview app: toolbar, canvas, ink tools and input handling.
+//! The desktop preview app: toolbar, continuously scrolling canvas, ink tools
+//! and input handling.
 //!
-//! All stateful logic lives in `pdfnotes-viewer` (zoom, pan, navigation,
-//! render policy) and `pdfnotes-ink` (strokes, tools, selection, undo). This
-//! file only translates egui input into calls on those types and paints the
-//! result.
+//! All stateful logic lives in `pdfnotes-viewer` (vertical scrolling through
+//! the page stack, zoom, projection, render policy) and `pdfnotes-ink`
+//! (strokes, tools, smoothing, selection, undo). This file only translates
+//! egui input into calls on those types and paints the result.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
 use pdfnotes_core::{PageSize, RenderedPage};
-use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, Tool};
+use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool};
 use pdfnotes_render::PdfDocument;
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
 use crate::worker::RenderWorker;
 
-/// Fallback page size shown before a document is opened.
-const PLACEHOLDER_PAGE: (f32, f32) = (595.276, 841.89);
 const CANVAS_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0x2b, 0x2d, 0x31);
+const PAGE_PLACEHOLDER: egui::Color32 = egui::Color32::from_gray(250);
 const SELECTION_COLOR: egui::Color32 = egui::Color32::from_rgb(0x4c, 0x8d, 0xff);
-const KEYBOARD_PAN_STEP: f32 = 64.0;
+const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
 
 struct Document {
     path: PathBuf,
@@ -29,13 +30,18 @@ struct Document {
     page_sizes: Vec<PageSize>,
 }
 
+struct PageTexture {
+    key: RenderKey,
+    texture: egui::TextureHandle,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DragMode {
     #[default]
     None,
-    /// The press started on the page: the active ink tool receives the events.
+    /// The press started on a page: the active ink tool receives the events.
     Ink,
-    /// The press started outside the page: drag pans the view.
+    /// The press started outside a page: dragging scrolls/pans the view.
     Pan,
 }
 
@@ -47,12 +53,11 @@ pub struct PreviewApp {
     drag_mode: DragMode,
     last_pointer: Option<egui::Pos2>,
     worker: Option<RenderWorker>,
-    texture: Option<egui::TextureHandle>,
-    /// Key of the raster currently uploaded as `texture`.
-    shown: Option<RenderKey>,
-    /// Key that the worker is currently rendering (if any).
+    textures: HashMap<usize, PageTexture>,
+    /// Render request currently being processed by the worker.
     pending: Option<RenderKey>,
-    last_request_id: u64,
+    /// Key whose render failed; not retried until the zoom/page changes.
+    failed: Option<RenderKey>,
     error: Option<String>,
     initial_path: Option<PathBuf>,
 }
@@ -60,19 +65,16 @@ pub struct PreviewApp {
 impl PreviewApp {
     /// Creates the app and opens `initial_path`, if given.
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        let page = PageSize::new(PLACEHOLDER_PAGE.0, PLACEHOLDER_PAGE.1)
-            .unwrap_or_else(|_| unreachable!("placeholder page size is valid"));
         let mut app = Self {
             document: None,
-            state: ViewerState::new(1, page),
+            state: ViewerState::new(Vec::new()),
             ink: InkCanvas::new(0),
             drag_mode: DragMode::None,
             last_pointer: None,
             worker: None,
-            texture: None,
-            shown: None,
+            textures: HashMap::new(),
             pending: None,
-            last_request_id: 0,
+            failed: None,
             error: None,
             initial_path,
         };
@@ -90,18 +92,17 @@ impl PreviewApp {
     pub fn open_path(&mut self, path: PathBuf, ctx: &egui::Context) {
         match self.load_document(&path) {
             Ok(document) => {
-                let page_size = document.page_sizes[0];
-                let page_count = document.page_sizes.len();
+                let page_sizes = document.page_sizes.clone();
                 let pdf = Arc::clone(&document.pdf);
 
-                self.state = ViewerState::new(page_count, page_size);
+                self.state = ViewerState::new(page_sizes);
                 self.ink = InkCanvas::new(0);
                 self.drag_mode = DragMode::None;
                 self.last_pointer = None;
                 self.document = Some(document);
-                self.texture = None;
-                self.shown = None;
+                self.textures.clear();
                 self.pending = None;
+                self.failed = None;
                 self.error = None;
                 self.worker = Some(RenderWorker::spawn(pdf, ctx.clone()));
 
@@ -142,18 +143,6 @@ impl PreviewApp {
         })
     }
 
-    /// Applies a page change to the viewer's page size and the ink canvas.
-    fn sync_page(&mut self) {
-        let page = self.state.page();
-        if let Some(document) = &self.document {
-            let size = document.page_sizes[page];
-            self.state.set_page_size(size);
-        }
-        self.ink.set_page(page);
-        self.drag_mode = DragMode::None;
-        self.last_pointer = None;
-    }
-
     fn open_dialog(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -171,27 +160,29 @@ impl PreviewApp {
             }
         }
         for done in results {
-            if done.id != self.last_request_id {
-                continue; // stale request; a newer one is in flight
-            }
             self.pending = None;
             match done.result {
                 Ok(page) => {
-                    self.upload_texture(ctx, &page);
-                    self.shown = Some(done.key);
+                    self.upload_texture(ctx, &done.key, &page);
+                    self.failed = None;
                     self.error = None;
                 }
-                Err(err) => self.error = Some(err.to_string()),
+                Err(err) => {
+                    self.error = Some(err.to_string());
+                    self.failed = Some(done.key);
+                }
             }
         }
     }
 
-    fn upload_texture(&mut self, ctx: &egui::Context, page: &RenderedPage) {
+    fn upload_texture(&mut self, ctx: &egui::Context, key: &RenderKey, page: &RenderedPage) {
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [page.width() as usize, page.height() as usize],
             page.rgba(),
         );
-        self.texture = Some(ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR));
+        let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
+        self.textures
+            .insert(key.page, PageTexture { key: *key, texture });
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -243,26 +234,22 @@ impl PreviewApp {
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown))
         {
             self.state.next_page();
-            self.sync_page();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp)) {
             self.state.prev_page();
-            self.sync_page();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
             self.state.goto_page(0);
-            self.sync_page();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::End)) {
             let last = self.state.page_count() - 1;
             self.state.goto_page(last);
-            self.sync_page();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            self.state.pan_by(0.0, KEYBOARD_PAN_STEP);
+            self.state.scroll_by_px(-KEYBOARD_SCROLL_STEP_PX);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            self.state.pan_by(0.0, -KEYBOARD_PAN_STEP);
+            self.state.scroll_by_px(KEYBOARD_SCROLL_STEP_PX);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
             self.state.zoom_in();
@@ -292,7 +279,7 @@ impl PreviewApp {
     }
 
     fn toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Open…")
                 .on_hover_text("Open a PDF (Cmd/Ctrl+O)")
@@ -306,16 +293,14 @@ impl PreviewApp {
             ui.add_enabled_ui(has_document, |ui| {
                 if ui.button("◀").on_hover_text("Previous page (←)").clicked() {
                     self.state.prev_page();
-                    self.sync_page();
                 }
                 ui.label(format!(
                     "Page {} / {}",
-                    self.state.page() + 1,
+                    self.state.current_page() + 1,
                     self.state.page_count()
                 ));
                 if ui.button("▶").on_hover_text("Next page (→)").clicked() {
                     self.state.next_page();
-                    self.sync_page();
                 }
                 ui.separator();
 
@@ -339,6 +324,7 @@ impl PreviewApp {
                 ui.separator();
 
                 self.tool_buttons(ui);
+                self.size_buttons(ui);
                 ui.separator();
 
                 if ui
@@ -368,9 +354,8 @@ impl PreviewApp {
                 if !self.ink.selection().is_empty() {
                     ui.label(format!("{} selected", self.ink.selection().len()));
                 }
-            });
+                ui.separator();
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let name = self.document.as_ref().map_or_else(
                     || "no document".to_string(),
                     |d| {
@@ -407,6 +392,27 @@ impl PreviewApp {
         }
     }
 
+    fn size_buttons(&mut self, ui: &mut egui::Ui) {
+        let current = self.ink.size();
+        let mut chosen = current;
+        for (size, label, hint) in [
+            (StrokeSize::Small, "S", "Small stroke"),
+            (StrokeSize::Medium, "M", "Medium stroke"),
+            (StrokeSize::Large, "L", "Large stroke"),
+        ] {
+            if ui
+                .selectable_label(current == size, label)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                chosen = size;
+            }
+        }
+        if chosen != current {
+            self.ink.set_size(chosen);
+        }
+    }
+
     fn canvas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
@@ -416,37 +422,25 @@ impl PreviewApp {
 
         self.state.set_viewport_size(rect.width(), rect.height());
 
-        // Zoom with pinch / ctrl+scroll, pan with scroll.
+        // Zoom with pinch / ctrl+scroll, scroll with the wheel.
         if response.hovered() {
             let (scroll, zoom_delta) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
             if (zoom_delta - 1.0).abs() > f32::EPSILON {
                 self.state.zoom_by(zoom_delta);
-            } else if scroll != egui::Vec2::ZERO {
-                self.state.pan_by(scroll.x, scroll.y);
+            } else {
+                if scroll.y != 0.0 {
+                    self.state.scroll_by_px(-scroll.y);
+                }
+                if scroll.x != 0.0 {
+                    self.state.pan_x_by(scroll.x);
+                }
             }
         }
 
         self.handle_pointer(ui, rect);
 
-        // Decide which raster is needed for the current zoom and device scale.
-        if self.document.is_some() {
-            let wanted = RenderKey {
-                page: self.state.page(),
-                spec: render_spec_for(self.state.zoom(), ctx.pixels_per_point()),
-            };
-            if needs_rerender(self.shown, wanted) && self.pending != Some(wanted) {
-                self.last_request_id += 1;
-                let submitted = self
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.submit(self.last_request_id, wanted));
-                if submitted {
-                    self.pending = Some(wanted);
-                } else {
-                    self.error = Some("render worker is not running".to_string());
-                }
-            }
-        }
+        let visible = self.state.visible_pages();
+        self.request_renders(ctx, &visible);
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, egui::CornerRadius::ZERO, CANVAS_BACKGROUND);
@@ -462,36 +456,72 @@ impl PreviewApp {
             return;
         }
 
-        let (content_width, content_height) = self.state.content_size();
-        let (pan_x, pan_y) = self.state.pan();
-        let image_rect = egui::Rect::from_center_size(
-            rect.center() + egui::vec2(pan_x, pan_y),
-            egui::vec2(content_width, content_height),
-        );
-
-        let page_shown = self.shown.is_some_and(|key| key.page == self.state.page());
-        if let (Some(texture), true) = (&self.texture, page_shown) {
-            painter.image(
-                texture.id(),
-                image_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        } else {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("Rendering page {}…", self.state.page() + 1),
-                egui::FontId::proportional(16.0),
-                egui::Color32::from_gray(180),
-            );
+        for page in visible {
+            let Some((x, y, width, height)) = self.state.page_rect(page) else {
+                continue;
+            };
+            let page_rect =
+                egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(width, height));
+            painter.rect_filled(page_rect, egui::CornerRadius::ZERO, PAGE_PLACEHOLDER);
+            match self.textures.get(&page) {
+                Some(cached) => {
+                    painter.image(
+                        cached.texture.id(),
+                        page_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                None => {
+                    painter.text(
+                        page_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("Rendering page {}…", page + 1),
+                        egui::FontId::proportional(16.0),
+                        egui::Color32::from_gray(120),
+                    );
+                }
+            }
+            self.paint_ink(&painter, page, page_rect);
         }
-
-        self.paint_ink(&painter, image_rect);
     }
 
-    /// Translates pointer input into ink tool calls, or pans when the drag
-    /// started outside the page.
+    /// Keeps textures for visible pages up to date (one render in flight).
+    fn request_renders(&mut self, ctx: &egui::Context, visible: &[usize]) {
+        self.textures.retain(|page, _| visible.contains(page));
+        if self.document.is_none() || self.pending.is_some() {
+            return;
+        }
+
+        let spec = render_spec_for(self.state.zoom(), ctx.pixels_per_point());
+        let current = self.state.current_page();
+        let mut candidates = visible.to_vec();
+        candidates.sort_by_key(|page| (*page != current, page.abs_diff(current)));
+
+        for page in candidates {
+            let wanted = RenderKey { page, spec };
+            let up_to_date = self
+                .textures
+                .get(&page)
+                .is_some_and(|cached| !needs_rerender(Some(cached.key), wanted));
+            if up_to_date || self.failed == Some(wanted) {
+                continue;
+            }
+            let submitted = self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.submit(wanted));
+            if submitted {
+                self.pending = Some(wanted);
+            } else {
+                self.error = Some("render worker is not running".to_string());
+            }
+            break;
+        }
+    }
+
+    /// Translates pointer input into ink tool calls, or scrolls/pans when the
+    /// drag started outside a page.
     fn handle_pointer(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         if self.document.is_none() {
             return;
@@ -508,9 +538,12 @@ impl PreviewApp {
             && let Some(pos) = pos
             && rect.contains(pos)
         {
-            let point = self.screen_to_page(rect, pos);
-            if is_on_page(point, self.state.page_size()) {
-                self.ink.pointer_down(point, self.state.page_size());
+            let local = pos - rect.min;
+            if let Some((page, (page_x, page_y))) = self.state.page_at(local.x, local.y)
+                && let Some(size) = self.state.page_size(page)
+            {
+                self.ink.set_page(page);
+                self.ink.pointer_down(InkPoint::new(page_x, page_y), size);
                 self.drag_mode = DragMode::Ink;
             } else {
                 self.drag_mode = DragMode::Pan;
@@ -522,13 +555,20 @@ impl PreviewApp {
             if let Some(pos) = pos {
                 match self.drag_mode {
                     DragMode::Ink => {
-                        let point = self.screen_to_page(rect, pos);
-                        self.ink.pointer_move(point, self.state.page_size());
+                        let page = self.ink.page();
+                        let local = pos - rect.min;
+                        if let (Some((page_x, page_y)), Some(size)) = (
+                            self.state.screen_to_page(page, local.x, local.y),
+                            self.state.page_size(page),
+                        ) {
+                            self.ink.pointer_move(InkPoint::new(page_x, page_y), size);
+                        }
                     }
                     DragMode::Pan => {
                         if let Some(last) = self.last_pointer {
                             let delta = pos - last;
-                            self.state.pan_by(delta.x, delta.y);
+                            self.state.scroll_by_px(-delta.y);
+                            self.state.pan_x_by(delta.x);
                         }
                         self.last_pointer = Some(pos);
                     }
@@ -544,26 +584,23 @@ impl PreviewApp {
         }
     }
 
-    fn screen_to_page(&self, canvas_rect: egui::Rect, pos: egui::Pos2) -> InkPoint {
-        let local = pos - canvas_rect.min;
-        let (x, y) = self.state.screen_to_page(local.x, local.y);
-        InkPoint::new(x, y)
-    }
-
-    fn paint_ink(&self, painter: &egui::Painter, image_rect: egui::Rect) {
-        let page_width = self.state.page_size().width_pt().max(f32::EPSILON);
-        let zoom = image_rect.width() / page_width;
+    fn paint_ink(&self, painter: &egui::Painter, page: usize, page_rect: egui::Rect) {
+        let zoom = self.state.zoom();
         let to_screen = |point: &InkPoint| -> egui::Pos2 {
             egui::pos2(
-                image_rect.min.x + point.x * zoom,
-                image_rect.min.y + point.y * zoom,
+                page_rect.min.x + point.x * zoom,
+                page_rect.min.y + point.y * zoom,
             )
         };
-        let page = self.state.page();
 
         for stroke in self.ink.strokes_on_page(page) {
             paint_stroke(painter, stroke, &to_screen, zoom);
         }
+
+        if page != self.ink.page() {
+            return;
+        }
+
         if let Some(active) = self.ink.active_stroke() {
             paint_stroke(painter, active, &to_screen, zoom);
         }
@@ -655,10 +692,6 @@ fn paint_stroke(
             ));
         }
     }
-}
-
-fn is_on_page(point: InkPoint, page: PageSize) -> bool {
-    point.x >= 0.0 && point.y >= 0.0 && point.x <= page.width_pt() && point.y <= page.height_pt()
 }
 
 fn is_pdf(path: &Path) -> bool {

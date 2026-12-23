@@ -48,6 +48,32 @@ pub enum StrokeKind {
     Highlighter,
 }
 
+/// One of the three stroke widths offered by the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrokeSize {
+    /// Fine strokes (60 % of the medium width).
+    Small,
+    /// Default strokes (100 %).
+    #[default]
+    Medium,
+    /// Bold strokes (180 % of the medium width).
+    Large,
+}
+
+impl StrokeSize {
+    /// All sizes in ascending order, for building the size picker.
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    /// Width multiplier relative to the medium size.
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.6,
+            Self::Medium => 1.0,
+            Self::Large => 1.8,
+        }
+    }
+}
+
 /// Visual appearance of a stroke. Widths are in PDF points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokeStyle {
@@ -60,19 +86,40 @@ pub struct StrokeStyle {
 }
 
 impl StrokeStyle {
-    /// Default pen: near-black, 2.2 pt.
+    /// Base (medium) pen width in PDF points.
+    pub const PEN_WIDTH_PT: f32 = 2.2;
+    /// Base (medium) highlighter width in PDF points.
+    pub const HIGHLIGHTER_WIDTH_PT: f32 = 12.0;
+
+    /// Medium pen: near-black, 2.2 pt.
     pub const PEN: Self = Self {
         kind: StrokeKind::Pen,
         color: Rgba8::new(26, 26, 26, 255),
-        width_pt: 2.2,
+        width_pt: Self::PEN_WIDTH_PT,
     };
 
-    /// Default highlighter: translucent yellow, 12 pt.
+    /// Medium highlighter: translucent yellow, 12 pt.
     pub const HIGHLIGHTER: Self = Self {
         kind: StrokeKind::Highlighter,
         color: Rgba8::new(255, 224, 77, 120),
-        width_pt: 12.0,
+        width_pt: Self::HIGHLIGHTER_WIDTH_PT,
     };
+
+    /// Pen style for the given size preset.
+    pub fn pen(size: StrokeSize) -> Self {
+        Self {
+            width_pt: Self::PEN_WIDTH_PT * size.scale(),
+            ..Self::PEN
+        }
+    }
+
+    /// Highlighter style for the given size preset.
+    pub fn highlighter(size: StrokeSize) -> Self {
+        Self {
+            width_pt: Self::HIGHLIGHTER_WIDTH_PT * size.scale(),
+            ..Self::HIGHLIGHTER
+        }
+    }
 }
 
 /// One continuous mark on a page.

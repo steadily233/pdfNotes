@@ -2,13 +2,17 @@
 //!
 //! Usage: `pdfnotes-desktop [file.pdf]`
 //!
-//! Tools: P pen, H marker, E eraser, L lasso. Lasso selects strokes; drag a
-//! selected stroke to move it, Delete/Backspace removes the selection, Esc
-//! cancels/deselects. Cmd/Ctrl+Z undoes, Shift+Cmd/Ctrl+Z redoes.
-//! Navigation: ←/→ or PgUp/PgDn page, ↑/↓ pan when zoomed, +/- zoom, 0 fit
-//! width, 1 actual size, Cmd/Ctrl+O open, Cmd/Ctrl+Q quit. Drag a PDF onto the
-//! window to open it. Mouse: scroll pans, pinch or Ctrl+scroll zooms, dragging
-//! on the page draws/erases/selects, dragging on the grey margin pans.
+//! The document scrolls continuously (all pages in one vertical column).
+//! Tools: P pen, H marker, E eraser, L lasso. Pen/marker come in three sizes
+//! (toolbar S/M/L). Strokes are stabilized while drawing and smoothed on
+//! commit. Lasso selects strokes; drag a selected stroke to move it,
+//! Delete/Backspace removes the selection, Esc cancels/deselects. Cmd/Ctrl+Z
+//! undoes, Shift+Cmd/Ctrl+Z redoes.
+//! Navigation: ↑/↓ scroll, ←/→ or PgUp/PgDn page, Home/End first/last page,
+//! +/- zoom (anchored at the viewport centre), 0 fit width, 1 actual size,
+//! Cmd/Ctrl+O open, Cmd/Ctrl+Q quit. Drag a PDF onto the window to open it.
+//! Mouse: wheel scrolls, pinch/Ctrl+scroll zooms, dragging on a page
+//! draws/erases/selects, dragging on the grey margin pans.
 
 mod app;
 mod worker;

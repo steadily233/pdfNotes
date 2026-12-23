@@ -8,7 +8,8 @@
 use pdfnotes_core::PageSize;
 
 use crate::geometry::{InkPoint, distance_to_polyline, point_in_polygon, segments_intersect};
-use crate::stroke::{Stroke, StrokeId, StrokeStyle};
+use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_stroke};
+use crate::stroke::{Stroke, StrokeId, StrokeSize, StrokeStyle};
 
 /// Radius of the object eraser in PDF points.
 pub const ERASER_RADIUS_PT: f32 = 8.0;
@@ -37,11 +38,12 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// The stroke style produced by this tool, or `None` for non-drawing tools.
-    pub fn stroke_style(self) -> Option<StrokeStyle> {
+    /// The stroke style produced by this tool for the given size preset, or
+    /// `None` for non-drawing tools.
+    pub fn stroke_style(self, size: StrokeSize) -> Option<StrokeStyle> {
         match self {
-            Self::Pen => Some(StrokeStyle::PEN),
-            Self::Highlighter => Some(StrokeStyle::HIGHLIGHTER),
+            Self::Pen => Some(StrokeStyle::pen(size)),
+            Self::Highlighter => Some(StrokeStyle::highlighter(size)),
             Self::Eraser | Self::Lasso => None,
         }
     }
@@ -75,6 +77,8 @@ pub struct InkCanvas {
     next_id: u64,
     page: usize,
     tool: Tool,
+    size: StrokeSize,
+    stabilizer: Stabilizer,
     selection: Vec<StrokeId>,
     interaction: Interaction,
     /// Snapshot taken at the start of a mutating gesture; consumed by
@@ -92,6 +96,8 @@ impl InkCanvas {
             next_id: 1,
             page,
             tool: Tool::Pen,
+            size: StrokeSize::Medium,
+            stabilizer: Stabilizer::new(DEFAULT_STABILIZER_STRENGTH),
             selection: Vec::new(),
             interaction: Interaction::Idle,
             gesture_snapshot: None,
@@ -108,6 +114,31 @@ impl InkCanvas {
     /// The active tool.
     pub const fn tool(&self) -> Tool {
         self.tool
+    }
+
+    /// The size preset used for new pen and highlighter strokes.
+    pub const fn size(&self) -> StrokeSize {
+        self.size
+    }
+
+    /// Changes the size preset used for new strokes. Existing strokes keep
+    /// their width.
+    pub fn set_size(&mut self, size: StrokeSize) {
+        self.size = size;
+    }
+
+    /// Effective stabilizer strength used while drawing.
+    pub fn stabilizer_strength(&self) -> f32 {
+        self.stabilizer.strength()
+    }
+
+    /// Changes the stabilizer strength (clamped to the supported range).
+    pub fn set_stabilizer_strength(&mut self, strength: f32) {
+        let mut stabilizer = Stabilizer::new(strength);
+        // Keep the current smoothed position out of the picture: the next
+        // stroke starts fresh.
+        stabilizer.reset();
+        self.stabilizer = stabilizer;
     }
 
     /// All strokes of all pages, in creation order.
@@ -189,15 +220,20 @@ impl InkCanvas {
 
         match self.tool {
             Tool::Pen | Tool::Highlighter => {
-                let style = self.tool.stroke_style().unwrap_or(StrokeStyle::PEN);
+                let style = self
+                    .tool
+                    .stroke_style(self.size)
+                    .unwrap_or(StrokeStyle::PEN);
                 let id = self.allocate_id();
                 self.gesture_snapshot = Some(self.strokes.clone());
+                self.stabilizer.reset();
+                let start = self.stabilizer.push(clamped);
                 self.interaction = Interaction::Drawing {
                     stroke: Stroke {
                         id,
                         page: self.page,
                         style,
-                        points: vec![clamped],
+                        points: vec![start],
                     },
                 };
             }
@@ -237,10 +273,12 @@ impl InkCanvas {
         match std::mem::replace(&mut self.interaction, Interaction::Idle) {
             Interaction::Idle => {}
             mut drawing @ Interaction::Drawing { .. } => {
+                // Stabilization only applies to drawing; other tools ignore it.
+                let stabilized = self.stabilizer.push(clamped);
                 if let Interaction::Drawing { stroke } = &mut drawing {
-                    let last = stroke.points.last().copied().unwrap_or(clamped);
-                    if last.distance_to(clamped) >= MIN_POINT_DISTANCE_PT {
-                        stroke.points.push(clamped);
+                    let last = stroke.points.last().copied().unwrap_or(stabilized);
+                    if last.distance_to(stabilized) >= MIN_POINT_DISTANCE_PT {
+                        stroke.points.push(stabilized);
                     }
                 }
                 self.interaction = drawing;
@@ -271,8 +309,9 @@ impl InkCanvas {
             Interaction::Idle | Interaction::Erasing | Interaction::Moving { .. } => {
                 self.gesture_snapshot = None;
             }
-            Interaction::Drawing { stroke } => {
+            Interaction::Drawing { mut stroke } => {
                 self.record_undo();
+                stroke.points = smooth_stroke(&stroke.points);
                 self.strokes.push(stroke);
             }
             Interaction::Lasso { points } => {
