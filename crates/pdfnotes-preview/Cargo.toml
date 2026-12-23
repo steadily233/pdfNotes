@@ -1,0 +1,20 @@
+[package]
+name = "pdfnotes-preview"
+description = "Headless PDF preview CLI for pdfnotes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfnotes-core.workspace = true
+pdfnotes-render.workspace = true
+clap.workspace = true
+png.workspace = true
+
+[dev-dependencies]
+pdfnotes-testkit.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
