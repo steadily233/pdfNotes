@@ -8,6 +8,7 @@
 
 pub mod canvas;
 pub mod geometry;
+pub mod outline;
 pub mod smoothing;
 pub mod stroke;
 
@@ -16,5 +17,6 @@ pub use canvas::{
     SELECTION_HIT_TOLERANCE_PT, Tool,
 };
 pub use geometry::InkPoint;
+pub use outline::{Outline, pressures_for_stroke, stroke_outline};
 pub use smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_stroke};
 pub use stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};

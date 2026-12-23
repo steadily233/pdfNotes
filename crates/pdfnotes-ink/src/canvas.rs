@@ -8,7 +8,8 @@
 use pdfnotes_core::PageSize;
 
 use crate::geometry::{InkPoint, distance_to_polyline, point_in_polygon, segments_intersect};
-use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_stroke};
+use crate::outline::pressures_for_stroke;
+use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_scalars, smooth_stroke};
 use crate::stroke::{Stroke, StrokeId, StrokeSize, StrokeStyle};
 
 /// Radius of the object eraser in PDF points.
@@ -54,6 +55,9 @@ enum Interaction {
     Idle,
     Drawing {
         stroke: Stroke,
+        /// Clamped raw pointer position of the latest sample (used to end the
+        /// committed stroke exactly at the pen position despite stabilizer lag).
+        last_raw: InkPoint,
     },
     Erasing,
     Lasso {
@@ -161,7 +165,7 @@ impl InkCanvas {
     /// The stroke currently being drawn, for live preview.
     pub fn active_stroke(&self) -> Option<&Stroke> {
         match &self.interaction {
-            Interaction::Drawing { stroke } => Some(stroke),
+            Interaction::Drawing { stroke, .. } => Some(stroke),
             _ => None,
         }
     }
@@ -234,7 +238,9 @@ impl InkCanvas {
                         page: self.page,
                         style,
                         points: vec![start],
+                        pressures: Vec::new(),
                     },
+                    last_raw: clamped,
                 };
             }
             Tool::Eraser => {
@@ -275,7 +281,8 @@ impl InkCanvas {
             mut drawing @ Interaction::Drawing { .. } => {
                 // Stabilization only applies to drawing; other tools ignore it.
                 let stabilized = self.stabilizer.push(clamped);
-                if let Interaction::Drawing { stroke } = &mut drawing {
+                if let Interaction::Drawing { stroke, last_raw } = &mut drawing {
+                    *last_raw = clamped;
                     let last = stroke.points.last().copied().unwrap_or(stabilized);
                     if last.distance_to(stabilized) >= MIN_POINT_DISTANCE_PT {
                         stroke.points.push(stabilized);
@@ -309,8 +316,22 @@ impl InkCanvas {
             Interaction::Idle | Interaction::Erasing | Interaction::Moving { .. } => {
                 self.gesture_snapshot = None;
             }
-            Interaction::Drawing { mut stroke } => {
+            Interaction::Drawing {
+                mut stroke,
+                last_raw,
+            } => {
                 self.record_undo();
+                // End the stroke at the actual pen position, not at the lagging
+                // stabilized position.
+                if let Some(last) = stroke.points.last().copied()
+                    && last.distance_to(last_raw) >= MIN_POINT_DISTANCE_PT
+                {
+                    stroke.points.push(last_raw);
+                }
+                // Simulate ballpoint-like pressure from the sampling speed and
+                // refine points and pressures together into a smooth curve.
+                let pressures = pressures_for_stroke(&stroke.points, stroke.style.width_pt);
+                stroke.pressures = smooth_scalars(&pressures);
                 stroke.points = smooth_stroke(&stroke.points);
                 self.strokes.push(stroke);
             }

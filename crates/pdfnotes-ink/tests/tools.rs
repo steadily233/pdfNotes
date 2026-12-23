@@ -655,3 +655,51 @@ fn set_size_changes_the_width_of_new_strokes_only() {
     draw_line(&mut canvas, (10.0, 80.0), (50.0, 80.0));
     assert!(canvas.strokes()[3].style.width_pt < StrokeStyle::HIGHLIGHTER.width_pt);
 }
+
+#[test]
+fn committed_strokes_store_pressures_for_every_point() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.0);
+
+    canvas.pointer_down(p(10.0, 10.0), page());
+    canvas.pointer_move(p(30.0, 15.0), page());
+    canvas.pointer_move(p(60.0, 10.0), page());
+    canvas.pointer_up();
+
+    let stroke = &canvas.strokes()[0];
+    assert_eq!(stroke.pressures.len(), stroke.points.len());
+    for pressure in &stroke.pressures {
+        assert!(pressure.is_finite(), "{pressure}");
+        assert!((0.2..=1.0).contains(pressure), "{pressure}");
+    }
+}
+
+#[test]
+fn the_stroke_ends_at_the_last_raw_pointer_position_despite_the_stabilizer() {
+    let mut canvas = InkCanvas::new(0);
+    assert!(canvas.stabilizer_strength() > 0.0);
+
+    canvas.pointer_down(p(10.0, 10.0), page());
+    canvas.pointer_move(p(40.0, 10.0), page());
+    // The stabilizer lags behind: the active stroke ends before x = 40.
+    let active_end = canvas
+        .active_stroke()
+        .unwrap()
+        .points
+        .last()
+        .copied()
+        .unwrap();
+    assert!(
+        active_end.x < 39.0,
+        "stabilizer should still lag: {active_end:?}"
+    );
+    canvas.pointer_up();
+
+    let committed = &canvas.strokes()[0];
+    assert_eq!(committed.points.first().copied(), Some(p(10.0, 10.0)));
+    assert_eq!(
+        committed.points.last().copied(),
+        Some(p(40.0, 10.0)),
+        "the committed stroke must reach the pen position"
+    );
+}

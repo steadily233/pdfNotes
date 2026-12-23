@@ -9,7 +9,8 @@ use crate::geometry::InkPoint;
 pub struct StrokeId(u64);
 
 impl StrokeId {
-    pub(crate) const fn new(value: u64) -> Self {
+    /// Creates an id from a raw value (the canvas allocates increasing ids).
+    pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
@@ -133,6 +134,10 @@ pub struct Stroke {
     pub style: StrokeStyle,
     /// Sampled points in page coordinates (at least one).
     pub points: Vec<InkPoint>,
+    /// Per-point pressure (0 = thin, 1 = full width), driving the variable
+    /// stroke width. Either empty (pressures are simulated on the fly, e.g. for
+    /// the live preview) or the same length as `points`.
+    pub pressures: Vec<f32>,
 }
 
 impl Stroke {

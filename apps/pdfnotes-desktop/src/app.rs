@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use pdfnotes_core::{PageSize, RenderedPage};
-use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool};
+use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool, stroke_outline};
 use pdfnotes_render::PdfDocument;
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
@@ -24,7 +24,6 @@ use crate::worker::RenderWorker;
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
 
 struct Document {
-    path: PathBuf,
     pdf: Arc<PdfDocument>,
     page_sizes: Vec<PageSize>,
 }
@@ -137,7 +136,6 @@ impl PreviewApp {
         }
 
         Ok(Document {
-            path: path.to_path_buf(),
             pdf: Arc::new(pdf),
             page_sizes,
         })
@@ -278,11 +276,11 @@ impl PreviewApp {
         }
     }
 
-    /// Floating UI layered over the canvas: error pill, title pill, toolbar.
+    /// Floating UI layered over the canvas: the top toolbar and the error pill.
     fn overlay(&mut self, ctx: &egui::Context) {
         if let Some(error) = self.error.clone() {
             egui::Area::new(egui::Id::new("error"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 58.0))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 76.0))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
@@ -295,26 +293,8 @@ impl PreviewApp {
                 });
         }
 
-        let name = self.document.as_ref().map_or_else(
-            || "pdfnotes".to_string(),
-            |d| {
-                d.path.file_name().map_or_else(
-                    || d.path.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                )
-            },
-        );
-        egui::Area::new(egui::Id::new("doc-title"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
-            .interactable(false)
-            .show(ctx, |ui| {
-                theme::pill_frame().show(ui, |ui| {
-                    ui.label(egui::RichText::new(name).size(13.0).color(theme::TEXT_WEAK));
-                });
-            });
-
         egui::Area::new(egui::Id::new("toolbar"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme::toolbar_frame().show(ui, |ui| {
@@ -616,7 +596,7 @@ impl PreviewApp {
         };
 
         for stroke in self.ink.strokes_on_page(page) {
-            paint_stroke(painter, stroke, &to_screen, zoom);
+            paint_stroke(painter, stroke, &to_screen);
         }
 
         if page != self.ink.page() {
@@ -624,7 +604,7 @@ impl PreviewApp {
         }
 
         if let Some(active) = self.ink.active_stroke() {
-            paint_stroke(painter, active, &to_screen, zoom);
+            paint_stroke(painter, active, &to_screen);
         }
 
         if !self.ink.selection().is_empty() {
@@ -684,32 +664,31 @@ fn toolbar_separator(ui: &mut egui::Ui) {
     ui.add_space(5.0);
 }
 
+/// Paints a stroke as a filled variable-width ribbon (round caps, pressure
+/// modulated width) built from [`stroke_outline`].
 fn paint_stroke(
     painter: &egui::Painter,
     stroke: &Stroke,
     to_screen: &impl Fn(&InkPoint) -> egui::Pos2,
-    zoom: f32,
 ) {
+    let outline = stroke_outline(stroke);
+    if outline.triangles.is_empty() {
+        return;
+    }
     let color = egui::Color32::from_rgba_unmultiplied(
         stroke.style.color.r,
         stroke.style.color.g,
         stroke.style.color.b,
         stroke.style.color.a,
     );
-    let width = (stroke.style.width_pt * zoom).max(1.0);
-    match stroke.points.as_slice() {
-        [] => {}
-        [only] => {
-            painter.circle_filled(to_screen(only), width / 2.0, color);
-        }
-        points => {
-            let screen_points: Vec<egui::Pos2> = points.iter().map(to_screen).collect();
-            painter.add(egui::Shape::line(
-                screen_points,
-                egui::Stroke::new(width, color),
-            ));
-        }
+    let mut mesh = egui::Mesh::default();
+    for vertex in &outline.vertices {
+        mesh.colored_vertex(to_screen(vertex), color);
     }
+    for [a, b, c] in &outline.triangles {
+        mesh.add_triangle(*a, *b, *c);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn is_pdf(path: &Path) -> bool {

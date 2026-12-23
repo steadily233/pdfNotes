@@ -13,7 +13,7 @@ pub const DEFAULT_STABILIZER_STRENGTH: f32 = 0.5;
 /// Upper bound for the stabilizer strength.
 pub const MAX_STABILIZER_STRENGTH: f32 = 0.9;
 /// Number of Chaikin refinement passes applied by [`smooth_stroke`].
-pub const SMOOTHING_ITERATIONS: usize = 2;
+pub const SMOOTHING_ITERATIONS: usize = 3;
 
 /// Exponential input filter that turns jittery pointer samples into a calm
 /// stroke. Strength 0 passes points through unchanged; higher values smooth
@@ -67,7 +67,7 @@ impl Stabilizer {
 /// Refines a sampled polyline into a smooth curve using Chaikin corner
 /// cutting. Endpoints are preserved, strokes with fewer than three points are
 /// returned unchanged, and all resulting points stay within the input's
-/// bounding box.
+/// bounding box. Each pass doubles the point count.
 pub fn smooth_stroke(points: &[InkPoint]) -> Vec<InkPoint> {
     let mut result = points.to_vec();
     if result.len() < 3 {
@@ -86,6 +86,27 @@ pub fn smooth_stroke(points: &[InkPoint]) -> Vec<InkPoint> {
                 a.x * 0.25 + b.x * 0.75,
                 a.y * 0.25 + b.y * 0.75,
             ));
+        }
+        next.push(result[result.len() - 1]);
+        result = next;
+    }
+    result
+}
+
+/// Applies the same Chaikin interpolation as [`smooth_stroke`] to a sequence of
+/// scalar values (e.g. pressures), so that it stays aligned with the smoothed
+/// points (same length, same endpoints).
+pub fn smooth_scalars(values: &[f32]) -> Vec<f32> {
+    let mut result = values.to_vec();
+    if result.len() < 3 {
+        return result;
+    }
+    for _ in 0..SMOOTHING_ITERATIONS {
+        let mut next = Vec::with_capacity(result.len() * 2);
+        next.push(result[0]);
+        for pair in result.windows(2) {
+            next.push(pair[0] * 0.75 + pair[1] * 0.25);
+            next.push(pair[0] * 0.25 + pair[1] * 0.75);
         }
         next.push(result[result.len() - 1]);
         result = next;

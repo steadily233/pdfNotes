@@ -40,7 +40,8 @@ crates/
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
     src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
-    src/smoothing.rs           Stabilizer (input filter), smooth_stroke (Chaikin)
+    src/smoothing.rs           Stabilizer (input filter), smooth_stroke/smooth_scalars (Chaikin)
+    src/outline.rs             pressures_for_stroke (simulated pressure), stroke_outline (filled ribbon mesh)
     src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
@@ -103,14 +104,21 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 `pdfnotes-ink` (no GUI deps; page coordinates = PDF points, **origin top-left, y down**):
 - `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
   distance_to_polyline, point_in_polygon (even-odd), segments_intersect}`.
-- `Stroke { id: StrokeId, page, style: StrokeStyle, points }` (`bounds() -> Option<(min_x,min_y,max_x,max_y)>`);
+- `Stroke { id: StrokeId, page, style: StrokeStyle, points, pressures }` (`bounds() -> Option<(min_x,min_y,max_x,max_y)>`; `StrokeId::new(u64)` public);
   `StrokeStyle::{PEN, HIGHLIGHTER}` (= medium), `StrokeStyle::pen(size)`, `StrokeStyle::highlighter(size)`,
   `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=2.2`,
   `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
 - `Tool { Pen, Highlighter, Eraser, Lasso }`; `Tool::stroke_style(size)`.
 - `smoothing`: `Stabilizer::new(strength)` (0..=0.9, default 0.5; exponential input filter: `push(raw)`
-  returns smoothed point, first point passes through), `smooth_stroke(&points)` (2 Chaikin passes,
-  keeps endpoints, <3 points unchanged).
+  returns smoothed point, first point passes through), `smooth_stroke(&points)` and
+  `smooth_scalars(&values)` (3 Chaikin passes, keep endpoints, <3 values unchanged, length doubles per
+  pass so points and pressures stay aligned).
+- `outline` (Excalidraw/perfect-freehand-inspired ink rendering): `pressures_for_stroke(points,
+  width_pt)` simulates pressure (0.25..=1) from sample spacing (fast = thin), smoothed and tapered
+  at both ends; `stroke_outline(&Stroke) -> Outline { vertices: Vec<InkPoint>, triangles: Vec<[u32;3]> }`
+  builds a filled variable-width ribbon with round caps (pen thinning 0.5, highlighter 0.15;
+  stored pressures, or simulated on the fly for live strokes; 1-point strokes become a disc).
+  The desktop app paints the mesh with `egui::Mesh` (concave-safe, unlike `PathShape`).
 - `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `size()`, `set_size`,
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
@@ -118,8 +126,11 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `delete_selection()`, `clear_selection()`, `undo()`, `redo()`, `can_undo()`, `can_redo()`.
 - Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (reset at pointer_down),
   kept if >= `MIN_POINT_DISTANCE_PT` from the last sample (the live preview shows these stabilized
-  points); on `pointer_up` `smooth_stroke` refines the polyline before the stroke is committed.
-  New strokes use `Tool::stroke_style(canvas.size())`; existing strokes keep their width.
+  points); on `pointer_up` the last raw pointer position is appended (so the stroke ends at the pen
+  despite stabilizer lag), pressures are simulated + smoothed (`pressures_for_stroke`,
+  `smooth_scalars`) and `smooth_stroke` refines the polyline; committed `Stroke.pressures` has the
+  same length as `points`. New strokes use `Tool::stroke_style(canvas.size())`; existing strokes keep
+  their width.
 - Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
   apart; all points clamp to the page. **Eraser is object-based**: removes whole strokes whose
   polyline is within `ERASER_RADIUS_PT` (8) + `width_pt/2`; one gesture = one undo step.
@@ -132,9 +143,10 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 
 `pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`):
 - `pdfnotes-desktop [file.pdf]`. UI: full-window light canvas (pages with soft shadows), floating
-  title pill (top centre), floating rounded toolbar (bottom centre, `egui::Area` + `theme::toolbar_frame`)
-  with custom-painted vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots,
-  Undo/Redo/Trash, prev/next page, zoom −/+/FitWidth/100%. No panels — the canvas owns the whole window;
+  floating rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
+  vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots, Undo/Redo/Trash
+  (undo/redo = corner arrows), prev/next page, zoom −/+/FitWidth/100%; the file name lives in the
+  window title. No panels — the canvas owns the whole window;
   the toolbar is an overlay (`Area`, `Order::Foreground`), pointer presses over it are ignored by the
   canvas (`ctx.is_pointer_over_area()`). Keys: ←/→/PgUp/PgDn page, Home/End first/last, ↑/↓ scroll,
   +/- zoom, 0 fit width, 1 actual size, Cmd+O open, Cmd+Q quit. Mouse: wheel scrolls, pinch/Ctrl+scroll
@@ -152,8 +164,8 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `DragMode::Pan` (`state.scroll_by_px(-delta.y)`, `state.pan_x_by(delta.x)`). While dragging ink,
   points come from `state.screen_to_page(ink.page(), local)` (unclamped; ink clamps).
   Wheel scrolls (`-scroll.y`, `scroll.x` pans horizontally), pinch/ctrl+scroll zooms.
-  Ink is painted per visible page in page coordinates; selection boxes and lasso preview are drawn
-  on `ink.page()`. Ink is **in-memory only** (reset on open) until the PDF write path lands.
+  Ink is painted per visible page as filled variable-width ribbon meshes (`stroke_outline` +
+  `egui::Mesh`); selection boxes and lasso preview are drawn on `ink.page()`. Ink is **in-memory only** (reset on open) until the PDF write path lands.
 
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
@@ -171,7 +183,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 138)
+cargo test --workspace                 # all tests (currently 150)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

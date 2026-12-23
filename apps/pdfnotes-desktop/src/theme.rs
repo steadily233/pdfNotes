@@ -62,14 +62,6 @@ pub fn toolbar_frame() -> egui::Frame {
         .inner_margin(Margin::symmetric(10, 6))
 }
 
-/// Frame of small floating pills (document title, error message).
-pub fn pill_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(0xFD, 0xFD, 0xFE, 235))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(12, 5))
-}
-
 /// Applies the light theme to the egui context.
 pub fn apply(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();

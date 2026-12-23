@@ -277,9 +277,10 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
-/// Curved arrow pointing left (`mirrored` points it right for redo).
+/// Corner arrow pointing left (`mirrored` points it right for redo), like a
+/// "turn back" / "return" arrow.
 fn draw_undo(painter: &Painter, rect: Rect, color: Color32, mirrored: bool) {
-    let stroke = Stroke::new(1.7, color);
+    let stroke = Stroke::new(1.8, color);
     let map = |point: Pos2| -> Pos2 {
         if mirrored {
             pos2(rect.min.x + rect.max.x - point.x, point.y)
@@ -288,25 +289,18 @@ fn draw_undo(painter: &Painter, rect: Rect, color: Color32, mirrored: bool) {
         }
     };
 
-    let center = norm(rect, 0.52, 0.58);
-    let rx = rect.width() * 0.28;
-    let ry = rect.height() * 0.26;
-    // From the left over the top to the right side (y grows downward).
-    let arc: Vec<Pos2> = (0..=14)
-        .map(|step| {
-            let t = step as f32 / 14.0;
-            let angle = std::f32::consts::PI + t * std::f32::consts::PI * 0.92;
-            map(pos2(
-                center.x + rx * angle.cos(),
-                center.y + ry * angle.sin(),
-            ))
-        })
-        .collect();
-    painter.add(Shape::line(arc, stroke));
-
-    let tip = map(norm(rect, 0.24, 0.58));
-    painter.line_segment([tip, map(norm(rect, 0.40, 0.42))], stroke);
-    painter.line_segment([tip, map(norm(rect, 0.40, 0.74))], stroke);
+    // Shaft: down on the right, turning left into the arrowhead.
+    painter.add(Shape::line(
+        vec![
+            map(norm(rect, 0.74, 0.84)),
+            map(norm(rect, 0.74, 0.46)),
+            map(norm(rect, 0.24, 0.46)),
+        ],
+        stroke,
+    ));
+    let tip = map(norm(rect, 0.24, 0.46));
+    painter.line_segment([tip, map(norm(rect, 0.42, 0.28))], stroke);
+    painter.line_segment([tip, map(norm(rect, 0.42, 0.64))], stroke);
 }
 
 /// Maps normalized coordinates `(0..1, 0..1)` into `rect`.
