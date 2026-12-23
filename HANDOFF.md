@@ -55,7 +55,23 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
-### Latest change: dark mode
+### Latest change: pen-start dot, perf, dark-mode button
+
+- **Big black dot at pen-down**: the degenerate-ribbon fallback computed the disc radius as
+  `l.x.hypot(r.x - l.x)` (used the x coordinate as a length!) instead of the distance between the
+  two rails -> radius ~ half the page x coordinate for the first frames of a stroke. Fixed to
+  `hypot(r.x - l.x, r.y - l.y)`; regression test `a_very_short_stroke_stays_small_and_bounded`.
+- **Performance with many fast strokes**: outlines are no longer rebuilt for all strokes on every
+  ink revision. `outline_cache` is now per tab, keyed by stroke id + cheap geometry signature
+  (counts, first/last point, width, kind); only changed strokes are re-outlined. All strokes of a
+  visible page are merged into one `egui::Mesh` per frame. `InkCanvas` no longer clones the whole
+  stroke list at `pointer_down` for pen/highlighter (undo snapshot is taken once at commit).
+- **Dark-mode button back**: the tab rewrite had dropped the settings checkbox. Toolbar now has a
+  `Icon::ThemeToggle` button (half-filled circle, accent-filled while dark), the Settings popover
+  has a "Dark mode" checkbox again, and `Cmd/Ctrl+Shift+D` toggles.
+- Tests: 270 total.
+
+### Previous change: dark mode
 
 - **Dark mode** (`theme::Mode::{Light, Dark}`, persisted in egui context data): Settings popover
   "Dark mode" checkbox and `Cmd/Ctrl+Shift+D` toggle. Chrome goes dark (canvas #1E1F22, toolbar
