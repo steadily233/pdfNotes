@@ -55,6 +55,21 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: new notebooks, tabs and split screen
+
+- **New notebook without an existing PDF**: `pdfnotes_pdf::{new_notebook, new_notebook_with_size}`
+  (A4, `n` pages, blank or 5 mm grid content stream) + `Session::{create_notebook, create_notebook_at}`
+  (atomic write). Desktop: NewNotebook icon → popover "Blank notebook"/"Grid notebook" → save dialog
+  → opens in a tab. Tests: `crates/pdfnotes-pdf/tests/notebook.rs`, session tests.
+- **Tabs**: `DocumentTab` owns session + worker + textures; tab strip under the toolbar (title + ×,
+  Cmd/Ctrl+W closes, dirty tabs are saved first); opening an already open file focuses its tab;
+  every tab autosaves independently; Cmd/Ctrl+S and quit save all dirty tabs.
+- **Split screen**: tab strip toggle (needs 2 tabs) shows two panes side by side; each `Pane` has its
+  own `ViewerState` (independent scroll/zoom), both panes can show the same tab (shared ink).
+  Focused pane gets toolbar/shortcuts; clicking a pane focuses it; tab clicks assign to the focused
+  pane (the other pane swaps if needed). Closing a tab or dropping below 2 tabs ends split.
+- Remaining: page delete/reorder, thumbnails/page overlay, lasso rotation, mobile/FFI.
+
 ### Fixes after toolbar cleanup
 
 - **Page insertion position**: `AnnotatedPdf::insert_page_after` now inserts the new page as a

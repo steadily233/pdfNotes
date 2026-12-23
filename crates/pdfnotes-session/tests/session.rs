@@ -450,3 +450,49 @@ fn saved_strokes_can_be_erased_after_reopening_and_the_erase_persists() {
     );
     assert_eq!(dark_pixels(&cleaned_pdf, 0), 0);
 }
+
+// --- new notebook -----------------------------------------------------------
+
+#[test]
+fn create_notebook_at_writes_a_pdf_and_opens_a_clean_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Notebook.pdf");
+
+    let mut session =
+        Session::create_notebook_at(&path, 2, pdfnotes_session::PageTemplate::Grid).unwrap();
+
+    assert!(path.is_file());
+    assert_eq!(session.page_count(), 2);
+    assert!(!session.is_dirty());
+    assert!(session.ink().strokes().is_empty());
+    let page = session
+        .pdf()
+        .render_page(0, pdfnotes_core::RenderSpec::new(72.0).unwrap())
+        .unwrap();
+    let non_white = page
+        .rgba()
+        .chunks_exact(4)
+        .filter(|px| px[0] < 250 || px[1] < 250 || px[2] < 250)
+        .count();
+    assert!(non_white > 5_000, "grid notebook page should show a grid");
+
+    // The notebook behaves like any other document: add a page and save.
+    session
+        .insert_page_after(1, pdfnotes_session::PageTemplate::Blank, 1_000)
+        .unwrap();
+    assert!(session.save_to_file(&path).unwrap());
+    let reopened = Session::open_file(&path).unwrap();
+    assert_eq!(reopened.page_count(), 3);
+    assert_eq!(
+        reopened.pdf().page_size(2).unwrap(),
+        pdfnotes_core::PageSize::new(pdfnotes_pdf::A4_WIDTH_PT, pdfnotes_pdf::A4_HEIGHT_PT)
+            .unwrap()
+    );
+}
+
+#[test]
+fn create_notebook_rejects_zero_pages() {
+    let err = Session::create_notebook(0, pdfnotes_session::PageTemplate::Blank).unwrap_err();
+
+    assert!(matches!(err, pdfnotes_core::Error::InvalidSpec(_)), "{err}");
+}

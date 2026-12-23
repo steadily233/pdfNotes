@@ -19,6 +19,10 @@ const ICON_INSET: f32 = 8.0;
 pub enum Icon {
     /// Folder (open document).
     Open,
+    /// Notebook with a plus (create a new notebook).
+    NewNotebook,
+    /// Two columns (toggle split screen).
+    SplitView,
     /// Pen nib.
     Pen,
     /// Highlighter marker.
@@ -160,6 +164,36 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 norm(rect, 0.92, 0.80),
             ];
             painter.add(Shape::closed_line(points, stroke));
+        }
+        Icon::NewNotebook => {
+            painter.add(Shape::closed_line(
+                vec![
+                    norm(rect, 0.24, 0.12),
+                    norm(rect, 0.80, 0.12),
+                    norm(rect, 0.80, 0.88),
+                    norm(rect, 0.24, 0.88),
+                ],
+                stroke,
+            ));
+            painter.line_segment([norm(rect, 0.38, 0.12), norm(rect, 0.38, 0.88)], stroke);
+            painter.line_segment([norm(rect, 0.48, 0.52), norm(rect, 0.72, 0.52)], stroke);
+            painter.line_segment([norm(rect, 0.60, 0.40), norm(rect, 0.60, 0.64)], stroke);
+        }
+        Icon::SplitView => {
+            let left = Rect::from_min_max(norm(rect, 0.12, 0.16), norm(rect, 0.46, 0.84));
+            let right = Rect::from_min_max(norm(rect, 0.54, 0.16), norm(rect, 0.88, 0.84));
+            painter.rect_stroke(
+                left,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                right,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
         }
         Icon::Pen => {
             painter.line_segment(

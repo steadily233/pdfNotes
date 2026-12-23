@@ -33,6 +33,8 @@ pub const SCROLLBAR_TRACK: Color32 = Color32::from_black_alpha(12);
 pub const SCROLLBAR_HANDLE: Color32 = Color32::from_black_alpha(70);
 /// Scrollbar handle while hovered or dragged.
 pub const SCROLLBAR_HANDLE_ACTIVE: Color32 = Color32::from_black_alpha(120);
+/// Background of a tab that is shown in the non-focused split pane.
+pub const TAB_SECONDARY_FILL: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF4);
 /// Error text color.
 pub const ERROR_TEXT: Color32 = Color32::from_rgb(0xB4, 0x2B, 0x2B);
 /// Error pill background.
@@ -66,6 +68,16 @@ pub fn toolbar_frame() -> egui::Frame {
         .corner_radius(CornerRadius::same(18))
         .shadow(floating_shadow())
         .inner_margin(Margin::symmetric(10, 6))
+}
+
+/// Frame of the floating tab strip (below the toolbar).
+pub fn tab_strip_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(TOOLBAR_FILL)
+        .stroke(Stroke::new(1.0, TOOLBAR_BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .shadow(floating_shadow())
+        .inner_margin(Margin::symmetric(8, 5))
 }
 
 /// Frame of a floating popover (settings, add-page menu).

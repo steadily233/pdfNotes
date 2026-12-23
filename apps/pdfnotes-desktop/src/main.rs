@@ -2,21 +2,24 @@
 //!
 //! Usage: `pdfnotes-desktop [file.pdf]`
 //!
+//! Every opened PDF or newly created notebook lives in a tab (tab strip under
+//! the toolbar; close with × or Cmd/Ctrl+W). The split-screen button shows two
+//! documents side by side; each pane has its own scroll/zoom camera, and
+//! clicking a pane focuses it for the toolbar and shortcuts. The notebook
+//! button creates a new blank or squared (5 mm grid) A4 PDF via a save dialog.
+//!
 //! The document scrolls continuously (all pages in one vertical column).
-//! Tools: P pen, H marker, E eraser, L lasso. Pen/marker come in three sizes
-//! (toolbar S/M/L). Strokes are stabilized while drawing and smoothed on
-//! commit. Lasso selects strokes; drag a selected stroke to move it,
-//! Delete/Backspace removes the selection, Esc cancels/deselects. Cmd/Ctrl+Z
-//! undoes, Shift+Cmd/Ctrl+Z redoes.
+//! Tools: P pen, H marker, E eraser, L lasso (toolbar S/M/L sizes and colour
+//! swatches). Strokes are stabilized while drawing and smoothed on commit.
+//! Lasso selects strokes; drag a selected stroke to move it, drag the corner
+//! handle to scale it, Delete/Backspace removes the selection, Esc
+//! cancels/deselects. Cmd/Ctrl+Z undoes, Shift+Cmd/Ctrl+Z redoes, Cmd/Ctrl+S
+//! saves all tabs (autosave after each edit; nothing is written on close).
 //! Navigation: ↑/↓ scroll, ←/→ or PgUp/PgDn page, Home/End first/last page,
-//! +/- zoom (anchored at the viewport centre), 0 fit width, 1 actual size,
-//! Cmd/Ctrl+O open, Cmd/Ctrl+S save, Cmd/Ctrl+Q quit. Drag a PDF onto the
-//! window to open it.
-//! Persistence: strokes are stored inside the PDF as native `/Ink`
-//! annotations (`pdfnotes-pdf`). Opening a PDF loads its ink; after each
-//! gesture the session autosaves (300 ms debounce) and Cmd/Ctrl+S saves
-//! immediately; closing the window flushes pending edits. No sidecar files.
-//! Mouse: wheel scrolls, pinch/Ctrl+scroll zooms, dragging on a page
+//! G or clicking the page indicator jumps to a page, +/- zoom (anchored at the
+//! cursor), 0 fit width, 1 actual size, Cmd/Ctrl+O open, Cmd/Ctrl+Q quit.
+//! Drag a PDF onto the window to open it. Mouse: wheel scrolls, Shift+wheel
+//! pans horizontally, pinch/Ctrl+scroll zooms, dragging on a page
 //! draws/erases/selects, dragging on the grey margin pans.
 
 mod app;

@@ -82,6 +82,20 @@ impl Session {
         Self::open(fs::read(path)?)
     }
 
+    /// Creates a new empty notebook PDF in memory (A4, `pages` pages with the
+    /// given template) as a clean session — no existing PDF required.
+    pub fn create_notebook(pages: usize, template: PageTemplate) -> Result<Self> {
+        Self::open(pdfnotes_pdf::new_notebook(pages, template)?)
+    }
+
+    /// Creates a new notebook PDF and writes it to `path` (atomic), returning
+    /// the opened, clean session. `path` is the notebook's PDF file.
+    pub fn create_notebook_at(path: &Path, pages: usize, template: PageTemplate) -> Result<Self> {
+        let bytes = pdfnotes_pdf::new_notebook(pages, template)?;
+        write_atomic(path, &bytes)?;
+        Self::open(bytes)
+    }
+
     /// Number of pages in the document.
     pub fn page_count(&self) -> usize {
         self.pdf.page_count()

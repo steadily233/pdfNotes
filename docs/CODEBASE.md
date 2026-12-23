@@ -64,7 +64,7 @@ docs/CODEBASE.md               this file
 Tests live in `crates/*/tests/` (integration-style, public API only):
 `core_types.rs`, `render_document.rs`, `preview_cli.rs`, `ops.rs`, `png_encode.rs`, `pdf_builder.rs`,
 `viewer_scroll.rs`, `render_policy.rs`, `geometry.rs`, `outline.rs`, `smoothing.rs`, `tools.rs`,
-`roundtrip.rs`, `pages.rs` (pdfnotes-pdf), `session.rs` (pdfnotes-session), `colors.rs`,
+`roundtrip.rs`, `pages.rs`, `notebook.rs` (pdfnotes-pdf), `session.rs` (pdfnotes-session), `colors.rs`,
 `pressure.rs`, `partial_eraser.rs`, `lasso_scale.rs` (pdfnotes-ink).
 
 ## 3. Public API (what to call)
@@ -150,7 +150,9 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Re
 (atomic temp-file + rename, no sidecar), `autosave_at(&Path, now_ms)`,
 `insert_page_after(after, PageTemplate, now_ms) -> Result<usize>` (inserts a blank/grid page, shifts
 ink via `InkCanvas::insert_page_at`, writes annotations + incremental save, rebuilds the rasterizer
-bytes, marks the session dirty at `now_ms`). Re-exports `PageTemplate`.
+bytes, marks the session dirty at `now_ms`), `create_notebook(pages, template) -> Result<Session>`
+(in-memory new notebook), `create_notebook_at(path, pages, template) -> Result<Session>` (writes
+the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageTemplate`.
 
 `pdfnotes-ink` (no GUI deps; page coordinates = PDF points, **origin top-left, y down**):
 - `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
@@ -218,60 +220,42 @@ one undo step per erase gesture).
   cancel gestures; leaving lasso or changing page clears the selection. Undo/redo are whole-canvas
   snapshots, capped at `MAX_UNDO` (100).
 
-`pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`):
+`pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`/`ink`/`session`/`pdf`):
 - `pdfnotes-desktop [file.pdf]`. UI: full-window light canvas (pages with soft shadows), floating
-  floating rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
-  vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots, colour swatches
-  for the active tool (`icons::color_swatch_button`, palette from `pdfnotes_ink::palettes`),
-  Undo/Redo/Trash (undo/redo = corner arrows), AddPage and Settings, plus the page indicator
-  (`n / m`, click or `G` to jump). Two popovers (`Popover { None, Settings, AddPage }`, floating
-  `theme::popup_frame` area below the toolbar): **Settings** holds the Stabiliser slider (0..=0.9,
-  `InkCanvas::set_stabilizer_strength`) and the "Split eraser" checkbox (`EraserMode::Partial`);
-  **AddPage** offers "Blank page" / "Grid page" (`icons::menu_item`) → `insert_page` calls
-  `Session::insert_page_after(current, template, now)`, rebuilds `ViewerState` (keeps zoom mode,
-  viewport size and jumps to the new page), clears textures and respawns the render worker; the new
-  page is saved via autosave. Popovers close on canvas press, Escape or toggling the button. Zoom
-  has no toolbar controls anymore (pinch/Ctrl+scroll at the cursor, +/-/0/1 keys still work) and
-  there are no page arrow buttons (scroll or ←/→/PgUp/PgDn/Home/End still work). The file name lives
-  in the window title. Lasso selection shows a blue scale handle at its bottom-right corner: dragging it
-  scales the selection (`begin_scale`/`scale_gesture`/`end_scale`). Touch/stylus events with
-  `force` (`egui::Event::Touch`) are forwarded as pressure (`pointer_down_with_pressure`). No panels — the canvas owns the whole window;
-  the toolbar is an overlay (`Area`, `Order::Foreground`), pointer presses over it are ignored by the
-  canvas (`ctx.is_pointer_over_area()`). Keys: ←/→/PgUp/PgDn page, Home/End first/last, ↑/↓ scroll,
-  +/- zoom, 0 fit width, 1 actual size, Cmd+O open, Cmd+Q quit. Mouse: wheel scrolls, pinch/Ctrl+scroll
-  zooms, drag on a page draws, drag on margins scrolls/pans, drag a PDF onto the window to open.
-- The render worker rasterizes pages with `PdfDocument::render_page_content` (no annotation
-  appearances): the ink layer is drawn by the app from the editable `InkCanvas`, so saving or
-  reopening a file never "bakes" ink into the page texture and erased strokes vanish immediately.
-- `PreviewApp` owns `session: Option<Session>` + `path`, `ViewerState`, `InkCanvas` (via session),
-  `textures: HashMap<page,
-  PageTexture{key, texture}>`, `pending: Option<RenderKey>`, `failed: Option<RenderKey>`,
-  `drag_mode`, `last_pointer`. Flow per frame: poll worker results (upload texture by result key) →
-  in canvas `state.set_viewport_size` → wheel scroll/zoom → pointer handling → `request_renders`
-  (evicts textures of non-visible pages, picks the first visible page whose cached key is missing or
-  stale per `needs_rerender`, current page first, at most one request in flight) → paint each
-  visible page rect (placeholder gray while loading) + its ink via `paint_ink(page, page_rect)`.
-  Worker renders one key per request and calls `ctx.request_repaint()`.
-- UX polish: wheel/pinch/ctrl+scroll zoom is anchored at the cursor (`zoom_by_at` with the
-  hovered pointer), Shift+wheel pans horizontally (also wheel `scroll.x`), a horizontal
-  scrollbar (bottom) and a thin vertical one (right) appear while content overflows
-  (`paint_scrollbar_bars`), the toolbar page indicator (`n / m`) and the `G` key open an inline
-  page-jump text field (Enter jumps, Esc cancels), and loading pages show a shimmering
-  placeholder (`paint_loading_placeholder`).
-- Pointer handling in `canvas`: `primary_pressed` inside the canvas → `state.page_at(local)`:
-  if on a page, `ink.set_page(page)` + `ink.pointer_down` with `DragMode::Ink`; otherwise
-  `DragMode::Pan` (`state.scroll_by_px(-delta.y)`, `state.pan_x_by(delta.x)`). While dragging ink,
-  points come from `state.screen_to_page(ink.page(), local)` (unclamped; ink clamps).
-  Wheel scrolls (`-scroll.y`, `scroll.x` pans horizontally), pinch/ctrl+scroll zooms.
-  Ink is painted per visible page as filled variable-width ribbon meshes (`stroke_outline` +
-  `egui::Mesh`); selection boxes and lasso preview are drawn on `ink.page()`.
-- Persistence: `PreviewApp` owns `session: Option<Session>` + `path: Option<PathBuf>` (plus a
-  short-lived bottom status pill "Saved"/"Autosaved"). `open_path` reads the PDF, loads its ink
-  annotations, and starts the worker from `session.pdf_arc()`. After each ink gesture ends and
-  on every frame `session.sync(now_ms)` detects edits; `session.autosave_at(path, now_ms)`
-  writes the PDF back (incremental update, 300 ms debounce). Cmd/Ctrl+S saves immediately,
-  Cmd/Ctrl+Q and window close (`close_requested` / `on_exit`) flush pending edits. No sidecar
-  files are ever created (the temp file of an atomic save is renamed over the same PDF).
+  rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
+  vector icons (`icons::icon_button`): Open, NewNotebook, Pen/Marker/Eraser/Lasso, S/M/L dots,
+  colour swatches (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage,
+  Settings, plus the page indicator (`n / m`, click or `G` to jump). Below it a floating **tab strip**
+  (`theme::tab_strip_frame`): one pill per open document (title + `×`, focused tab accent-soft,
+  tab of the other split pane highlighted) and the **split-screen** toggle (two columns).
+  Popovers (`Popover { None, Settings, AddPage, NewNotebook }`, `theme::popup_frame` below the tab
+  strip): **Settings** = Stabiliser slider + "Split eraser" checkbox; **AddPage** = "Blank page" /
+  "Grid page" (`Session::insert_page_after`); **NewNotebook** = "Blank notebook" / "Grid notebook"
+  → save dialog → `Session::create_notebook_at` → opens in a tab. Popovers close on canvas press,
+  Escape or toggling the button. The file name lives in the window title (focused tab).
+- **Tabs & panes**: `tabs: Vec<DocumentTab>` where `DocumentTab { id, title, path, session, worker,
+  textures, pending, failed }` (one session + renderer + texture cache per tab) and
+  `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. `split: bool` shows pane 0
+  (left) and pane 1 (right) side by side, each with its own camera; both panes may show the same tab
+  (shared ink, independent scroll/zoom). `focused_pane` receives toolbar actions, shortcuts and ink
+  input; pressing in a pane focuses it. Tab clicks assign the tab to the focused pane (in split mode
+  the other pane swaps to the previously shown tab). Closing a tab saves it if dirty, falls back to
+  a neighbouring tab and turns split off when fewer than two tabs remain (`×` or Cmd/Ctrl+W).
+  Opening a file that is already open focuses its tab. Every tab syncs/autosaves independently
+  (`save_all`, `save_on_exit`, `autosave` iterate all tabs); Cmd/Ctrl+S saves all dirty tabs.
+- Rendering: the worker rasterizes pages with `PdfDocument::render_page_content` (no annotation
+  appearances) so ink is always drawn from the editable canvas; `draw_pane` sets the pane viewport,
+  handles wheel/pinch zoom at the cursor (Shift+wheel pans horizontally), pointer gestures and
+  per-pane scrollbars (ids `("h-scrollbar", pane)`, `("v-scrollbar", pane)`), requests renders for
+  the visible pages (`DocumentTab::request_renders`, one in flight per tab) and paints page
+  backgrounds, loading shimmer and ink (`stroke_outline` + `egui::Mesh`) clipped to the pane.
+- Pointer handling per pane: press → focus pane, close popover; lasso scale handle → `DragMode::Scale`;
+  page hit (`state.page_at`) → `ink.set_page` + `pointer_down_with_pressure` (`DragMode::Ink`); else
+  `DragMode::Pan`. Gestures track `drag_pane`; one pane owns a drag at a time. Ink is committed and
+  `session.sync` runs on release; the session debounces autosave (300 ms).
+- Persistence: each tab's `Session` writes its own PDF (incremental, atomic temp+rename, no sidecar
+  files) — Cmd/Ctrl+S, autosave, on quit and on window close (`close_requested` / `on_exit`).
+  Short-lived status pill "Saved"/"Autosaved"/"Page added"/"Notebook created".
 
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
@@ -289,7 +273,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 257)
+cargo test --workspace                 # all tests (currently 266)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

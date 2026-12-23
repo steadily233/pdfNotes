@@ -1,17 +1,19 @@
-//! The desktop preview app: toolbar, continuously scrolling canvas, ink tools
-//! and input handling.
+//! The desktop app: floating toolbar, tab strip, one or two side-by-side
+//! document panes, ink tools and input handling.
 //!
 //! All stateful logic lives in `pdfnotes-viewer` (vertical scrolling through
-//! the page stack, zoom, projection, render policy) and `pdfnotes-ink`
-//! (strokes, tools, smoothing, selection, undo). This file only translates
-//! egui input into calls on those types and paints the result.
+//! the page stack, zoom, projection, render policy), `pdfnotes-ink` (strokes,
+//! tools, smoothing, selection, undo), `pdfnotes-session` (PDF + ink + autosave)
+//! and `pdfnotes-pdf` (annotation writer, page insertion, new notebooks). This
+//! file only translates egui input into calls on those types and paints the
+//! result.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use pdfnotes_core::{PageSize, RenderedPage};
+use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
     EraserMode, InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes, stroke_outline,
 };
@@ -23,6 +25,8 @@ use crate::theme;
 use crate::worker::RenderWorker;
 
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
+/// Number of pages a newly created notebook starts with.
+const NOTEBOOK_INITIAL_PAGES: usize = 1;
 
 struct PageTexture {
     key: RenderKey,
@@ -62,6 +66,7 @@ enum Popover {
     None,
     Settings,
     AddPage,
+    NewNotebook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -80,35 +85,166 @@ enum DragMode {
     },
 }
 
-/// The eframe application.
-pub struct PreviewApp {
-    /// The open document (rasterizer + ink canvas + PDF writer).
-    session: Option<Session>,
-    /// Path of the open document: autosave writes back to this same file.
-    path: Option<PathBuf>,
-    state: ViewerState,
-    drag_mode: DragMode,
-    last_pointer: Option<egui::Pos2>,
-    worker: Option<RenderWorker>,
+/// One open document (a tab): the editable session plus its background
+/// rasterizer and per-page texture cache.
+struct DocumentTab {
+    id: u64,
+    /// File name shown in the tab strip.
+    title: String,
+    /// Path the notebook/PDF lives at; autosave writes back to this file.
+    path: PathBuf,
+    session: Session,
+    worker: RenderWorker,
     textures: HashMap<usize, PageTexture>,
     /// Render request currently being processed by the worker.
     pending: Option<RenderKey>,
     /// Key whose render failed; not retried until the zoom/page changes.
     failed: Option<RenderKey>,
+}
+
+impl DocumentTab {
+    fn open(id: u64, path: PathBuf, session: Session, ctx: &egui::Context) -> Self {
+        let title = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let worker = RenderWorker::spawn(session.pdf_arc(), ctx.clone());
+        Self {
+            id,
+            title,
+            path,
+            session,
+            worker,
+            textures: HashMap::new(),
+            pending: None,
+            failed: None,
+        }
+    }
+
+    fn page_sizes(&self) -> Vec<PageSize> {
+        let pdf = self.session.pdf();
+        (0..pdf.page_count())
+            .filter_map(|index| pdf.page_size(index).ok())
+            .collect()
+    }
+
+    /// Drains finished render jobs. Returns `(any_success, first_error)`.
+    fn poll_worker(&mut self, ctx: &egui::Context) -> (bool, Option<String>) {
+        let mut results = Vec::new();
+        while let Some(done) = self.worker.try_recv() {
+            results.push(done);
+        }
+        let mut any_success = false;
+        let mut error = None;
+        for done in results {
+            self.pending = None;
+            match done.result {
+                Ok(page) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [page.width() as usize, page.height() as usize],
+                        page.rgba(),
+                    );
+                    let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
+                    self.textures.insert(
+                        done.key.page,
+                        PageTexture {
+                            key: done.key,
+                            texture,
+                        },
+                    );
+                    self.failed = None;
+                    any_success = true;
+                }
+                Err(err) => {
+                    error = Some(err.to_string());
+                    self.failed = Some(done.key);
+                }
+            }
+        }
+        (any_success, error)
+    }
+
+    /// Keeps textures for visible pages up to date (one render in flight).
+    fn request_renders(
+        &mut self,
+        ctx: &egui::Context,
+        zoom: f32,
+        current_page: usize,
+        visible: &[usize],
+    ) -> Option<String> {
+        self.textures.retain(|page, _| visible.contains(page));
+        if self.pending.is_some() {
+            return None;
+        }
+        let spec = render_spec_for(zoom, ctx.pixels_per_point());
+        let mut candidates = visible.to_vec();
+        candidates.sort_by_key(|page| (*page != current_page, page.abs_diff(current_page)));
+        for page in candidates {
+            let wanted = RenderKey { page, spec };
+            let up_to_date = self
+                .textures
+                .get(&page)
+                .is_some_and(|cached| !needs_rerender(Some(cached.key), wanted));
+            if up_to_date || self.failed == Some(wanted) {
+                continue;
+            }
+            if self.worker.submit(wanted) {
+                self.pending = Some(wanted);
+            } else {
+                return Some("render worker is not running".to_string());
+            }
+            break;
+        }
+        None
+    }
+}
+
+/// One pane of the workspace: a view onto a tab with its own camera
+/// (scroll position, zoom, horizontal pan). When the workspace is split, pane
+/// 0 is on the left and pane 1 on the right; both can even show the same tab
+/// (shared ink, independent scrolling).
+struct Pane {
+    tab: Option<u64>,
+    state: ViewerState,
+}
+
+impl Pane {
+    fn empty() -> Self {
+        Self {
+            tab: None,
+            state: ViewerState::new(Vec::new()),
+        }
+    }
+}
+
+/// The eframe application.
+pub struct PreviewApp {
+    tabs: Vec<DocumentTab>,
+    next_tab_id: u64,
+    panes: [Pane; 2],
+    split: bool,
+    /// Pane that receives keyboard shortcuts and toolbar actions (0 = left).
+    focused_pane: usize,
+    drag_mode: DragMode,
+    /// Pane in which the current drag gesture started.
+    drag_pane: usize,
+    last_pointer: Option<egui::Pos2>,
     error: Option<String>,
     /// Short-lived status message (e.g. "Saved") and when it was shown.
     status: Option<(String, f64)>,
-    initial_path: Option<PathBuf>,
-    /// Whether a close was requested (save before really closing).
-    close_requested: bool,
-    /// Inline page-jump edit text (open while the page number is being edited).
-    page_jump: Option<String>,
-    /// Focus the page-jump field on the next frame.
-    page_jump_focus: bool,
     /// Clock of the last frame in seconds (for status message expiry).
     now_secs: f64,
     /// Open popover under the toolbar.
     popover: Popover,
+    /// Inline page-jump edit text (open while the page number is being edited).
+    page_jump: Option<String>,
+    /// Focus the page-jump field on the next frame.
+    page_jump_focus: bool,
+    /// Whether a close was requested (save before really closing).
+    close_requested: bool,
+    /// Last title sent to the window manager.
+    window_title: String,
+    initial_path: Option<PathBuf>,
 }
 
 impl PreviewApp {
@@ -116,23 +252,23 @@ impl PreviewApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
         let mut app = Self {
-            session: None,
-            path: None,
-            state: ViewerState::new(Vec::new()),
+            tabs: Vec::new(),
+            next_tab_id: 1,
+            panes: [Pane::empty(), Pane::empty()],
+            split: false,
+            focused_pane: 0,
             drag_mode: DragMode::None,
+            drag_pane: 0,
             last_pointer: None,
-            worker: None,
-            textures: HashMap::new(),
-            pending: None,
-            failed: None,
             error: None,
             status: None,
-            initial_path,
-            close_requested: false,
-            page_jump: None,
-            page_jump_focus: false,
             now_secs: 0.0,
             popover: Popover::None,
+            page_jump: None,
+            page_jump_focus: false,
+            close_requested: false,
+            window_title: String::new(),
+            initial_path,
         };
         app.open_initial(&cc.egui_ctx);
         app
@@ -144,33 +280,122 @@ impl PreviewApp {
         }
     }
 
-    /// Loads a PDF from disk, resets the viewer and reads the ink annotations
-    /// stored in the file.
+    // --- tab / pane plumbing -------------------------------------------------
+
+    fn tab(&self, id: u64) -> Option<&DocumentTab> {
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut DocumentTab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    fn focused_tab(&self) -> Option<&DocumentTab> {
+        self.panes[self.focused_pane]
+            .tab
+            .and_then(|id| self.tab(id))
+    }
+
+    /// Read access to the ink canvas of the focused tab.
+    fn ink(&self) -> Option<&InkCanvas> {
+        self.focused_tab().map(|tab| tab.session.ink())
+    }
+
+    /// Mutable access to the ink canvas of the focused tab.
+    fn ink_mut(&mut self) -> Option<&mut InkCanvas> {
+        let id = self.panes[self.focused_pane].tab?;
+        self.tab_mut(id).map(|tab| tab.session.ink_mut())
+    }
+
+    fn focused_state(&self) -> &ViewerState {
+        &self.panes[self.focused_pane].state
+    }
+
+    fn focused_state_mut(&mut self) -> &mut ViewerState {
+        &mut self.panes[self.focused_pane].state
+    }
+
+    fn viewer_for_tab(&self, tab_id: Option<u64>) -> ViewerState {
+        match tab_id.and_then(|id| self.tab(id)) {
+            Some(tab) => ViewerState::new(tab.page_sizes()),
+            None => ViewerState::new(Vec::new()),
+        }
+    }
+
+    /// Shows `tab_id` in `pane`. In split mode the other pane swaps to the
+    /// tab that was previously shown here, so both panes keep different tabs
+    /// whenever possible.
+    fn set_pane_tab(&mut self, pane: usize, tab_id: u64) {
+        if self.panes[pane].tab == Some(tab_id) {
+            return;
+        }
+        let new_state = self.viewer_for_tab(Some(tab_id));
+        if self.split {
+            let other = 1 - pane;
+            if self.panes[other].tab == Some(tab_id) {
+                let previous = self.panes[pane].tab;
+                self.panes[pane].tab = Some(tab_id);
+                self.panes[pane].state = new_state;
+                self.panes[other].tab = previous;
+                self.panes[other].state = self.viewer_for_tab(previous);
+                return;
+            }
+        }
+        self.panes[pane].tab = Some(tab_id);
+        self.panes[pane].state = new_state;
+    }
+
+    fn toggle_split(&mut self) {
+        if self.split {
+            self.split = false;
+            self.focused_pane = 0;
+            return;
+        }
+        if self.tabs.len() < 2 {
+            return;
+        }
+        self.split = true;
+        let active = self.panes[0].tab;
+        if self.panes[1].tab.is_none() || self.panes[1].tab == active {
+            let secondary = self
+                .tabs
+                .iter()
+                .map(|tab| tab.id)
+                .find(|id| Some(*id) != active)
+                .or(active);
+            if let Some(id) = secondary {
+                self.panes[1].tab = Some(id);
+                self.panes[1].state = self.viewer_for_tab(Some(id));
+            }
+        }
+    }
+
+    // --- opening / creating / closing documents ------------------------------
+
+    /// Opens a PDF from disk as a new tab (or focuses it if already open) and
+    /// shows it in the focused pane.
     pub fn open_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(existing) = self.tabs.iter().map(|tab| tab.id).find(|id| {
+            self.tab(*id).is_some_and(|tab| {
+                fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone()) == canonical
+            })
+        }) {
+            self.set_pane_tab(self.focused_pane, existing);
+            return;
+        }
+
         match self.load_session(&path) {
             Ok((session, page_sizes)) => {
-                let pdf = session.pdf_arc();
-                self.state = ViewerState::new(page_sizes);
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                self.tabs.push(DocumentTab::open(id, path, session, ctx));
+                self.panes[self.focused_pane].tab = Some(id);
+                self.panes[self.focused_pane].state = ViewerState::new(page_sizes);
                 self.drag_mode = DragMode::None;
                 self.last_pointer = None;
-                self.session = Some(session);
-                self.path = Some(path.clone());
-                self.textures.clear();
-                self.pending = None;
-                self.failed = None;
                 self.error = None;
-                self.status = None;
                 self.popover = Popover::None;
-                self.worker = Some(RenderWorker::spawn(pdf, ctx.clone()));
-
-                let title = format!(
-                    "pdfnotes — {}",
-                    path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |n| n.to_string_lossy().into_owned()
-                    )
-                );
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
             Err(message) => {
                 self.error = Some(message);
@@ -195,16 +420,6 @@ impl PreviewApp {
         Ok((session, page_sizes))
     }
 
-    /// Read access to the ink canvas of the open document.
-    fn ink(&self) -> Option<&InkCanvas> {
-        self.session.as_ref().map(Session::ink)
-    }
-
-    /// Mutable access to the ink canvas of the open document.
-    fn ink_mut(&mut self) -> Option<&mut InkCanvas> {
-        self.session.as_mut().map(Session::ink_mut)
-    }
-
     fn open_dialog(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -214,38 +429,151 @@ impl PreviewApp {
         }
     }
 
-    fn poll_worker(&mut self, ctx: &egui::Context) {
-        let mut results = Vec::new();
-        if let Some(worker) = &self.worker {
-            while let Some(done) = worker.try_recv() {
-                results.push(done);
+    /// Creates a new notebook PDF (blank or squared) via a save dialog and
+    /// opens it in a tab — no existing PDF required.
+    fn create_notebook(&mut self, template: PageTemplate, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .set_file_name("Notebook.pdf")
+            .save_file()
+        else {
+            return;
+        };
+        let path = if path.is_dir() {
+            path.join("Notebook.pdf")
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            path
+        } else {
+            path.with_extension("pdf")
+        };
+        match Session::create_notebook_at(&path, NOTEBOOK_INITIAL_PAGES, template) {
+            Ok(_) => {
+                self.open_path(path, ctx);
+                if self.error.is_none() {
+                    self.status = Some(("Notebook created".to_string(), self.now_secs));
+                }
+            }
+            Err(err) => self.error = Some(format!("Create notebook failed: {err}")),
+        }
+    }
+
+    fn close_tab(&mut self, tab_id: u64) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if self.tabs[index].session.is_dirty() {
+            let path = self.tabs[index].path.clone();
+            if let Err(err) = self.tabs[index].session.save_to_file(&path) {
+                self.error = Some(format!("Save failed: {err}"));
+                return;
             }
         }
-        for done in results {
-            self.pending = None;
-            match done.result {
-                Ok(page) => {
-                    self.upload_texture(ctx, &done.key, &page);
-                    self.failed = None;
-                    self.error = None;
-                }
-                Err(err) => {
-                    self.error = Some(err.to_string());
-                    self.failed = Some(done.key);
+        self.tabs.remove(index);
+        let remaining: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+
+        if remaining.is_empty() {
+            self.panes = [Pane::empty(), Pane::empty()];
+            self.split = false;
+            self.focused_pane = 0;
+            return;
+        }
+        let fallback = remaining[index.min(remaining.len() - 1)];
+        for pane_index in 0..2 {
+            if self.panes[pane_index].tab == Some(tab_id) {
+                self.panes[pane_index].tab = Some(fallback);
+                self.panes[pane_index].state = self.viewer_for_tab(Some(fallback));
+            }
+        }
+        if self.split {
+            if self.tabs.len() < 2 {
+                self.split = false;
+                self.focused_pane = 0;
+            } else if self.panes[0].tab == self.panes[1].tab {
+                let first = self.panes[0].tab;
+                if let Some(other) = remaining.iter().copied().find(|id| Some(*id) != first) {
+                    self.panes[1].tab = Some(other);
+                    self.panes[1].state = self.viewer_for_tab(Some(other));
                 }
             }
         }
     }
 
-    fn upload_texture(&mut self, ctx: &egui::Context, key: &RenderKey, page: &RenderedPage) {
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [page.width() as usize, page.height() as usize],
-            page.rgba(),
-        );
-        let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
-        self.textures
-            .insert(key.page, PageTexture { key: *key, texture });
+    // --- persistence ---------------------------------------------------------
+
+    /// Current time in milliseconds since the first frame (monotonic, shell
+    /// clock for the autosave debounce).
+    fn now_ms(&self, ctx: &egui::Context) -> u64 {
+        ctx.input(|i| i.time.max(0.0) as u64).saturating_mul(1_000)
     }
+
+    /// Saves every dirty tab into its own PDF file (incremental update).
+    fn save_all(&mut self, label: &str) {
+        let mut saved_any = false;
+        let mut error = None;
+        for tab in &mut self.tabs {
+            if !tab.session.is_dirty() {
+                continue;
+            }
+            match tab.session.save_to_file(&tab.path) {
+                Ok(true) => saved_any = true,
+                Ok(false) => {}
+                Err(err) => {
+                    error = Some(format!("Save failed: {err}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = error {
+            self.error = Some(err);
+        } else if saved_any {
+            self.error = None;
+            self.status = Some((label.to_string(), self.now_secs));
+        }
+    }
+
+    /// Saves all dirty tabs before closing the app.
+    fn save_on_exit(&mut self) {
+        let mut error = None;
+        for tab in &mut self.tabs {
+            if !tab.session.is_dirty() {
+                continue;
+            }
+            if let Err(err) = tab.session.save_to_file(&tab.path) {
+                error = Some(format!("Save failed: {err}"));
+                eprintln!("pdfnotes: save on exit failed for {}: {err}", tab.title);
+            }
+        }
+        if let Some(err) = error {
+            self.error = Some(err);
+        }
+    }
+
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        let mut autosaved = false;
+        let mut error = None;
+        for tab in &mut self.tabs {
+            tab.session.sync(now);
+            if tab.session.autosave_due(now) {
+                match tab.session.save_to_file(&tab.path) {
+                    Ok(true) => autosaved = true,
+                    Ok(false) => {}
+                    Err(err) => error = Some(format!("Autosave failed: {err}")),
+                }
+            }
+        }
+        if let Some(err) = error {
+            self.error = Some(err);
+        } else if autosaved {
+            self.error = None;
+            self.status = Some(("Autosaved".to_string(), self.now_secs));
+        }
+    }
+
+    // --- keyboard ------------------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
@@ -263,7 +591,13 @@ impl PreviewApp {
             return;
         }
         if command && ctx.input(|i| i.key_pressed(egui::Key::S)) {
-            self.save_now();
+            self.save_all("Saved");
+            return;
+        }
+        if command && ctx.input(|i| i.key_pressed(egui::Key::W)) {
+            if let Some(id) = self.panes[self.focused_pane].tab {
+                self.close_tab(id);
+            }
             return;
         }
         if command
@@ -298,8 +632,8 @@ impl PreviewApp {
                     ink.set_tool(Tool::Lasso);
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::G)) && self.session.is_some() {
-                self.page_jump = Some((self.state.current_page() + 1).to_string());
+            if ctx.input(|i| i.key_pressed(egui::Key::G)) && self.focused_tab().is_some() {
+                self.page_jump = Some((self.focused_state().current_page() + 1).to_string());
                 self.page_jump_focus = true;
             }
         }
@@ -318,102 +652,38 @@ impl PreviewApp {
             self.popover = Popover::None;
         }
 
+        let state = self.focused_state_mut();
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown))
         {
-            self.state.next_page();
+            state.next_page();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp)) {
-            self.state.prev_page();
+            state.prev_page();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
-            self.state.goto_page(0);
+            state.goto_page(0);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::End)) {
-            let last = self.state.page_count() - 1;
-            self.state.goto_page(last);
+            let last = state.page_count() - 1;
+            state.goto_page(last);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            self.state.scroll_by_px(-KEYBOARD_SCROLL_STEP_PX);
+            state.scroll_by_px(-KEYBOARD_SCROLL_STEP_PX);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            self.state.scroll_by_px(KEYBOARD_SCROLL_STEP_PX);
+            state.scroll_by_px(KEYBOARD_SCROLL_STEP_PX);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
-            self.state.zoom_in();
+            state.zoom_in();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
-            self.state.zoom_out();
+            state.zoom_out();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
-            self.state.fit_width();
+            state.fit_width();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
-            self.state.set_zoom(1.0);
-        }
-    }
-
-    /// Current time in milliseconds since the first frame (monotonic, shell
-    /// clock for the autosave debounce).
-    fn now_ms(&self, ctx: &egui::Context) -> u64 {
-        ctx.input(|i| i.time.max(0.0) as u64).saturating_mul(1_000)
-    }
-
-    /// Saves the open document into its own PDF file (incremental update) and
-    /// reports the outcome.
-    fn save_now(&mut self) {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        match session.save_to_file(&path) {
-            Ok(true) => {
-                self.status = Some(("Saved".to_string(), self.now_secs));
-                self.error = None;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.error = Some(format!("Save failed: {err}"));
-            }
-        }
-    }
-
-    /// Autosave check, called every frame: writes the PDF when the session has
-    /// unsaved edits and the debounce interval passed.
-    fn autosave(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        let now = self.now_ms(ctx);
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        match session.autosave_at(&path, now) {
-            Ok(true) => {
-                self.status = Some(("Autosaved".to_string(), self.now_secs));
-                self.error = None;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.error = Some(format!("Autosave failed: {err}"));
-            }
-        }
-    }
-
-    /// Saves before closing: flushes any dirty state (e.g. app quit).
-    fn save_on_exit(&mut self) {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        if session.is_dirty() {
-            if let Err(err) = session.save_to_file(&path) {
-                self.error = Some(format!("Save failed: {err}"));
-                eprintln!("pdfnotes: save on exit failed: {err}");
-            }
+            state.set_zoom(1.0);
         }
     }
 
@@ -425,12 +695,15 @@ impl PreviewApp {
                 .filter_map(|file| file.path.clone())
                 .collect()
         });
-        if let Some(path) = dropped.into_iter().find(|path| is_pdf(path)) {
+        for path in dropped.into_iter().filter(|path| is_pdf(path)) {
             self.open_path(path, ctx);
         }
     }
 
-    /// Floating UI layered over the canvas: the top toolbar and the error pill.
+    // --- overlay UI ----------------------------------------------------------
+
+    /// Floating UI layered over the canvas: toolbar, tab strip, popovers,
+    /// status and error pills.
     fn overlay(&mut self, ctx: &egui::Context) {
         const STATUS_TTL_SECS: f64 = 1.5;
         if let Some((message, shown_at)) = self.status.clone() {
@@ -454,9 +727,11 @@ impl PreviewApp {
             }
         }
 
+        let below_top = if self.tabs.is_empty() { 76.0 } else { 122.0 };
+
         if let Some(error) = self.error.clone() {
             egui::Area::new(egui::Id::new("error"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 76.0))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, below_top))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
@@ -478,132 +753,29 @@ impl PreviewApp {
                 });
             });
 
+        if !self.tabs.is_empty() {
+            egui::Area::new(egui::Id::new("tab-strip"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    theme::tab_strip_frame().show(ui, |ui| {
+                        self.tab_strip(ui);
+                    });
+                });
+        }
+
         if self.popover != Popover::None {
             egui::Area::new(egui::Id::new("popover"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 78.0))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, below_top))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     theme::popup_frame().show(ui, |ui| match self.popover {
                         Popover::None => {}
                         Popover::Settings => self.settings_popover(ui),
                         Popover::AddPage => self.add_page_popover(ctx, ui),
+                        Popover::NewNotebook => self.new_notebook_popover(ctx, ui),
                     });
                 });
-        }
-    }
-
-    /// Content of the settings popover: stabiliser strength and eraser mode.
-    fn settings_popover(&mut self, ui: &mut egui::Ui) {
-        let has_document = self.session.is_some();
-        ui.set_min_width(240.0);
-        ui.label(
-            egui::RichText::new("Settings")
-                .size(13.0)
-                .color(theme::TEXT_WEAK),
-        );
-        ui.add_space(6.0);
-
-        ui.label("Stabiliser");
-        let mut strength = self.ink().map_or(
-            pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
-            InkCanvas::stabilizer_strength,
-        );
-        let slider = ui.add_enabled(
-            has_document,
-            egui::Slider::new(&mut strength, 0.0..=0.9)
-                .show_value(true)
-                .fixed_decimals(2),
-        );
-        if slider.changed()
-            && let Some(ink) = self.ink_mut()
-        {
-            ink.set_stabilizer_strength(strength);
-        }
-        ui.add_space(6.0);
-
-        let mut partial = self
-            .ink()
-            .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
-        if ui
-            .add_enabled(
-                has_document,
-                egui::Checkbox::new(&mut partial, "Split eraser"),
-            )
-            .on_hover_text(
-                "Eraser mode: Split cuts only the part under the eraser; off removes whole strokes",
-            )
-            .changed()
-            && let Some(ink) = self.ink_mut()
-        {
-            ink.set_eraser_mode(if partial {
-                EraserMode::Partial
-            } else {
-                EraserMode::Object
-            });
-        }
-    }
-
-    /// Content of the add-page popover: blank or squared grid page.
-    fn add_page_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let has_document = self.session.is_some();
-        ui.label(
-            egui::RichText::new("Insert page after this one")
-                .size(12.5)
-                .color(theme::TEXT_WEAK),
-        );
-        ui.add_space(4.0);
-        if icons::menu_item(ui, Icon::PageBlank, "Blank page", has_document) {
-            self.popover = Popover::None;
-            self.insert_page(PageTemplate::Blank, ctx);
-        }
-        if icons::menu_item(ui, Icon::PageGrid, "Grid page", has_document) {
-            self.popover = Popover::None;
-            self.insert_page(PageTemplate::Grid, ctx);
-        }
-    }
-
-    /// Inserts a new page (blank or grid) after the current page and refreshes
-    /// viewer, rasterizer and ink state for the new document.
-    fn insert_page(&mut self, template: PageTemplate, ctx: &egui::Context) {
-        let now = self.now_ms(ctx);
-        let after = self.state.current_page();
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        match session.insert_page_after(after, template, now) {
-            Ok(new_index) => {
-                let pdf = session.pdf_arc();
-                let page_count = pdf.page_count();
-                let mut pages = Vec::with_capacity(page_count);
-                for index in 0..page_count {
-                    if let Ok(size) = pdf.page_size(index) {
-                        pages.push(size);
-                    }
-                }
-                let old_zoom = self.state.zoom();
-                let was_fit = self.state.is_fit_width();
-                let (viewport_width, viewport_height) = self.state.viewport_size();
-                let mut state = ViewerState::new(pages);
-                state.set_viewport_size(viewport_width, viewport_height);
-                if !was_fit {
-                    state.set_zoom(old_zoom);
-                }
-                state.goto_page(new_index);
-                self.state = state;
-                self.textures.clear();
-                self.pending = None;
-                self.failed = None;
-                self.drag_mode = DragMode::None;
-                self.worker = Some(RenderWorker::spawn(pdf, ctx.clone()));
-                if let Some(ink) = self.session.as_mut().map(Session::ink_mut) {
-                    ink.set_page(new_index);
-                }
-                self.status = Some(("Page added".to_string(), self.now_secs));
-                self.error = None;
-            }
-            Err(err) => {
-                self.error = Some(format!("Add page failed: {err}"));
-            }
         }
     }
 
@@ -613,9 +785,22 @@ impl PreviewApp {
             if icons::icon_button(ui, Icon::Open, false, true, "Open a PDF (Cmd/Ctrl+O)") {
                 self.open_dialog(ctx);
             }
+            if icons::icon_button(
+                ui,
+                Icon::NewNotebook,
+                self.popover == Popover::NewNotebook,
+                true,
+                "Create a new notebook (blank or grid pages)",
+            ) {
+                self.popover = if self.popover == Popover::NewNotebook {
+                    Popover::None
+                } else {
+                    Popover::NewNotebook
+                };
+            }
             toolbar_separator(ui);
 
-            let has_document = self.session.is_some();
+            let has_document = self.focused_tab().is_some();
             let tool = self.ink().map_or(Tool::Pen, InkCanvas::tool);
             let size = self.ink().map_or(StrokeSize::Medium, InkCanvas::size);
             let can_undo = self.ink().is_some_and(InkCanvas::can_undo);
@@ -719,6 +904,7 @@ impl PreviewApp {
             }
             toolbar_separator(ui);
 
+            let page_count = self.focused_state().page_count();
             if let Some(input) = self.page_jump.as_mut() {
                 // Inline page-jump edit: type a page number, Enter jumps,
                 // Escape or losing focus closes the field.
@@ -733,16 +919,20 @@ impl PreviewApp {
                 }
                 let enter = field.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                let mut jump_to: Option<usize> = None;
                 if enter {
                     if let Ok(number) = input.trim().parse::<usize>()
                         && number >= 1
-                        && number <= self.state.page_count()
+                        && number <= page_count
                     {
-                        self.state.goto_page(number - 1);
+                        jump_to = Some(number - 1);
                     }
                     self.page_jump = None;
                 } else if escape || (field.lost_focus() && ctx.input(|i| i.pointer.any_click())) {
                     self.page_jump = None;
+                }
+                if let Some(page) = jump_to {
+                    self.focused_state_mut().goto_page(page);
                 }
             } else {
                 let jump = ui
@@ -750,8 +940,8 @@ impl PreviewApp {
                         egui::Label::new(
                             egui::RichText::new(format!(
                                 "{} / {}",
-                                self.state.current_page() + 1,
-                                self.state.page_count()
+                                self.focused_state().current_page() + 1,
+                                self.focused_state().page_count()
                             ))
                             .size(13.0)
                             .color(theme::TEXT_WEAK),
@@ -760,80 +950,373 @@ impl PreviewApp {
                     )
                     .on_hover_text("Click to jump to a page");
                 if jump.clicked() && has_document {
-                    self.page_jump = Some((self.state.current_page() + 1).to_string());
+                    self.page_jump = Some((self.focused_state().current_page() + 1).to_string());
                     self.page_jump_focus = true;
                 }
             }
         });
     }
 
-    fn canvas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let (rect, response) =
+    /// Floating tab strip: one pill per open document, a close "×" per tab and
+    /// the split-screen toggle.
+    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+        let focused_tab = self.panes[self.focused_pane].tab;
+        let other_tab = if self.split {
+            self.panes[1 - self.focused_pane].tab
+        } else {
+            None
+        };
+        let mut select: Option<u64> = None;
+        let mut close: Option<u64> = None;
+        let mut toggle_split = false;
+
+        ui.horizontal(|ui| {
+            for tab in &self.tabs {
+                let is_focused = focused_tab == Some(tab.id);
+                let is_other = other_tab == Some(tab.id);
+                let fill = if is_focused {
+                    theme::ACCENT_SOFT
+                } else if is_other {
+                    theme::TAB_SECONDARY_FILL
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                let title = truncate_title(&tab.title, 22);
+                egui::Frame::NONE
+                    .fill(fill)
+                    .corner_radius(egui::CornerRadius::same(9))
+                    .inner_margin(egui::Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                        let label = ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(title).size(12.5).color(
+                                    if is_focused {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::TEXT
+                                    },
+                                ))
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Show in this pane");
+                        if label.clicked() {
+                            select = Some(tab.id);
+                        }
+                        let close_label = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new("×").size(15.0).color(theme::TEXT_WEAK),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Close tab (Cmd/Ctrl+W)");
+                        if close_label.clicked() {
+                            close = Some(tab.id);
+                        }
+                    });
+            }
+            ui.add_space(2.0);
+            if icons::icon_button(
+                ui,
+                Icon::SplitView,
+                self.split,
+                self.split || self.tabs.len() >= 2,
+                "Split screen: two documents side by side",
+            ) {
+                toggle_split = true;
+            }
+        });
+
+        if toggle_split {
+            self.toggle_split();
+        }
+        if let Some(id) = select {
+            self.set_pane_tab(self.focused_pane, id);
+        }
+        if let Some(id) = close {
+            self.close_tab(id);
+        }
+    }
+
+    /// Content of the settings popover: stabiliser strength and eraser mode.
+    fn settings_popover(&mut self, ui: &mut egui::Ui) {
+        let has_document = self.focused_tab().is_some();
+        ui.set_min_width(240.0);
+        ui.label(
+            egui::RichText::new("Settings")
+                .size(13.0)
+                .color(theme::TEXT_WEAK),
+        );
+        ui.add_space(6.0);
+
+        ui.label("Stabiliser");
+        let mut strength = self.ink().map_or(
+            pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
+            InkCanvas::stabilizer_strength,
+        );
+        let slider = ui.add_enabled(
+            has_document,
+            egui::Slider::new(&mut strength, 0.0..=0.9)
+                .show_value(true)
+                .fixed_decimals(2),
+        );
+        if slider.changed()
+            && let Some(ink) = self.ink_mut()
+        {
+            ink.set_stabilizer_strength(strength);
+        }
+        ui.add_space(6.0);
+
+        let mut partial = self
+            .ink()
+            .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
+        if ui
+            .add_enabled(
+                has_document,
+                egui::Checkbox::new(&mut partial, "Split eraser"),
+            )
+            .on_hover_text(
+                "Eraser mode: Split cuts only the part under the eraser; off removes whole strokes",
+            )
+            .changed()
+            && let Some(ink) = self.ink_mut()
+        {
+            ink.set_eraser_mode(if partial {
+                EraserMode::Partial
+            } else {
+                EraserMode::Object
+            });
+        }
+    }
+
+    /// Content of the add-page popover: blank or squared grid page.
+    fn add_page_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let has_document = self.focused_tab().is_some();
+        ui.label(
+            egui::RichText::new("Insert page after this one")
+                .size(12.5)
+                .color(theme::TEXT_WEAK),
+        );
+        ui.add_space(4.0);
+        if icons::menu_item(ui, Icon::PageBlank, "Blank page", has_document) {
+            self.popover = Popover::None;
+            self.insert_page(PageTemplate::Blank, ctx);
+        }
+        if icons::menu_item(ui, Icon::PageGrid, "Grid page", has_document) {
+            self.popover = Popover::None;
+            self.insert_page(PageTemplate::Grid, ctx);
+        }
+    }
+
+    /// Content of the new-notebook popover: create a blank or squared A4
+    /// notebook PDF and open it in a tab.
+    fn new_notebook_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("New notebook (A4 PDF)")
+                .size(12.5)
+                .color(theme::TEXT_WEAK),
+        );
+        ui.add_space(4.0);
+        if icons::menu_item(ui, Icon::PageBlank, "Blank notebook", true) {
+            self.popover = Popover::None;
+            self.create_notebook(PageTemplate::Blank, ctx);
+        }
+        if icons::menu_item(ui, Icon::PageGrid, "Grid notebook", true) {
+            self.popover = Popover::None;
+            self.create_notebook(PageTemplate::Grid, ctx);
+        }
+    }
+
+    /// Inserts a new page (blank or grid) after the focused pane's current
+    /// page and refreshes the views, rasterizer and ink state.
+    fn insert_page(&mut self, template: PageTemplate, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        let pane = self.focused_pane;
+        let Some(tab_id) = self.panes[pane].tab else {
+            return;
+        };
+        let after = self.panes[pane].state.current_page();
+        let inserted = match self.tab_mut(tab_id) {
+            Some(tab) => tab.session.insert_page_after(after, template, now),
+            None => return,
+        };
+        match inserted {
+            Ok(new_index) => {
+                let (pdf, pages) = match self.tab(tab_id) {
+                    Some(tab) => {
+                        let pdf = tab.session.pdf_arc();
+                        let page_count = pdf.page_count();
+                        let pages = (0..page_count)
+                            .filter_map(|index| pdf.page_size(index).ok())
+                            .collect::<Vec<_>>();
+                        (pdf, pages)
+                    }
+                    None => return,
+                };
+                for pane_index in 0..2 {
+                    if self.panes[pane_index].tab != Some(tab_id) {
+                        continue;
+                    }
+                    let old_zoom = self.panes[pane_index].state.zoom();
+                    let was_fit = self.panes[pane_index].state.is_fit_width();
+                    let (viewport_width, viewport_height) =
+                        self.panes[pane_index].state.viewport_size();
+                    let old_current = self.panes[pane_index].state.current_page();
+                    let mut state = ViewerState::new(pages.clone());
+                    state.set_viewport_size(viewport_width, viewport_height);
+                    if !was_fit {
+                        state.set_zoom(old_zoom);
+                    }
+                    if pane_index == pane {
+                        state.goto_page(new_index);
+                    } else {
+                        let adjusted = if old_current >= new_index {
+                            old_current + 1
+                        } else {
+                            old_current
+                        };
+                        state.goto_page(adjusted.min(pages.len().saturating_sub(1)));
+                    }
+                    self.panes[pane_index].state = state;
+                }
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.worker = RenderWorker::spawn(pdf, ctx.clone());
+                    tab.textures.clear();
+                    tab.pending = None;
+                    tab.failed = None;
+                    tab.session.ink_mut().set_page(new_index);
+                }
+                self.status = Some(("Page added".to_string(), self.now_secs));
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Add page failed: {err}"));
+            }
+        }
+    }
+
+    // --- canvas / panes ------------------------------------------------------
+
+    /// Draws the workspace: one pane, or two panes side by side while split.
+    fn workspace(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let (rect, _response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
+        if self.split && rect.width() > 60.0 {
+            let gap = 2.0;
+            let half = (rect.width() - gap) / 2.0;
+            let left = egui::Rect::from_min_size(rect.min, egui::vec2(half, rect.height()));
+            let right = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + half + gap, rect.min.y),
+                egui::vec2(half, rect.height()),
+            );
+            self.draw_pane(ctx, ui, 0, left);
+            self.draw_pane(ctx, ui, 1, right);
+            let divider = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + half, rect.min.y),
+                egui::vec2(gap, rect.height()),
+            );
+            ui.painter()
+                .rect_filled(divider, egui::CornerRadius::ZERO, theme::TOOLBAR_BORDER);
+        } else {
+            self.draw_pane(ctx, ui, 0, rect);
+        }
+    }
 
-        self.state.set_viewport_size(rect.width(), rect.height());
+    fn draw_pane(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        pane_index: usize,
+        rect: egui::Rect,
+    ) {
+        self.panes[pane_index]
+            .state
+            .set_viewport_size(rect.width(), rect.height());
+
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+        let hovered = pointer_pos.is_some_and(|pos| rect.contains(pos))
+            && (self.drag_mode == DragMode::None || self.drag_pane == pane_index)
+            && !ctx.is_pointer_over_area();
 
         // Zoom with pinch / ctrl+scroll (anchored at the cursor), scroll with
         // the wheel; Shift+wheel scrolls horizontally.
-        if response.hovered() {
+        if hovered {
             let (scroll, zoom_delta, shift) =
-                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
+                ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
+            let state = &mut self.panes[pane_index].state;
             if (zoom_delta - 1.0).abs() > f32::EPSILON {
-                let anchor = ui
-                    .input(|i| i.pointer.hover_pos())
-                    .map_or(rect.center(), |pos| pos);
+                let anchor = pointer_pos.map_or(rect.center(), |pos| pos);
                 let local = anchor - rect.min;
-                self.state.zoom_by_at(
+                state.zoom_by_at(
                     zoom_delta,
                     local.x.clamp(0.0, rect.width()),
                     local.y.clamp(0.0, rect.height()),
                 );
             } else if shift && scroll.y != 0.0 {
-                self.state.pan_x_by(-scroll.y);
+                state.pan_x_by(-scroll.y);
             } else {
                 if scroll.y != 0.0 {
-                    self.state.scroll_by_px(-scroll.y);
+                    state.scroll_by_px(-scroll.y);
                 }
                 if scroll.x != 0.0 {
-                    self.state.pan_x_by(scroll.x);
+                    state.pan_x_by(scroll.x);
                 }
             }
         }
 
-        self.handle_pointer(ui, rect);
-
-        let visible = self.state.visible_pages();
-        self.request_renders(ctx, &visible);
+        self.handle_pointer(ui, pane_index, rect);
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::CANVAS_BACKGROUND);
 
-        if self.session.is_none() {
+        let Some(tab_id) = self.panes[pane_index].tab else {
+            let hint = if self.split && pane_index == 1 {
+                "Open a document for this pane (drop a PDF or use the folder button)"
+            } else {
+                "Drop a PDF here or open one with the folder button"
+            };
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop a PDF here or open one with the folder button",
-                egui::FontId::proportional(17.0),
+                hint,
+                egui::FontId::proportional(if self.split { 14.0 } else { 17.0 }),
                 theme::TEXT_WEAK,
             );
             return;
+        };
+
+        let visible = self.panes[pane_index].state.visible_pages();
+        let zoom = self.panes[pane_index].state.zoom();
+        let current_page = self.panes[pane_index].state.current_page();
+        let request_error = match self.tab_mut(tab_id) {
+            Some(tab) => tab.request_renders(ctx, zoom, current_page, &visible),
+            None => None,
+        };
+        if let Some(err) = request_error {
+            self.error = Some(err);
         }
 
         for page in visible {
-            let Some((x, y, width, height)) = self.state.page_rect(page) else {
+            let Some((x, y, width, height)) = self.panes[pane_index].state.page_rect(page) else {
                 continue;
             };
             let page_rect =
                 egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(width, height));
             painter.add(theme::page_shadow().as_shape(page_rect, egui::CornerRadius::ZERO));
             painter.rect_filled(page_rect, egui::CornerRadius::ZERO, theme::PAGE_FILL);
-            match self.textures.get(&page) {
-                Some(cached) => {
+            let texture = self
+                .tab(tab_id)
+                .and_then(|tab| tab.textures.get(&page))
+                .map(|cached| cached.texture.clone());
+            match texture {
+                Some(texture) => {
                     painter.image(
-                        cached.texture.id(),
+                        texture.id(),
                         page_rect,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
@@ -843,21 +1326,22 @@ impl PreviewApp {
                     paint_loading_placeholder(&painter, page_rect, page, ctx);
                 }
             }
-            self.paint_ink(&painter, page, page_rect);
+            self.paint_ink(&painter, tab_id, pane_index, page, page_rect);
         }
 
-        self.paint_scrollbar_bars(ui, rect, &painter);
+        self.paint_scrollbar_bars(ui, pane_index, rect, &painter);
     }
 
     /// Horizontal scrollbar (when zoomed wider than the viewport) and a thin
-    /// vertical scrollbar at the right edge of the canvas.
+    /// vertical scrollbar at the right edge of the pane.
     fn paint_scrollbar_bars(
         &mut self,
         ui: &mut egui::Ui,
+        pane_index: usize,
         canvas_rect: egui::Rect,
         painter: &egui::Painter,
     ) {
-        if self.session.is_none() {
+        if self.panes[pane_index].tab.is_none() {
             return;
         }
         const BAR_THICKNESS: f32 = 8.0;
@@ -865,7 +1349,7 @@ impl PreviewApp {
         const MIN_HANDLE: f32 = 28.0;
 
         // Horizontal bar along the bottom edge.
-        let max_pan = self.state.max_pan_x();
+        let max_pan = self.panes[pane_index].state.max_pan_x();
         if max_pan > 0.0 {
             let track = egui::Rect::from_min_max(
                 egui::pos2(
@@ -877,12 +1361,13 @@ impl PreviewApp {
                     canvas_rect.max.y - BAR_MARGIN,
                 ),
             );
-            let content_width = self.state.max_page_width_pt() * self.state.zoom();
+            let zoom = self.panes[pane_index].state.zoom();
+            let content_width = self.panes[pane_index].state.max_page_width_pt() * zoom;
             let width = canvas_rect.width() - 2.0 * BAR_MARGIN;
             let visible = (canvas_rect.width() / content_width.max(f32::EPSILON)).clamp(0.05, 1.0);
             let handle_width = (width * visible).max(MIN_HANDLE).min(width);
             let travel = (width - handle_width).max(0.0);
-            let centre = 0.5 + self.state.pan_x() / (2.0 * max_pan);
+            let centre = 0.5 + self.panes[pane_index].state.pan_x() / (2.0 * max_pan);
             let handle_x = track.min.x + travel * centre.clamp(0.0, 1.0);
             let handle = egui::Rect::from_min_size(
                 egui::pos2(handle_x, track.min.y),
@@ -891,7 +1376,7 @@ impl PreviewApp {
             painter.rect_filled(track, egui::CornerRadius::same(4), theme::SCROLLBAR_TRACK);
             let response = ui.interact(
                 handle,
-                egui::Id::new("h-scrollbar"),
+                egui::Id::new(("h-scrollbar", pane_index)),
                 egui::Sense::click_and_drag(),
             );
             let colour = if response.dragged() || response.hovered() {
@@ -903,12 +1388,13 @@ impl PreviewApp {
             if response.dragged() && travel > 0.0 {
                 let delta = response.drag_delta().x;
                 // Dragging right moves the content left -> negative pan.
-                self.state.pan_x_by(-delta * 2.0 * max_pan / travel * 0.5);
+                let state = &mut self.panes[pane_index].state;
+                state.pan_x_by(-delta * 2.0 * max_pan / travel * 0.5);
             }
         }
 
         // Thin vertical bar at the right edge.
-        let max_scroll = self.state.max_scroll_pt();
+        let max_scroll = self.panes[pane_index].state.max_scroll_pt();
         if max_scroll > 0.0 {
             let track = egui::Rect::from_min_max(
                 egui::pos2(
@@ -920,13 +1406,14 @@ impl PreviewApp {
                     canvas_rect.max.y - BAR_MARGIN,
                 ),
             );
-            let content_height_px = self.state.content_height_pt() * self.state.zoom();
+            let zoom = self.panes[pane_index].state.zoom();
+            let content_height_px = self.panes[pane_index].state.content_height_pt() * zoom;
             let height = canvas_rect.height() - 2.0 * BAR_MARGIN;
             let visible =
                 (canvas_rect.height() / content_height_px.max(f32::EPSILON)).clamp(0.05, 1.0);
             let handle_height = (height * visible).max(MIN_HANDLE).min(height);
             let travel = (height - handle_height).max(0.0);
-            let fraction = self.state.scroll_pt() / max_scroll;
+            let fraction = self.panes[pane_index].state.scroll_pt() / max_scroll;
             let handle_y = track.min.y + travel * fraction.clamp(0.0, 1.0);
             let handle = egui::Rect::from_min_size(
                 egui::pos2(track.min.x, handle_y),
@@ -935,7 +1422,7 @@ impl PreviewApp {
             painter.rect_filled(track, egui::CornerRadius::same(4), theme::SCROLLBAR_TRACK);
             let response = ui.interact(
                 handle,
-                egui::Id::new("v-scrollbar"),
+                egui::Id::new(("v-scrollbar", pane_index)),
                 egui::Sense::click_and_drag(),
             );
             let colour = if response.dragged() || response.hovered() {
@@ -946,52 +1433,16 @@ impl PreviewApp {
             painter.rect_filled(handle, egui::CornerRadius::same(4), colour);
             if response.dragged() && travel > 0.0 {
                 let delta = response.drag_delta().y;
-                self.state
-                    .set_scroll_pt(self.state.scroll_pt() + delta * max_scroll / travel);
+                let state = &mut self.panes[pane_index].state;
+                state.set_scroll_pt(state.scroll_pt() + delta * max_scroll / travel);
             }
-        }
-    }
-
-    /// Keeps textures for visible pages up to date (one render in flight).
-    fn request_renders(&mut self, ctx: &egui::Context, visible: &[usize]) {
-        self.textures.retain(|page, _| visible.contains(page));
-        if self.session.is_none() || self.pending.is_some() {
-            return;
-        }
-
-        let spec = render_spec_for(self.state.zoom(), ctx.pixels_per_point());
-        let current = self.state.current_page();
-        let mut candidates = visible.to_vec();
-        candidates.sort_by_key(|page| (*page != current, page.abs_diff(current)));
-
-        for page in candidates {
-            let wanted = RenderKey { page, spec };
-            let up_to_date = self
-                .textures
-                .get(&page)
-                .is_some_and(|cached| !needs_rerender(Some(cached.key), wanted));
-            if up_to_date || self.failed == Some(wanted) {
-                continue;
-            }
-            let submitted = self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.submit(wanted));
-            if submitted {
-                self.pending = Some(wanted);
-            } else {
-                self.error = Some("render worker is not running".to_string());
-            }
-            break;
         }
     }
 
     /// Translates pointer input into ink tool calls, or scrolls/pans when the
     /// drag started outside a page.
-    fn handle_pointer(&mut self, ui: &egui::Ui, rect: egui::Rect) {
-        if self.session.is_none() {
-            return;
-        }
+    fn handle_pointer(&mut self, ui: &egui::Ui, pane_index: usize, rect: egui::Rect) {
+        let ctx = ui.ctx();
         let (pressed, down, pos) = ui.input(|i| {
             (
                 i.pointer.primary_pressed(),
@@ -1001,69 +1452,87 @@ impl PreviewApp {
         });
 
         if pressed
-            && !ui.ctx().is_pointer_over_area()
+            && !ctx.is_pointer_over_area()
             && let Some(pos) = pos
             && rect.contains(pos)
         {
+            self.focused_pane = pane_index;
             self.popover = Popover::None;
+            let Some(tab_id) = self.panes[pane_index].tab else {
+                return;
+            };
             let local = pos - rect.min;
             // Scale handle of the lasso selection (bottom-right corner).
-            if let Some((page, centre, start_distance)) =
-                self.scale_handle_hit(egui::pos2(local.x, local.y))
+            if let Some((_page, centre, start_distance)) =
+                self.scale_handle_hit(pane_index, egui::pos2(local.x, local.y))
             {
-                if let Some(ink) = self.ink_mut() {
-                    ink.begin_scale();
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.session.ink_mut().begin_scale();
                 }
                 self.drag_mode = DragMode::Scale {
                     centre,
                     start_distance,
                 };
+                self.drag_pane = pane_index;
                 self.last_pointer = Some(pos);
-                let _ = page;
                 return;
             }
-            if let Some((page, (page_x, page_y))) = self.state.page_at(local.x, local.y)
-                && let Some(size) = self.state.page_size(page)
-                && let Some(ink) = self.ink_mut()
+            let page_hit = self.panes[pane_index].state.page_at(local.x, local.y);
+            if let Some((page, (page_x, page_y))) = page_hit
+                && let Some(size) = self.panes[pane_index].state.page_size(page)
+                && let Some(tab) = self.tab_mut(tab_id)
             {
+                let ink = tab.session.ink_mut();
                 ink.set_page(page);
                 ink.pointer_down_with_pressure(
                     InkPoint::new(page_x, page_y),
-                    pointer_pressure(ui.ctx()),
+                    pointer_pressure(ctx),
                     size,
                 );
                 self.drag_mode = DragMode::Ink;
+                self.drag_pane = pane_index;
             } else {
                 self.drag_mode = DragMode::Pan;
+                self.drag_pane = pane_index;
                 self.last_pointer = Some(pos);
             }
         }
 
         if down {
-            if let Some(pos) = pos {
+            if let Some(pos) = pos
+                && (self.drag_mode == DragMode::None || self.drag_pane == pane_index)
+            {
                 match self.drag_mode {
                     DragMode::Ink => {
-                        let Some(page) = self.ink().map(InkCanvas::page) else {
+                        let pane = self.drag_pane;
+                        let Some(tab_id) = self.panes[pane].tab else {
+                            return;
+                        };
+                        let Some(page) = self.tab(tab_id).map(|tab| tab.session.ink().page())
+                        else {
                             return;
                         };
                         let local = pos - rect.min;
-                        if let (Some((page_x, page_y)), Some(size), Some(ink)) = (
-                            self.state.screen_to_page(page, local.x, local.y),
-                            self.state.page_size(page),
-                            self.ink_mut(),
-                        ) {
-                            ink.pointer_move_with_pressure(
+                        let mapped = self.panes[pane]
+                            .state
+                            .screen_to_page(page, local.x, local.y);
+                        let size = self.panes[pane].state.page_size(page);
+                        if let (Some((page_x, page_y)), Some(size), Some(tab)) =
+                            (mapped, size, self.tab_mut(tab_id))
+                        {
+                            tab.session.ink_mut().pointer_move_with_pressure(
                                 InkPoint::new(page_x, page_y),
-                                pointer_pressure(ui.ctx()),
+                                pointer_pressure(ctx),
                                 size,
                             );
                         }
                     }
                     DragMode::Pan => {
+                        let pane = self.drag_pane;
                         if let Some(last) = self.last_pointer {
                             let delta = pos - last;
-                            self.state.scroll_by_px(-delta.y);
-                            self.state.pan_x_by(delta.x);
+                            self.panes[pane].state.scroll_by_px(-delta.y);
+                            self.panes[pane].state.pan_x_by(delta.x);
                         }
                         self.last_pointer = Some(pos);
                     }
@@ -1071,39 +1540,46 @@ impl PreviewApp {
                         centre,
                         start_distance,
                     } => {
-                        let Some(page) = self.ink().map(InkCanvas::page) else {
+                        let pane = self.drag_pane;
+                        let Some(tab_id) = self.panes[pane].tab else {
+                            return;
+                        };
+                        let Some(page) = self.tab(tab_id).map(|tab| tab.session.ink().page())
+                        else {
                             return;
                         };
                         let local = pos - rect.min;
-                        if let (Some((page_x, page_y)), Some(size), Some(ink)) = (
-                            self.state.screen_to_page(page, local.x, local.y),
-                            self.state.page_size(page),
-                            self.ink_mut(),
-                        ) {
+                        let mapped = self.panes[pane]
+                            .state
+                            .screen_to_page(page, local.x, local.y);
+                        let size = self.panes[pane].state.page_size(page);
+                        if let (Some((page_x, page_y)), Some(size), Some(tab)) =
+                            (mapped, size, self.tab_mut(tab_id))
+                            && start_distance > 1.0
+                        {
                             let distance = InkPoint::new(page_x, page_y).distance_to(centre);
-                            if start_distance > 1.0 {
-                                let factor = (distance / start_distance).clamp(0.05, 20.0);
-                                ink.scale_gesture(factor, size);
-                            }
+                            let factor = (distance / start_distance).clamp(0.05, 20.0);
+                            tab.session.ink_mut().scale_gesture(factor, size);
                         }
                     }
                     DragMode::None => {}
                 }
             }
-        } else if self.drag_mode != DragMode::None {
-            let was_ink = self.drag_mode == DragMode::Ink;
-            let was_scale = matches!(self.drag_mode, DragMode::Scale { .. });
-            if was_ink && let Some(ink) = self.ink_mut() {
-                ink.pointer_up();
-            }
-            if was_scale && let Some(ink) = self.ink_mut() {
-                ink.end_scale();
-            }
-            if was_ink || was_scale {
-                // Gesture ended: let the session decide when to autosave.
-                let now = self.now_ms(ui.ctx());
-                if let Some(session) = self.session.as_mut() {
-                    session.sync(now);
+        } else if self.drag_mode != DragMode::None && self.drag_pane == pane_index {
+            let pane = self.drag_pane;
+            let mode = self.drag_mode;
+            let now = self.now_ms(ctx);
+            if let Some(tab_id) = self.panes[pane].tab
+                && let Some(tab) = self.tab_mut(tab_id)
+            {
+                match mode {
+                    DragMode::Ink => tab.session.ink_mut().pointer_up(),
+                    DragMode::Scale { .. } => tab.session.ink_mut().end_scale(),
+                    _ => {}
+                }
+                if matches!(mode, DragMode::Ink | DragMode::Scale { .. }) {
+                    // Gesture ended: let the session decide when to autosave.
+                    tab.session.sync(now);
                 }
             }
             self.drag_mode = DragMode::None;
@@ -1114,8 +1590,8 @@ impl PreviewApp {
     /// Screen position of the selection scale handle (bottom-right corner of
     /// the selection bounds) in page coordinates together with the selection
     /// centre, if the lasso tool has a selection on the current page.
-    fn selection_handle(&self) -> Option<(usize, InkPoint, InkPoint, f32)> {
-        let ink = self.ink()?;
+    fn selection_handle(&self, tab_id: u64) -> Option<(usize, InkPoint, InkPoint, f32)> {
+        let ink = self.tab(tab_id)?.session.ink();
         if ink.tool() != Tool::Lasso {
             return None;
         }
@@ -1129,13 +1605,19 @@ impl PreviewApp {
     }
 
     /// Tests whether a viewport-local point hits the selection scale handle
-    /// (within 10 px). Returns the page, selection centre and the start
+    /// (within 12 px). Returns the page, selection centre and the start
     /// distance for the scale factor.
-    fn scale_handle_hit(&self, local: egui::Pos2) -> Option<(usize, InkPoint, f32)> {
-        let (page, handle, centre, radius) = self.selection_handle()?;
-        let (hx, hy) = self.state.page_to_screen(page, handle.x, handle.y)?;
+    fn scale_handle_hit(
+        &self,
+        pane_index: usize,
+        local: egui::Pos2,
+    ) -> Option<(usize, InkPoint, f32)> {
+        let tab_id = self.panes[pane_index].tab?;
+        let (page, handle, centre, radius) = self.selection_handle(tab_id)?;
+        let state = &self.panes[pane_index].state;
+        let (hx, hy) = state.page_to_screen(page, handle.x, handle.y)?;
         let distance = (local.x - hx).hypot(local.y - hy);
-        let zoom = self.state.zoom();
+        let zoom = state.zoom();
         if distance <= 12.0 && radius * zoom > 1.0 {
             Some((page, centre, radius))
         } else {
@@ -1143,17 +1625,24 @@ impl PreviewApp {
         }
     }
 
-    fn paint_ink(&self, painter: &egui::Painter, page: usize, page_rect: egui::Rect) {
-        let zoom = self.state.zoom();
+    fn paint_ink(
+        &self,
+        painter: &egui::Painter,
+        tab_id: u64,
+        pane_index: usize,
+        page: usize,
+        page_rect: egui::Rect,
+    ) {
+        let Some(tab) = self.tab(tab_id) else {
+            return;
+        };
+        let ink = tab.session.ink();
+        let zoom = self.panes[pane_index].state.zoom();
         let to_screen = |point: &InkPoint| -> egui::Pos2 {
             egui::pos2(
                 page_rect.min.x + point.x * zoom,
                 page_rect.min.y + point.y * zoom,
             )
-        };
-
-        let Some(ink) = self.ink() else {
-            return;
         };
 
         for stroke in ink.strokes_on_page(page) {
@@ -1191,7 +1680,7 @@ impl PreviewApp {
             }
         }
 
-        if let Some((handle_page, handle, _, _)) = self.selection_handle()
+        if let Some((handle_page, handle, _, _)) = self.selection_handle(tab_id)
             && handle_page == page
         {
             let centre = to_screen(&handle);
@@ -1224,22 +1713,44 @@ impl eframe::App for PreviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
-        self.poll_worker(ctx);
+
+        // Drain render results for every tab.
+        let mut any_render_ok = false;
+        let mut render_error = None;
+        for tab in &mut self.tabs {
+            let (success, error) = tab.poll_worker(ctx);
+            any_render_ok |= success;
+            if render_error.is_none() {
+                render_error = error;
+            }
+        }
+        if let Some(err) = render_error {
+            self.error = Some(err);
+        } else if any_render_ok {
+            self.error = None;
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                self.canvas(ctx, ui);
+                self.workspace(ctx, ui);
             });
 
         self.now_secs = ctx.input(|i| i.time);
-        // Pick up edits made by the toolbar / shortcuts and run the debounced
-        // autosave.
-        let now = self.now_ms(ctx);
-        if let Some(session) = self.session.as_mut() {
-            session.sync(now);
-        }
         self.autosave(ctx);
+
+        // Keep the window title in sync with the focused tab.
+        let title = self.panes[self.focused_pane]
+            .tab
+            .and_then(|id| self.tab(id))
+            .map_or_else(
+                || "pdfnotes".to_string(),
+                |tab| format!("pdfnotes — {}", tab.title),
+            );
+        if title != self.window_title {
+            self.window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
 
         // The window manager asked to close: flush pending ink first.
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_requested {
@@ -1252,6 +1763,16 @@ impl eframe::App for PreviewApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_on_exit();
+    }
+}
+
+fn truncate_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        title.to_string()
+    } else {
+        let mut truncated: String = title.chars().take(max_chars.saturating_sub(1)).collect();
+        truncated.push('…');
+        truncated
     }
 }
 

@@ -33,7 +33,10 @@ The desktop GUI follows a clean GoodNotes-like look: a light canvas with floatin
 and one rounded floating toolbar at the top with minimalist icons (open, pen, marker,
 eraser, lasso, three sizes, colour swatches, undo/redo/delete, add page, settings, page
 indicator). Settings (stabiliser strength, split eraser) and "add page" (blank or 5 mm grid)
-live in small popovers under the toolbar; zooming works with pinch/Ctrl+scroll at the cursor. Strokes are rendered
+live in small popovers under the toolbar; zooming works with pinch/Ctrl+scroll at the cursor.
+Every document opens in a **tab** (tab strip under the toolbar), and the **split-screen**
+toggle shows two documents side by side. The notebook button creates a new blank or
+squared A4 PDF via a save dialog — no existing PDF needed. Strokes are rendered
 like natural ballpoint ink: stabilized while drawing, smoothed on commit and drawn as
 variable-width ribbons with round caps (Excalidraw-style; real stylus pressure is used
 when the platform reports it, otherwise pressure is simulated from speed).

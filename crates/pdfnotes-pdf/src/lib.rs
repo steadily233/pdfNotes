@@ -41,6 +41,10 @@ pub const LAYER_NAME: &str = "pdfnotes Ink";
 
 const MIN_HIGHLIGHTER_ALPHA: f32 = 0.12;
 
+/// Width of an A4 page in PDF points (210 mm) — default notebook size.
+pub const A4_WIDTH_PT: f32 = 595.276;
+/// Height of an A4 page in PDF points (297 mm) — default notebook size.
+pub const A4_HEIGHT_PT: f32 = 841.89;
 /// Distance between the lines of a grid page in PDF points (5 mm).
 pub const GRID_STEP_PT: f32 = 14.173_228;
 /// Stroke width of the grid lines in PDF points.
@@ -1061,6 +1065,67 @@ fn malformed(reason: &str) -> Error {
 
 fn pdf_err(err: impl std::fmt::Display) -> Error {
     Error::InvalidPdf(err.to_string())
+}
+
+/// Creates a brand-new notebook PDF: `pages` A4 pages, each either blank or
+/// carrying a light 5 mm square grid — no existing PDF needed.
+///
+/// The result is a regular PDF (catalog, page tree, one content stream per
+/// page) that opens in any viewer and can be annotated and saved like any
+/// other document. Zero pages are rejected with [`Error::InvalidSpec`].
+pub fn new_notebook(pages: usize, template: PageTemplate) -> Result<Vec<u8>> {
+    let size = PageSize::new(A4_WIDTH_PT, A4_HEIGHT_PT)?;
+    new_notebook_with_size(size, pages, template)
+}
+
+/// Like [`new_notebook`], with a custom page size.
+pub fn new_notebook_with_size(
+    size: PageSize,
+    pages: usize,
+    template: PageTemplate,
+) -> Result<Vec<u8>> {
+    if pages == 0 {
+        return Err(Error::InvalidSpec(
+            "a new notebook needs at least one page".to_string(),
+        ));
+    }
+    let media_box = [0.0, 0.0, size.width_pt(), size.height_pt()];
+    let content = match template {
+        PageTemplate::Blank => Vec::new(),
+        PageTemplate::Grid => grid_content(media_box),
+    };
+
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::with_capacity(pages);
+    for _ in 0..pages {
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), content.clone()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => Object::Array(real_array(&media_box)),
+            "Resources" => Dictionary::new(),
+            "Contents" => Object::Reference(content_id),
+        });
+        kids.push(Object::Reference(page_id));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => Object::Array(kids),
+            "Count" => pages as i64,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    });
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).map_err(pdf_err)?;
+    Ok(out)
 }
 
 // --- page insertion plumbing ------------------------------------------------
