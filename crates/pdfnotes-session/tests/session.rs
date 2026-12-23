@@ -567,3 +567,67 @@ fn incremental_saves_append_to_the_existing_file_in_place() {
 fn autosave_interval_is_fifteen_seconds() {
     assert_eq!(AUTOSAVE_DEBOUNCE_MS, 15_000);
 }
+
+// --- export -----------------------------------------------------------------
+
+#[test]
+fn export_pages_as_pdf_contains_selected_pages_and_ink() {
+    let mut session = Session::open(two_page_pdf()).unwrap();
+    draw_dot_on(&mut session, 0);
+    draw_dot_on(&mut session, 1);
+
+    let bytes = session.export_pages(&[1]).unwrap();
+
+    let exported = pdfnotes_pdf::AnnotatedPdf::open(bytes).unwrap();
+    assert_eq!(exported.page_count(), 1);
+    assert_eq!(
+        exported.page_size(0).unwrap(),
+        pdfnotes_core::PageSize::new(400.0, 500.0).unwrap()
+    );
+    let annotations = exported.read_annotations().unwrap();
+    assert_eq!(annotations.len(), 1, "the ink of page 2 is exported");
+    assert_eq!(annotations[0].page, 0);
+}
+
+#[test]
+fn export_pages_as_png_writes_files_for_the_selected_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("png");
+    let session = Session::open(two_page_pdf()).unwrap();
+
+    let paths = session
+        .export_pages_as_png(&[0, 1], pdfnotes_core::RenderSpec::new(72.0).unwrap(), &out)
+        .unwrap();
+
+    assert_eq!(paths.len(), 2);
+    for path in &paths {
+        assert!(path.is_file(), "{path:?} missing");
+    }
+    assert!(paths[0].to_string_lossy().ends_with("-page1.png"));
+    assert!(paths[1].to_string_lossy().ends_with("-page2.png"));
+}
+
+#[test]
+fn export_rejects_empty_and_out_of_range_pages() {
+    let mut session = Session::open(two_page_pdf()).unwrap();
+    assert!(matches!(
+        session.export_pages(&[]),
+        Err(pdfnotes_core::Error::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        session.export_pages(&[5]),
+        Err(pdfnotes_core::Error::PageOutOfRange {
+            requested: 5,
+            count: 2
+        })
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        session.export_pages_as_png(
+            &[],
+            pdfnotes_core::RenderSpec::new(72.0).unwrap(),
+            dir.path()
+        ),
+        Err(pdfnotes_core::Error::InvalidSpec(_))
+    ));
+}

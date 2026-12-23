@@ -18,7 +18,7 @@
 //! No GUI dependencies, no `unsafe`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pdfnotes_core::Result;
@@ -40,6 +40,8 @@ pub struct Session {
     annotated: AnnotatedPdf,
     ink: InkCanvas,
     bytes: Vec<u8>,
+    /// File path the session was opened from (used for export file names).
+    path: Option<PathBuf>,
     /// File size at open / after the last compacting save; once incremental
     /// updates have grown the file well past this, the session compacts once.
     compact_baseline_len: usize,
@@ -80,6 +82,7 @@ impl Session {
             annotated,
             ink,
             bytes,
+            path: None,
             compact_baseline_len,
             last_save_incremental: false,
             synced_revision,
@@ -90,7 +93,9 @@ impl Session {
 
     /// Opens a PDF from disk (reads the file into memory once).
     pub fn open_file(path: &Path) -> Result<Self> {
-        Self::open(fs::read(path)?)
+        let mut session = Self::open(fs::read(path)?)?;
+        session.path = Some(path.to_path_buf());
+        Ok(session)
     }
 
     /// Creates a new empty notebook PDF in memory (A4, `pages` pages with the
@@ -230,6 +235,57 @@ impl Session {
         }
         write_atomic(path, &bytes)?;
         Ok(true)
+    }
+
+    /// Exports the given zero-based pages as a self-contained PDF (including
+    /// the ink annotations of those pages, in the given order).
+    pub fn export_pages(&mut self, pages: &[usize]) -> Result<Vec<u8>> {
+        // Make sure the writer reflects the current ink (always write the
+        // annotation document: `extract_pages` reads the annotations from it).
+        let strokes = self.ink.strokes();
+        self.annotated.write_annotations(strokes)?;
+        self.annotated.extract_pages(pages)
+    }
+
+    /// Exports the given zero-based pages as PNG files into `out_dir`
+    /// (`<stem>-page<N>.png`, 1-based N) and returns the written paths.
+    pub fn export_pages_as_png(
+        &self,
+        pages: &[usize],
+        spec: pdfnotes_core::RenderSpec,
+        out_dir: &Path,
+    ) -> Result<Vec<PathBuf>> {
+        if pages.is_empty() {
+            return Err(pdfnotes_core::Error::InvalidSpec(
+                "export needs at least one page".to_string(),
+            ));
+        }
+        let count = self.page_count();
+        for &page in pages {
+            if page >= count {
+                return Err(pdfnotes_core::Error::PageOutOfRange {
+                    requested: page,
+                    count,
+                });
+            }
+        }
+        std::fs::create_dir_all(out_dir)?;
+        let stem = self
+            .path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map_or_else(
+                || "document".to_string(),
+                |s| s.to_string_lossy().into_owned(),
+            );
+        let mut written = Vec::with_capacity(pages.len());
+        for &page in pages {
+            let rendered = self.pdf.render_page(page, spec)?;
+            let path = out_dir.join(format!("{stem}-page{}.png", page + 1));
+            pdfnotes_preview::png_encode::write_png(&path, &rendered)?;
+            written.push(path);
+        }
+        Ok(written)
     }
 
     /// Inserts a new page (blank or grid) directly after page `after`

@@ -201,3 +201,48 @@ fn format_summary_mentions_output_size_and_dpi() {
     assert!(text.contains("400 x 800 px"), "{text}");
     assert!(text.contains("144 dpi"), "{text}");
 }
+
+// --- export_pages -----------------------------------------------------------
+
+#[test]
+fn export_pages_as_png_writes_one_file_per_selected_page_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_sample(dir.path(), "notes.pdf");
+    let out_dir = dir.path().join("export");
+
+    let summaries =
+        pdfnotes_preview::ops::export_pages_as_png(&input, &[2, 1], dpi(72.0), &out_dir).unwrap();
+
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].page_number, 2);
+    assert_eq!(summaries[0].output, out_dir.join("notes-page2.png"));
+    assert_eq!(summaries[1].page_number, 1);
+    assert!(summaries[0].output.is_file() && summaries[1].output.is_file());
+    // Page 2 is 300x500 pt, page 1 is 200x400 pt at 72 dpi.
+    assert_eq!(summaries[0].size.width(), 300);
+    assert_eq!(summaries[1].size.width(), 200);
+}
+
+#[test]
+fn export_pages_rejects_empty_and_invalid_selections() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_sample(dir.path(), "notes.pdf");
+    let out_dir = dir.path().join("export");
+
+    let err =
+        pdfnotes_preview::ops::export_pages_as_png(&input, &[], dpi(72.0), &out_dir).unwrap_err();
+    assert!(matches!(err, Error::InvalidSpec(_)), "{err}");
+
+    let err = pdfnotes_preview::ops::export_pages_as_png(&input, &[1, 5], dpi(72.0), &out_dir)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::PageOutOfRange {
+                requested: 5,
+                count: 2
+            }
+        ),
+        "{err}"
+    );
+}

@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 pdfnotes-core.workspace = true
 pdfnotes-render.workspace = true
+pdfnotes-preview.workspace = true
 pdfnotes-ink.workspace = true
 pdfnotes-pdf.workspace = true
 

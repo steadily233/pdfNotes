@@ -140,6 +140,11 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `write_annotations` matches provided strokes to existing annotations (content hash + equality)
   and only rebuilds annotations whose stroke changed — unchanged strokes keep their objects.
   `save_compact() -> Result<Vec<u8>>` — full rewrite without stale revisions (`doc.save_to`).
+- Export: `extract_pages(&[usize]) -> Result<Vec<u8>>` copies the selected (zero-based) pages into a
+  fresh single-level PDF in the given order (page content, resources/fonts and foreign annotations
+  are deep-copied; pdfnotes ink of the selected pages is re-attached as editable `/Ink` annotations
+  on the remapped pages). `extract_pages_without_ink` skips the ink. Empty selection ->
+  `InvalidSpec`, unknown page -> `PageOutOfRange`.
 - Page insertion: `PageTemplate { Blank, Grid }`, `GRID_STEP_PT = 14.173228` (5 mm),
   `GRID_LINE_WIDTH_PT = 0.4`. `insert_page_after(after, template) -> Result<usize>`:
   new page with the reference page's `/MediaBox`, inserted as a **sibling of the reference page in
@@ -158,7 +163,9 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 15_000`, i.e. autosa
 (empty `Vec` when clean; writes the ink into the PDF incrementally), `save_to_file(&Path)`
 (atomic temp-file + rename, no sidecar; incremental saves **append the suffix to the existing file
 in place** when the file on disk is still the previous revision, avoiding full rewrites of large
-PDFs), `autosave_at(&Path, now_ms)`, compaction policy (compacts
+PDFs), `export_pages(&[usize]) -> Result<Vec<u8>>` (PDF export of a page selection incl. ink),
+`export_pages_as_png(&[usize], RenderSpec, out_dir) -> Result<Vec<PathBuf>>` (one `<stem>-page<N>.png`
+per page), `autosave_at(&Path, now_ms)`, compaction policy (compacts
 when incremental updates have grown the file >50 % + 64 KB over the last compact/open size; no
 re-parse after save),
 `insert_page_after(after, PageTemplate, now_ms) -> Result<usize>` (inserts a blank/grid page, shifts

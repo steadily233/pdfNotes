@@ -55,6 +55,20 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: export pages as PDF / PNG
+
+- `pdfnotes_pdf::AnnotatedPdf::{extract_pages, extract_pages_without_ink}`: copies a page selection
+  into a fresh, self-contained PDF (content + resources deep-copied, foreign annotations kept, ink
+  re-attached as normal `/Ink` annotations on the remapped pages; empty selection -> `InvalidSpec`,
+  bad index -> `PageOutOfRange`). Tests in `crates/pdfnotes-pdf/tests/export.rs`.
+- `Session::{export_pages, export_pages_as_png}` (second writes `<stem>-page<N>.png` files at a
+  given DPI, default 150 in the app). `pdfnotes_preview::ops::export_pages_as_png` for the CLI crate.
+- Desktop UI: new Export button in the toolbar (tray/up-arrow icon) → popover with page-range text
+  (`1-3, 5`), format choice PDF/PNG and an "Export…" button; PDF asks for a file name, PNG for a
+  folder; the document is saved first so the export contains the latest ink. Status pill reports
+  the destination.
+- Tests: 316 total (`parse_export_range` unit tests, session/PDF export tests).
+
 ### Latest change: dark mode renders dark pages
 
 - **Dark pages**: in dark mode the PDF page raster is inverted to black paper with light text
@@ -75,7 +89,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   panned sideways out of view is not rendered).
 - Tests: 297 total.
 
-### Latest change: crisp shapes, dark by default, eraser back to object mode
+### Previous change: crisp shapes, dark by default, eraser back to object mode
 
 - **Sharp shapes**: `Stroke.sharp` (persisted in the PDF payload `/S`, part of the ink-layer
   signature). `ribbon::build_sharp_ribbon` draws sharp polylines with straight segments, constant

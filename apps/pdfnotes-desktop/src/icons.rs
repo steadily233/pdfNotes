@@ -51,6 +51,8 @@ pub enum Icon {
     AddPage,
     /// Gear (settings menu).
     Settings,
+    /// Tray with an up arrow (export).
+    Export,
     /// Half-filled circle (toggle dark mode).
     ThemeToggle,
     /// Empty page (blank page template).
@@ -361,6 +363,15 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 ));
             }
             painter.add(Shape::convex_polygon(half, color, Stroke::NONE));
+        }
+        Icon::Export => {
+            // Tray + arrow up.
+            painter.line_segment([norm(rect, 0.18, 0.74), norm(rect, 0.18, 0.88)], stroke);
+            painter.line_segment([norm(rect, 0.82, 0.74), norm(rect, 0.82, 0.88)], stroke);
+            painter.line_segment([norm(rect, 0.18, 0.88), norm(rect, 0.82, 0.88)], stroke);
+            painter.line_segment([norm(rect, 0.50, 0.70), norm(rect, 0.50, 0.16)], stroke);
+            painter.line_segment([norm(rect, 0.50, 0.16), norm(rect, 0.30, 0.36)], stroke);
+            painter.line_segment([norm(rect, 0.50, 0.16), norm(rect, 0.70, 0.36)], stroke);
         }
         Icon::Settings => {
             painter.circle_stroke(rect.center(), rect.width() * 0.20, stroke);

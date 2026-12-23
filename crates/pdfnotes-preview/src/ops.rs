@@ -116,6 +116,41 @@ pub fn render_all_pages(
     Ok(summaries)
 }
 
+/// Exports the given (1-based) pages as PNG files into `out_dir`, named
+/// `<stem>-page<N>.png` (N = the source page number). Pages are written in
+/// the given order. The directory is created if missing.
+pub fn export_pages_as_png(
+    input: &Path,
+    pages: &[usize],
+    spec: RenderSpec,
+    out_dir: &Path,
+) -> Result<Vec<RenderSummary>> {
+    if pages.is_empty() {
+        return Err(Error::InvalidSpec(
+            "export needs at least one page".to_string(),
+        ));
+    }
+    let doc = open_document(input)?;
+    let count = doc.page_count();
+    let stem = file_stem(input);
+    fs::create_dir_all(out_dir)?;
+
+    let mut summaries = Vec::with_capacity(pages.len());
+    for &page_number in pages {
+        let index = checked_index(page_number, count)?;
+        let rendered = doc.render_page(index, spec)?;
+        let output = out_dir.join(page_file_name(&stem, page_number));
+        write_png(&output, &rendered)?;
+        summaries.push(RenderSummary {
+            page_number,
+            dpi: spec.dpi(),
+            size: rendered.size(),
+            output,
+        });
+    }
+    Ok(summaries)
+}
+
 /// Default output file for a single page: `<dir>/<stem>-page<N>.png`.
 pub fn default_page_output(input: &Path, page_number: usize) -> PathBuf {
     let stem = file_stem(input);

@@ -73,6 +73,14 @@ enum Popover {
     AddPage,
     NewNotebook,
     Shape,
+    Export,
+}
+
+/// Output format of the page export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Pdf,
+    Png,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -270,6 +278,9 @@ pub struct PreviewApp {
     close_requested: bool,
     /// Last title sent to the window manager.
     window_title: String,
+    /// Export popover state: page range text ("1-3, 5"), format.
+    export_pages_text: String,
+    export_format: ExportFormat,
     /// Retained rasterized ink layer per `(tab, page)`: committed strokes are
     /// rasterized once and updated incrementally; each frame draws one quad.
     ink_layers: HashMap<(u64, usize), InkLayer>,
@@ -306,6 +317,8 @@ impl PreviewApp {
             page_jump_focus: false,
             close_requested: false,
             window_title: String::new(),
+            export_pages_text: String::new(),
+            export_format: ExportFormat::Pdf,
             ink_layers: HashMap::new(),
             zoom_change_at: 0.0,
             last_zoom: [0.0, 0.0],
@@ -903,6 +916,7 @@ impl PreviewApp {
                         Popover::AddPage => self.add_page_popover(ctx, ui),
                         Popover::NewNotebook => self.new_notebook_popover(ctx, ui),
                         Popover::Shape => self.shape_popover(ui),
+                        Popover::Export => self.export_popover(ctx, ui),
                     });
                 });
         }
@@ -1033,6 +1047,24 @@ impl PreviewApp {
                 "Insert a blank or grid page after this one",
             ) {
                 self.popover = toggle_popover(self.popover, Popover::AddPage);
+            }
+            if icons::icon_button(
+                ui,
+                Icon::Export,
+                self.popover == Popover::Export,
+                has_document,
+                "Export pages as PDF or PNG",
+            ) {
+                if self.popover != Popover::Export {
+                    // Pre-fill with the current page when opening.
+                    let current = self.focused_state().current_page() + 1;
+                    self.export_pages_text = if self.export_pages_text.is_empty() {
+                        current.to_string()
+                    } else {
+                        self.export_pages_text.clone()
+                    };
+                }
+                self.popover = toggle_popover(self.popover, Popover::Export);
             }
 
             let page_count = self.focused_state().page_count();
@@ -1318,6 +1350,139 @@ impl PreviewApp {
         if icons::menu_item(ui, Icon::PageGrid, "Grid page", has_document) {
             self.popover = Popover::None;
             self.insert_page(PageTemplate::Grid, ctx);
+        }
+    }
+
+    /// Content of the export popover: page range, format and an Export button.
+    fn export_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let has_document = self.focused_tab().is_some();
+        ui.set_min_width(260.0);
+        ui.label(
+            egui::RichText::new("Export pages")
+                .size(12.5)
+                .color(theme::c(ctx).text_weak),
+        );
+        ui.add_space(4.0);
+        ui.label("Pages (e.g. 1-3, 5)");
+        ui.add_enabled(
+            has_document,
+            egui::TextEdit::singleline(&mut self.export_pages_text)
+                .desired_width(240.0)
+                .hint_text("1-3, 5"),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.export_format, ExportFormat::Pdf, "PDF");
+            ui.selectable_value(&mut self.export_format, ExportFormat::Png, "PNG");
+        });
+        ui.add_space(4.0);
+        let clicked = ui
+            .add_enabled(has_document, egui::Button::new("Export…"))
+            .clicked();
+        if clicked {
+            self.export_dialog(ctx);
+        }
+        if let Some(error) = &self.error {
+            ui.add_space(4.0);
+            ui.colored_label(theme::c(ctx).error_text, error);
+        }
+    }
+
+    /// Parses the export page range text ("1-3, 5, 8-9") into 1-based page
+    /// numbers, or returns an error message.
+    fn parse_export_pages(&self, text: &str) -> Result<Vec<usize>, String> {
+        parse_export_range(text, self.focused_state().page_count())
+    }
+
+    /// Performs the export after asking for a destination via a save dialog.
+    fn export_dialog(&mut self, _ctx: &egui::Context) {
+        let Some(tab_id) = self.panes[self.focused_pane].tab else {
+            return;
+        };
+        let pages = match self.parse_export_pages(&self.export_pages_text) {
+            Ok(pages) => pages,
+            Err(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        // Save the current state first so the export includes the latest ink.
+        if let Some(tab) = self.tab_mut(tab_id)
+            && tab.session.is_dirty()
+        {
+            let path = tab.path.clone();
+            if let Err(err) = tab.session.save_to_file(&path) {
+                self.error = Some(format!("Save before export failed: {err}"));
+                return;
+            }
+        }
+        let Some(tab) = self.tab(tab_id) else {
+            return;
+        };
+        let title = tab.title.clone();
+        let extension = match self.export_format {
+            ExportFormat::Pdf => "pdf",
+            ExportFormat::Png => "png",
+        };
+        let stem = title.trim_end_matches(".pdf");
+        let default_name = if pages.len() == 1 {
+            format!("{stem}_page{}.{extension}", pages[0])
+        } else {
+            format!("{stem}.{extension}")
+        };
+        match self.export_format {
+            ExportFormat::Pdf => {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                else {
+                    return;
+                };
+                let path = ensure_extension(path, "pdf");
+                let indices: Vec<usize> = pages.iter().map(|p| p - 1).collect();
+                let result = self
+                    .tab_mut(tab_id)
+                    .map(|tab| tab.session.export_pages(&indices))
+                    .unwrap_or_else(|| Ok(Vec::new()))
+                    .and_then(|bytes| {
+                        std::fs::write(&path, bytes)?;
+                        Ok(())
+                    });
+                match result {
+                    Ok(()) => {
+                        self.popover = Popover::None;
+                        self.error = None;
+                        self.status = Some((
+                            format!("Exported {} page(s) to {}", pages.len(), path.display()),
+                            self.now_secs,
+                        ));
+                    }
+                    Err(err) => self.error = Some(format!("Export failed: {err}")),
+                }
+            }
+            ExportFormat::Png => {
+                let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                    return;
+                };
+                let spec = pdfnotes_core::RenderSpec::new(150.0).unwrap_or_default();
+                let indices: Vec<usize> = pages.iter().map(|p| p - 1).collect();
+                let result = self
+                    .tab(tab_id)
+                    .map(|tab| tab.session.export_pages_as_png(&indices, spec, &dir))
+                    .unwrap_or_else(|| Ok(Vec::new()));
+                match result {
+                    Ok(paths) => {
+                        self.popover = Popover::None;
+                        self.error = None;
+                        self.status = Some((
+                            format!("Exported {} PNG(s) to {}", paths.len(), dir.display()),
+                            self.now_secs,
+                        ));
+                    }
+                    Err(err) => self.error = Some(format!("Export failed: {err}")),
+                }
+            }
         }
     }
 
@@ -2392,7 +2557,90 @@ fn append_outline(
     }
 }
 
+/// Parses an export page range ("1-3, 5, 8-9") into 1-based page numbers,
+/// validated against `page_count`.
+fn parse_export_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> {
+    let mut pages = Vec::new();
+    for part in text.split([',', ';', ' ']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((from, to)) = part.split_once('-') {
+            let from: usize = from
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid page range: {part}"))?;
+            let to: usize = to
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid page range: {part}"))?;
+            if from == 0 || to < from {
+                return Err(format!("invalid page range: {part}"));
+            }
+            for page in from..=to {
+                pages.push(page);
+            }
+        } else {
+            let page: usize = part.parse().map_err(|_| format!("invalid page: {part}"))?;
+            if page == 0 {
+                return Err(format!("invalid page: {part}"));
+            }
+            pages.push(page);
+        }
+    }
+    if pages.is_empty() {
+        return Err("enter at least one page".to_string());
+    }
+    if let Some(&bad) = pages.iter().find(|&&page| page > page_count) {
+        return Err(format!("page {bad} is out of range (1..{page_count})"));
+    }
+    Ok(pages)
+}
+
+/// Ensures `path` has the given extension (appending it if missing).
+fn ensure_extension(path: PathBuf, extension: &str) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        path
+    } else {
+        path.with_extension(extension)
+    }
+}
+
 fn is_pdf(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+#[cfg(test)]
+mod export_range_tests {
+    use super::*;
+
+    /// Parses a range against a document with 10 pages.
+    fn parse(text: &str) -> Result<Vec<usize>, String> {
+        // `parse_export_pages` only needs the focused state's page count.
+        let state = ViewerState::new(vec![PageSize::new(100.0, 100.0).unwrap(); 10]);
+        parse_export_range(text, state.page_count())
+    }
+
+    #[test]
+    fn parses_single_pages_ranges_and_lists() {
+        assert_eq!(parse("1").unwrap(), vec![1]);
+        assert_eq!(parse("1-3").unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse("2, 4-6, 9").unwrap(), vec![2, 4, 5, 6, 9]);
+        assert_eq!(parse(" 3 ; 5 ").unwrap(), vec![3, 5]);
+    }
+
+    #[test]
+    fn rejects_empty_invalid_and_out_of_range_input() {
+        assert!(parse("").is_err());
+        assert!(parse("0").is_err());
+        assert!(parse("5-3").is_err());
+        assert!(parse("abc").is_err());
+        assert!(parse("11").is_err());
+        assert!(parse("1-11").is_err());
+    }
 }

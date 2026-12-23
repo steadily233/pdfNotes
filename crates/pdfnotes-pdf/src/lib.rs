@@ -448,6 +448,157 @@ impl AnnotatedPdf {
         Ok(after + 1)
     }
 
+    /// Exports a page selection as a new, self-contained PDF.
+    ///
+    /// `pages` are zero-based page indices; the exported document contains
+    /// those pages in the given order (their page content, resources and
+    /// fonts are copied; pdfnotes ink annotations are re-attached as editable
+    /// annotations on the exported pages). Out-of-range indices are rejected
+    /// with [`Error::PageOutOfRange`]; an empty selection with
+    /// [`Error::InvalidSpec`].
+    pub fn extract_pages(&self, pages: &[usize]) -> Result<Vec<u8>> {
+        self.extract_pages_impl(pages, true)
+    }
+
+    /// Like [`AnnotatedPdf::extract_pages`], but the exported pages do not
+    /// carry any ink annotations (the pure document content).
+    pub fn extract_pages_without_ink(&self, pages: &[usize]) -> Result<Vec<u8>> {
+        self.extract_pages_impl(pages, false)
+    }
+
+    fn extract_pages_impl(&self, pages: &[usize], include_ink: bool) -> Result<Vec<u8>> {
+        if pages.is_empty() {
+            return Err(Error::InvalidSpec(
+                "export needs at least one page".to_string(),
+            ));
+        }
+        let page_count = self.page_count();
+        for &page in pages {
+            if page >= page_count {
+                return Err(Error::PageOutOfRange {
+                    requested: page,
+                    count: page_count,
+                });
+            }
+        }
+
+        // Copy the selected pages (with everything reachable from them) into a
+        // fresh document: a clean single-level page tree with the wanted order.
+        let mut exporter = PageExporter {
+            source: &self.doc,
+            target: Document::with_version("1.7"),
+            mapping: std::collections::HashMap::new(),
+            pending: Vec::new(),
+        };
+        let mut kids: Vec<Object> = Vec::with_capacity(pages.len());
+        let pages_id = exporter.target.new_object_id();
+        let mut annots_by_page: Vec<Vec<Object>> = Vec::with_capacity(pages.len());
+
+        for &source_page in pages {
+            let source_id = self.page_object(source_page).ok_or(Error::PageOutOfRange {
+                requested: source_page,
+                count: page_count,
+            })?;
+            let media_box = page_media_box(&self.doc, source_id);
+            let content = exporter.copy_page_content(source_id, pages_id, media_box)?;
+            // Annotations: copy foreign ones (all annotations except our ink
+            // when `include_ink` is false). pdfnotes ink is re-built from the
+            // decoded strokes below so the export stays a "normal" PDF.
+            let mut annots: Vec<Object> = Vec::new();
+            for annot in page_annots(&self.doc, source_id) {
+                let Ok(id) = annot.as_reference() else {
+                    continue;
+                };
+                let is_ink = self.doc.get_dictionary(id).is_ok_and(is_pdfnotes_dict);
+                if is_ink && !include_ink {
+                    continue;
+                }
+                if !is_ink {
+                    let copied = exporter.copy_object(Object::Reference(id))?;
+                    annots.push(copied);
+                }
+            }
+            let resources = content
+                .dictionary
+                .get(b"Resources")
+                .cloned()
+                .unwrap_or_else(|_| Object::Dictionary(Dictionary::new()));
+            let contents = content
+                .dictionary
+                .get(b"Contents")
+                .cloned()
+                .unwrap_or_else(|_| Object::Array(Vec::new()));
+            let rotate = content
+                .dictionary
+                .get(b"Rotate")
+                .cloned()
+                .unwrap_or(Object::Integer(0));
+            let mut page_dict = Dictionary::new();
+            page_dict.set("Type", "Page");
+            page_dict.set("Parent", Object::Reference(pages_id));
+            page_dict.set("MediaBox", Object::Array(real_array(&media_box)));
+            page_dict.set("Resources", resources);
+            page_dict.set("Contents", contents);
+            page_dict.set("Rotate", rotate);
+            let page_id = exporter.target.add_object(Object::Dictionary(page_dict));
+            kids.push(Object::Reference(page_id));
+            annots_by_page.push(annots);
+        }
+
+        exporter.target.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => Object::Array(kids),
+                "Count" => pages.len() as i64,
+            }),
+        );
+        let catalog_id = exporter.target.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        exporter
+            .target
+            .trailer
+            .set("Root", Object::Reference(catalog_id));
+
+        // Serialize the copied content, then attach ink annotations through the
+        // regular annotation writer (so they are proper /Ink annotations).
+        let mut bytes = Vec::new();
+        let mut doc = exporter.target;
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.save_to(&mut bytes).map_err(pdf_err)?;
+
+        if include_ink {
+            // Attach the ink annotations of the selected pages through the
+            // regular annotation writer, so the export carries normal /Ink
+            // annotations.
+            let mut annotated = AnnotatedPdf::open(bytes.clone())?;
+            let page_count = annotated.page_count();
+            let strokes: Vec<Stroke> = self
+                .read_annotations()?
+                .into_iter()
+                .filter_map(|mut ink| {
+                    let target_page = pages.iter().position(|page| *page == ink.page)?;
+                    if target_page >= page_count {
+                        return None;
+                    }
+                    // Both the annotation page and the stroke's own page index
+                    // must point at the remapped page in the exported document.
+                    ink.page = target_page;
+                    ink.stroke.page = target_page;
+                    Some(ink.stroke)
+                })
+                .collect();
+            if !strokes.is_empty() {
+                annotated.write_annotations(&strokes)?;
+                return annotated.save_compact();
+            }
+            return Ok(bytes);
+        }
+        Ok(bytes)
+    }
+
     /// Rewrites the complete document from scratch (no stale revisions), with
     /// only the objects of the current state.
     pub fn save_compact(&mut self) -> Result<Vec<u8>> {
@@ -1394,4 +1545,118 @@ fn grid_content(media_box: [f32; 4]) -> Vec<u8> {
     }
     let _ = writeln!(out, "Q");
     out.into_bytes()
+}
+
+// --- page export plumbing ---------------------------------------------------
+
+/// Copies objects reachable from selected pages into a fresh document.
+struct PageExporter<'a> {
+    source: &'a Document,
+    target: Document,
+    /// Map of source object id -> target object id.
+    mapping: std::collections::HashMap<ObjectId, ObjectId>,
+    /// Objects still to copy (recursive references).
+    pending: Vec<ObjectId>,
+}
+
+struct CopiedContent {
+    /// A temporary page dictionary holding the copied page entries.
+    dictionary: Dictionary,
+}
+
+impl PageExporter<'_> {
+    /// Copies the page's `/Resources` and `/Contents` (and everything they
+    /// reference) into the target document.
+    fn copy_page_content(
+        &mut self,
+        source_id: ObjectId,
+        parent_pages: ObjectId,
+        media_box: [f32; 4],
+    ) -> Result<CopiedContent> {
+        let _ = media_box;
+        let source_dict = self
+            .source
+            .get_dictionary(source_id)
+            .map_err(pdf_err)?
+            .clone();
+        let mut entries = Dictionary::new();
+
+        for key in [b"Resources".as_slice(), b"Contents".as_slice()] {
+            if let Ok(value) = source_dict.get(key) {
+                let copied = self.copy_object(value.clone())?;
+                entries.set(key.to_vec(), copied);
+            }
+        }
+        if let Ok(rotate) = source_dict.get(b"Rotate") {
+            entries.set("Rotate", rotate.clone());
+        }
+        // Resolve any pending references now that the page entries are copied.
+        self.drain_pending()?;
+        let _ = parent_pages;
+        Ok(CopiedContent {
+            dictionary: entries,
+        })
+    }
+
+    /// Copies an object (recursively) into the target document, remapping
+    /// references. Streams keep their data; dictionaries/arrays are cloned with
+    /// their references remapped.
+    fn copy_object(&mut self, object: Object) -> Result<Object> {
+        match object {
+            Object::Reference(id) => {
+                if let Some(&mapped) = self.mapping.get(&id) {
+                    return Ok(Object::Reference(mapped));
+                }
+                // Reserve a target id first (handles cycles).
+                let target_id = self.target.new_object_id();
+                self.mapping.insert(id, target_id);
+                self.pending.push(id);
+                Ok(Object::Reference(target_id))
+            }
+            Object::Array(values) => {
+                let mut copied = Vec::with_capacity(values.len());
+                for value in values {
+                    copied.push(self.copy_object(value)?);
+                }
+                Ok(Object::Array(copied))
+            }
+            Object::Dictionary(dict) => {
+                let mut copied = Dictionary::new();
+                for (key, value) in dict.iter() {
+                    let value = self.copy_object(value.clone())?;
+                    copied.set(key.clone(), value);
+                }
+                Ok(Object::Dictionary(copied))
+            }
+            Object::Stream(mut stream) => {
+                let dict = std::mem::replace(&mut stream.dict, Dictionary::new());
+                let mut copied = Dictionary::new();
+                for (key, value) in dict.iter() {
+                    if key.eq_ignore_ascii_case(b"Length") {
+                        continue;
+                    }
+                    let value = self.copy_object(value.clone())?;
+                    copied.set(key.clone(), value);
+                }
+                stream.dict = copied;
+                Ok(Object::Stream(stream))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Copies all pending referenced objects into the target document.
+    fn drain_pending(&mut self) -> Result<()> {
+        while let Some(id) = self.pending.pop() {
+            let Some(&target_id) = self.mapping.get(&id) else {
+                continue;
+            };
+            let Ok(source_object) = self.source.get_object(id) else {
+                continue;
+            };
+            let copied = self.copy_object(source_object.clone())?;
+            self.target.set_object(target_id, copied);
+        }
+        Ok(())
+    }
 }

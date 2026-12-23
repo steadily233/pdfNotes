@@ -2771,6 +2771,7 @@ dependencies = [
  "pdfnotes-core",
  "pdfnotes-ink",
  "pdfnotes-pdf",
+ "pdfnotes-preview",
  "pdfnotes-render",
  "pdfnotes-testkit",
  "tempfile",
