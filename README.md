@@ -4,11 +4,12 @@ Lightweight GoodNotes-style PDF annotation app in Rust (Android + iOS), without
 the feature bloat. PDF is the only file format; annotations live in a separate
 layer inside the PDF.
 
-Current milestone: **preview + ink tools** — a headless PNG renderer plus a desktop
-GUI (eframe/egui) to open a PDF, page through it, zoom and pan, and annotate it with
-pen, highlighter, eraser and lasso (in memory; PDF persistence is the next step).
-Works on macOS, Linux and Windows; the core crates are portable Rust shared with the
-future mobile shells.
+Current milestone: **preview + ink tools + PDF persistence** — a headless PNG renderer
+plus a desktop GUI (eframe/egui) to open a PDF, page through it, zoom and pan, and
+annotate it with pen, highlighter, eraser and lasso. Strokes are saved back into the
+same PDF as native `/Ink` annotations (with `/AP` appearance streams so other viewers
+show them; no sidecar files). Works on macOS, Linux and Windows; the core crates are
+portable Rust shared with the future mobile shells.
 
 ## Quick start
 
@@ -32,7 +33,8 @@ The desktop GUI follows a clean GoodNotes-like look: a light canvas with floatin
 and one rounded floating toolbar at the top with minimalist icons (open, pen, marker,
 eraser, lasso, three sizes, undo/redo/delete, page navigation, zoom). Strokes are rendered
 like natural ballpoint ink: stabilized while drawing, smoothed on commit and drawn as
-variable-width ribbons with round caps (Excalidraw-style, pressure simulated from speed).
+variable-width ribbons with round caps (Excalidraw-style; real stylus pressure is used
+when the platform reports it, otherwise pressure is simulated from speed).
 
 GUI controls: the document scrolls continuously through all pages. Tools `P` pen,
 `H` marker, `E` eraser, `L` lasso; pen/marker have three sizes (toolbar S/M/L dots);
@@ -54,6 +56,8 @@ kept in memory only.
 | `pdfnotes-preview` | preview CLI + PNG encoding |
 | `pdfnotes-viewer` | headless viewer view-model (navigation, zoom, pan, projection, render policy) |
 | `pdfnotes-ink` | ink model + tool state machine (pen, highlighter, eraser, lasso, undo) |
+| `pdfnotes-pdf` | native `/Ink` annotation writer/reader (`lopdf`): appearances, `/PieceInfo`, `/OC` layer, incremental + compacting save |
+| `pdfnotes-session` | headless document session: load annotations, dirty tracking, debounced autosave, atomic save to the same PDF |
 | `pdfnotes-testkit` | test-only PDF fixture builder |
 | `apps/pdfnotes-desktop` | desktop preview GUI (`eframe`/`egui`) |
 
