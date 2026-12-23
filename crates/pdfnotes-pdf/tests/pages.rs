@@ -20,6 +20,7 @@ fn stroke_on(page: usize, id: u64) -> Stroke {
         style: StrokeStyle::PEN,
         points: vec![InkPoint::new(10.0, 10.0), InkPoint::new(50.0, 40.0)],
         pressures: vec![0.8, 0.8],
+        sharp: false,
     }
 }
 

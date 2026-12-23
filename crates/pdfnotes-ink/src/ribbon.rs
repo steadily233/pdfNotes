@@ -88,6 +88,12 @@ pub(crate) fn build_ribbon(stroke: &Stroke) -> RibbonShape {
         }
     };
 
+    // Hard-cornered polylines (shapes): straight segments, full width to the
+    // corners, miter joins, no smoothing and no taper.
+    if stroke.sharp {
+        return build_sharp_ribbon(points, stroke.style.width_pt * 0.5);
+    }
+
     let centerline = sample_centerline(points, &pressure_at);
     if centerline.len() < 2 {
         // Degenerate input (single point or all points identical): a dot.
@@ -198,6 +204,90 @@ pub(crate) fn build_ribbon(stroke: &Stroke) -> RibbonShape {
         right,
         start_cap,
         end_cap,
+    }
+}
+
+/// Builds a sharp-cornered ribbon for a polyline: every segment is straight,
+/// the width is constant up to the corners, corners use miter joins (the
+/// corner point is the intersection of the offset lines, clamped so very
+/// sharp angles do not grow without bound) and the ends are capped.
+///
+/// The outline is still a simple strip (paired left/right rails), so crossings
+/// and loops rasterize correctly.
+fn build_sharp_ribbon(points: &[InkPoint], radius: f32) -> RibbonShape {
+    let radius = radius.max(MIN_RADIUS_PT);
+    if points.len() < 2 {
+        return dot(points[0], radius);
+    }
+
+    // Merge consecutive duplicate points.
+    let mut cleaned: Vec<InkPoint> = Vec::with_capacity(points.len());
+    for point in points {
+        if cleaned
+            .last()
+            .is_none_or(|last: &InkPoint| last.distance_to(*point) > 1e-4)
+        {
+            cleaned.push(*point);
+        }
+    }
+    if cleaned.len() < 2 {
+        return dot(cleaned[0], radius);
+    }
+
+    let count = cleaned.len();
+    let mut left = Vec::with_capacity(count);
+    let mut right = Vec::with_capacity(count);
+
+    for index in 0..count {
+        let point = cleaned[index];
+        let (nx, ny) = if index == 0 {
+            let dir = unit_dir(cleaned[0], cleaned[1]);
+            (-dir.1, dir.0)
+        } else if index == count - 1 {
+            let dir = unit_dir(cleaned[count - 2], cleaned[count - 1]);
+            (-dir.1, dir.0)
+        } else {
+            let dir_in = unit_dir(cleaned[index - 1], cleaned[index]);
+            let dir_out = unit_dir(cleaned[index], cleaned[index + 1]);
+            let n_in = (-dir_in.1, dir_in.0);
+            let n_out = (-dir_out.1, dir_out.0);
+            let (mut mx, mut my) = (n_in.0 + n_out.0, n_in.1 + n_out.1);
+            let length = mx.hypot(my);
+            if length < 1e-4 {
+                // 180-degree reversal: fall back to the incoming normal.
+                n_in
+            } else {
+                mx /= length;
+                my /= length;
+                // Miter length: 1 / cos(half angle).
+                let cos_half = mx * n_in.0 + my * n_in.1;
+                let miter = (1.0 / cos_half.max(0.35)).min(2.5);
+                (mx * miter, my * miter)
+            }
+        };
+        left.push(InkPoint::new(point.x + nx * radius, point.y + ny * radius));
+        right.push(InkPoint::new(point.x - nx * radius, point.y - ny * radius));
+    }
+
+    // Butt caps: the rails end at the first/last point (no round caps for
+    // geometric shapes; the corner points already carry the full width).
+    RibbonShape::Ribbon {
+        left,
+        right,
+        start_cap: Vec::new(),
+        end_cap: Vec::new(),
+    }
+}
+
+/// Unit direction from `a` to `b` (fallback `(1, 0)` for zero-length).
+fn unit_dir(a: InkPoint, b: InkPoint) -> (f32, f32) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let length = dx.hypot(dy);
+    if length <= 1e-6 {
+        (1.0, 0.0)
+    } else {
+        (dx / length, dy / length)
     }
 }
 

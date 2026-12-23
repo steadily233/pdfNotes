@@ -138,6 +138,10 @@ pub struct Stroke {
     /// stroke width. Either empty (pressures are simulated on the fly, e.g. for
     /// the live preview) or the same length as `points`.
     pub pressures: Vec<f32>,
+    /// Polylines with hard corners (geometric shapes): the polyline is drawn
+    /// as straight segments with full width to the corners and miter joins,
+    /// instead of a smoothed, tapered handwriting ribbon.
+    pub sharp: bool,
 }
 
 impl Stroke {

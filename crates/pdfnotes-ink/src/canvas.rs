@@ -203,7 +203,7 @@ impl InkCanvas {
             page,
             tool: Tool::Pen,
             shape_kind: ShapeKind::Rectangle,
-            eraser_mode: EraserMode::Partial,
+            eraser_mode: EraserMode::Object,
             size: StrokeSize::Medium,
             pen_color: StrokeStyle::PEN.color,
             highlighter_color: StrokeStyle::HIGHLIGHTER.color,
@@ -492,6 +492,7 @@ impl InkCanvas {
                         style,
                         points: vec![start],
                         pressures: Vec::new(),
+                        sharp: false,
                     },
                     last_raw: clamped,
                     pressures: pressure.map(|value| vec![value]).unwrap_or_default(),
@@ -643,6 +644,7 @@ impl InkCanvas {
                         style,
                         points,
                         pressures: Vec::new(),
+                        sharp: true,
                     });
                     self.revision += 1;
                 }
@@ -676,6 +678,7 @@ impl InkCanvas {
                 } else {
                     Vec::new()
                 };
+                stroke.sharp = false;
                 self.strokes.push(stroke);
                 self.revision += 1;
             }
@@ -1128,6 +1131,7 @@ impl InkCanvas {
                     } else {
                         Vec::new()
                     },
+                    sharp: stroke.sharp,
                 });
             }
         }

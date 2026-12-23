@@ -734,6 +734,7 @@ fn replace_strokes_loads_external_ink_and_keeps_ids_and_order() {
         style: StrokeStyle::PEN,
         points: vec![p(1.0, 2.0), p(3.0, 4.0)],
         pressures: vec![0.5, 0.9],
+        sharp: false,
     };
     let second = Stroke {
         id: StrokeId::new(20),
@@ -741,6 +742,7 @@ fn replace_strokes_loads_external_ink_and_keeps_ids_and_order() {
         style: StrokeStyle::highlighter(StrokeSize::Large),
         points: vec![p(10.0, 20.0)],
         pressures: Vec::new(),
+        sharp: false,
     };
 
     canvas.replace_strokes(vec![first.clone(), second.clone()]);

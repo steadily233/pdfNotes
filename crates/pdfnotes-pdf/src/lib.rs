@@ -920,6 +920,7 @@ fn ink_payload(stroke: &Stroke) -> Dictionary {
         "C" => color_array(stroke.style.color),
         "A" => stroke.style.color.a as i64,
         "W" => real(stroke.style.width_pt),
+        "S" => i64::from(u8::from(stroke.sharp)),
         "P" => Object::Array(points),
         "R" => Object::Array(
             stroke
@@ -1082,6 +1083,7 @@ fn decode_payload(private: &Dictionary, page: usize) -> CoreResult<Stroke> {
     } else {
         Vec::new()
     };
+    let sharp = private.get(b"S").ok().and_then(|value| value.as_i64().ok()) == Some(1);
     Ok(Stroke {
         id,
         page,
@@ -1092,6 +1094,7 @@ fn decode_payload(private: &Dictionary, page: usize) -> CoreResult<Stroke> {
         },
         points: decoded_points,
         pressures,
+        sharp,
     })
 }
 
@@ -1182,6 +1185,7 @@ fn decode_foreign(page: usize, height: f32, dict: &Dictionary) -> Option<PdfInk>
             },
             points,
             pressures: Vec::new(),
+            sharp: false,
         },
     })
 }

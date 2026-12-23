@@ -203,3 +203,82 @@ fn shape_color_palette_and_active_color_defaults() {
     let canvas = InkCanvas::new(0);
     assert_eq!(canvas.shape_kind(), ShapeKind::Rectangle);
 }
+
+// --- sharp rendering --------------------------------------------------------
+
+fn outline_of(stroke: &pdfnotes_ink::Stroke) -> pdfnotes_ink::Outline {
+    pdfnotes_ink::stroke_outline(stroke)
+}
+
+fn bounds_of_outline(outline: &pdfnotes_ink::Outline) -> (f32, f32, f32, f32) {
+    bounds(&outline.vertices)
+}
+
+#[test]
+fn shapes_are_rendered_with_sharp_corners_and_full_width() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_size(pdfnotes_ink::StrokeSize::Medium);
+    draw_shape(
+        &mut canvas,
+        ShapeKind::Rectangle,
+        (50.0, 50.0),
+        (250.0, 150.0),
+    );
+    let stroke = &canvas.strokes()[0];
+    assert!(stroke.sharp, "shape strokes are sharp");
+
+    let outline = outline_of(stroke);
+    let (min_x, min_y, max_x, max_y) = bounds_of_outline(&outline);
+    let half = stroke.style.width_pt / 2.0;
+    // The rectangle's outline reaches the full width at the corners: the
+    // bounding box is the drag box expanded by the half stroke width.
+    assert!((min_x - (50.0 - half)).abs() < 0.6, "min_x {min_x}");
+    assert!((max_x - (250.0 + half)).abs() < 0.6, "max_x {max_x}");
+    assert!((min_y - (50.0 - half)).abs() < 0.6, "min_y {min_y}");
+    assert!((max_y - (150.0 + half)).abs() < 0.6, "max_y {max_y}");
+
+    // Every corner of the drag box is covered: no rounding cutting it off.
+    for corner in [
+        p(50.0, 50.0),
+        p(250.0, 50.0),
+        p(250.0, 150.0),
+        p(50.0, 150.0),
+    ] {
+        let nearest = outline
+            .vertices
+            .iter()
+            .map(|v| v.distance_to(corner))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            nearest <= half + 0.6,
+            "corner {corner:?} missing: {nearest}"
+        );
+    }
+}
+
+#[test]
+fn lines_and_arrows_are_sharp_without_taper() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_size(pdfnotes_ink::StrokeSize::Large);
+    draw_shape(&mut canvas, ShapeKind::Line, (10.0, 10.0), (200.0, 10.0));
+    let stroke = &canvas.strokes()[0];
+    let outline = outline_of(stroke);
+    let (min_x, _, max_x, min_y, max_y) = {
+        let (a, b, c, d) = bounds_of_outline(&outline);
+        (a, b, c, b, d)
+    };
+    let half = stroke.style.width_pt / 2.0;
+    // A sharp line spans start..end (butt caps) with the full width.
+    assert!((min_x - 10.0).abs() < 0.2, "{min_x}");
+    assert!((max_x - 200.0).abs() < 0.2, "{max_x}");
+    assert!((max_y - (10.0 + half)).abs() < 0.2, "{max_y}");
+    assert!((min_y - (10.0 - half)).abs() < 0.2, "{min_y}");
+
+    draw_shape(&mut canvas, ShapeKind::Arrow, (0.0, 0.0), (100.0, 0.0));
+    let arrow = &canvas.strokes()[1];
+    assert!(arrow.sharp);
+    let outline = outline_of(arrow);
+    let (_, min_y, _, max_y) = bounds_of_outline(&outline);
+    assert!(max_y > half, "barbs should stick out above: {max_y}");
+    assert!(min_y < -half, "barbs should stick out below: {min_y}");
+}

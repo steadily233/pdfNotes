@@ -47,6 +47,7 @@ struct StrokeKey {
     width_bits: u32,
     kind: StrokeKind,
     color: [u8; 4],
+    sharp: bool,
 }
 
 fn stroke_key(stroke: &Stroke) -> StrokeKey {
@@ -65,6 +66,7 @@ fn stroke_key(stroke: &Stroke) -> StrokeKey {
         last,
         width_bits: stroke.style.width_pt.to_bits(),
         kind: stroke.style.kind,
+        sharp: stroke.sharp,
         color: [
             stroke.style.color.r,
             stroke.style.color.g,
@@ -405,6 +407,7 @@ mod tests {
                 InkPoint::new(x + 80.0, y),
             ],
             pressures: Vec::new(),
+            sharp: false,
         }
     }
 

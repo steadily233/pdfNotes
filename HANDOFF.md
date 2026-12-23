@@ -55,6 +55,17 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: crisp shapes, dark by default, eraser back to object mode
+
+- **Sharp shapes**: `Stroke.sharp` (persisted in the PDF payload `/S`, part of the ink-layer
+  signature). `ribbon::build_sharp_ribbon` draws sharp polylines with straight segments, constant
+  width to the corners, clamped miter joins (max 2.5x radius) and butt caps — no Catmull-Rom
+  rounding/taper, so rectangles have clean 90° corners. Shape strokes commit `sharp: true`.
+- **Default theme is dark** (`theme::Mode` default = Dark; toggle still via toolbar/Settings/Cmd+Shift+D).
+- **Default eraser is whole-object again** (`EraserMode::Object`; the partial "Split eraser"
+  remains available in the Settings popover).
+- Tests: 296 total (sharp shape outline tests, PDF roundtrip of `sharp`).
+
 ### Latest change: toolbar tidy + shape tool
 
 - **Shapes**: new `Tool::Shape` + `pdfnotes_ink::shapes` (`ShapeKind::{Rectangle, Ellipse, Line,
@@ -69,7 +80,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - Icons added: `Icon::Shape(ShapeKind)` delegating to `ShapeRectangle/Ellipse/Line/Arrow`.
 - Tests: `crates/pdfnotes-ink/tests/shapes.rs` (12 tests) — 293 total.
 
-### Latest change: drawing engine redesign (GoodNotes feel + retained ink layer)
+### Previous change: drawing engine redesign (GoodNotes feel + retained ink layer)
 
 - **GoodNotes-style ink renderer** (`pdfnotes_ink::ribbon`, replaces the Excalidraw/perfect-freehand
   port): Catmull-Rom smoothed centerline resampled at ~1.25 pt, near-constant ballpoint width with

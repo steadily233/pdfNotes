@@ -18,6 +18,7 @@ fn pen_stroke(id: u64, page: usize) -> Stroke {
             InkPoint::new(200.0, 150.0),
         ],
         pressures: vec![0.6, 0.8, 0.7],
+        sharp: false,
     }
 }
 
@@ -28,6 +29,7 @@ fn highlight_stroke(id: u64, page: usize) -> Stroke {
         style: StrokeStyle::highlighter(pdfnotes_ink::StrokeSize::Large),
         points: vec![InkPoint::new(50.0, 300.0), InkPoint::new(350.0, 302.0)],
         pressures: vec![0.9, 0.9],
+        sharp: false,
     }
 }
 
@@ -369,6 +371,7 @@ fn a_single_point_stroke_survives_the_roundtrip() {
         style: StrokeStyle::PEN,
         points: vec![InkPoint::new(10.0, 20.0)],
         pressures: vec![1.0],
+        sharp: false,
     };
     pdf.write_annotations(std::slice::from_ref(&dot)).unwrap();
     let read = open(pdf.save().unwrap()).read_annotations().unwrap();
@@ -430,6 +433,7 @@ fn page_sizes_beyond_the_first_are_respected_when_flipping_y() {
         style: StrokeStyle::PEN,
         points: vec![InkPoint::new(20.0, 50.0), InkPoint::new(60.0, 100.0)],
         pressures: vec![1.0, 1.0],
+        sharp: false,
     };
     pdf.write_annotations(&[stroke]).unwrap();
     let saved = pdf.save().unwrap();
@@ -596,4 +600,33 @@ fn pen_appearance_uses_normal_blending() {
         !content.contains(" gs"),
         "pen must not use an ExtGState: {content}"
     );
+}
+
+#[test]
+fn sharp_shape_stroke_roundtrips() {
+    let mut stroke = pen_stroke(77, 0);
+    stroke.points = vec![
+        InkPoint::new(50.0, 50.0),
+        InkPoint::new(250.0, 50.0),
+        InkPoint::new(250.0, 150.0),
+        InkPoint::new(50.0, 150.0),
+        InkPoint::new(50.0, 50.0),
+    ];
+    stroke.pressures = Vec::new();
+    stroke.sharp = true;
+    let mut pdf = AnnotatedPdf::open(blank_doc()).unwrap();
+    pdf.write_annotations(std::slice::from_ref(&stroke))
+        .unwrap();
+    let bytes = pdf.save().unwrap();
+
+    let annotations = AnnotatedPdf::open(bytes)
+        .unwrap()
+        .read_annotations()
+        .unwrap();
+    assert_eq!(annotations.len(), 1);
+    assert!(
+        annotations[0].stroke.sharp,
+        "the sharp flag survives the PDF roundtrip"
+    );
+    assert_eq!(annotations[0].stroke.points, stroke.points);
 }

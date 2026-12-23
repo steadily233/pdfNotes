@@ -73,6 +73,7 @@ fn a_created_notebook_accepts_annotations_and_roundtrips() {
         style: StrokeStyle::PEN,
         points: vec![InkPoint::new(40.0, 60.0), InkPoint::new(120.0, 80.0)],
         pressures: vec![0.8, 0.8],
+        sharp: false,
     };
 
     pdf.write_annotations(std::slice::from_ref(&stroke))

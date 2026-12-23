@@ -18,6 +18,7 @@ fn stroke(kind: StrokeKind, points: Vec<InkPoint>, pressures: Vec<f32>, width_pt
         },
         points,
         pressures,
+        sharp: false,
     }
 }
 

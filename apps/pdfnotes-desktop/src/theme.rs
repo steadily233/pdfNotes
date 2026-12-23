@@ -11,10 +11,10 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Shadow, Stroke};
 /// Which colour scheme is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
-    /// Light chrome (default).
-    #[default]
+    /// Light chrome.
     Light,
-    /// Dark chrome, white paper.
+    /// Dark chrome, white paper (default).
+    #[default]
     Dark,
 }
 

@@ -169,7 +169,7 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
 `pdfnotes-ink` (no GUI deps; page coordinates = PDF points, **origin top-left, y down**):
 - `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
   distance_to_polyline, point_in_polygon (even-odd), segments_intersect}`.
-- `Stroke { id: StrokeId, page, style: StrokeStyle, points, pressures }` (`bounds() -> Option<(min_x,min_y,max_x,max_y)>`; `StrokeId::new(u64)` public);
+- `Stroke { id: StrokeId, page, style: StrokeStyle, points, pressures, sharp }` (`bounds() -> Option<(min_x,min_y,max_x,max_y)>`; `StrokeId::new(u64)` public);
   `StrokeStyle::{PEN, HIGHLIGHTER}` (= medium), `StrokeStyle::pen(size)`, `StrokeStyle::highlighter(size)`,
   `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=2.2`,
   `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
@@ -234,7 +234,7 @@ one undo step per erase gesture).
   (aligned to `points`); otherwise the width is constant (with taper). New strokes use
   `Tool::stroke_style(canvas.size())`; existing strokes keep their width.
 - Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
-  apart; all points clamp to the page. **Eraser default is partial**: it
+  apart; all points clamp to the page. **Eraser default is whole-object** (split mode via the Settings "Split eraser" checkbox; `EraserMode::Partial` splits): it
   erases only the touched part, splitting strokes at the eraser circle (`ERASER_RADIUS_PT` 8 +
   `width_pt/2`, interpolated crossing points). `pointer_move` calls `erase_along(from, to)` once
   per drag step: hit test = capsule swept between the two pointer samples

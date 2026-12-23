@@ -2074,6 +2074,7 @@ impl PreviewApp {
                 ),
                 points,
                 pressures: Vec::new(),
+                sharp: false,
             };
             let outline = stroke_outline(&preview);
             let mut mesh = egui::Mesh::default();

@@ -151,6 +151,7 @@ fn pressure_changes_the_rendered_outline_width() {
         style: StrokeStyle::PEN,
         points: vec![p(10.0, 10.0), p(110.0, 10.0)],
         pressures: vec![0.0, 0.0],
+        sharp: false,
     };
     let thick = Stroke {
         pressures: vec![1.0, 1.0],

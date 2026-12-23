@@ -39,10 +39,9 @@ fn x_bounds(stroke: &Stroke) -> (f32, f32) {
 }
 
 #[test]
-fn default_eraser_mode_is_partial() {
-    // Excalidraw's eraser erases only the touched part by default.
+fn default_eraser_mode_is_whole_object() {
     let canvas = InkCanvas::new(0);
-    assert_eq!(canvas.eraser_mode(), EraserMode::Partial);
+    assert_eq!(canvas.eraser_mode(), EraserMode::Object);
 }
 
 #[test]
@@ -177,6 +176,7 @@ fn partial_erasing_does_not_make_strokes_thicker() {
             style: StrokeStyle::PEN,
             points: points.to_vec(),
             pressures: Vec::new(),
+            sharp: false,
         };
         let outline = stroke_outline(&stroke);
         let mut min_y = f32::INFINITY;
