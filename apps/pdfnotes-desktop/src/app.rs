@@ -58,6 +58,10 @@ pub struct PreviewApp {
     initial_path: Option<PathBuf>,
     /// Whether a close was requested (save before really closing).
     close_requested: bool,
+    /// Inline page-jump edit text (open while the page number is being edited).
+    page_jump: Option<String>,
+    /// Focus the page-jump field on the next frame.
+    page_jump_focus: bool,
     /// Clock of the last frame in seconds (for status message expiry).
     now_secs: f64,
 }
@@ -80,6 +84,8 @@ impl PreviewApp {
             status: None,
             initial_path,
             close_requested: false,
+            page_jump: None,
+            page_jump_focus: false,
             now_secs: 0.0,
         };
         app.open_initial(&cc.egui_ctx);
@@ -244,6 +250,10 @@ impl PreviewApp {
                 if let Some(ink) = self.ink_mut() {
                     ink.set_tool(Tool::Lasso);
                 }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::G)) && self.session.is_some() {
+                self.page_jump = Some((self.state.current_page() + 1).to_string());
+                self.page_jump_focus = true;
             }
         }
 
@@ -526,15 +536,53 @@ impl PreviewApp {
             if icons::icon_button(ui, Icon::PrevPage, false, has_document, "Previous page (←)") {
                 self.state.prev_page();
             }
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} / {}",
-                    self.state.current_page() + 1,
-                    self.state.page_count()
-                ))
-                .size(13.0)
-                .color(theme::TEXT_WEAK),
-            );
+            if let Some(input) = self.page_jump.as_mut() {
+                // Inline page-jump edit: type a page number, Enter jumps,
+                // Escape or losing focus closes the field.
+                let field = ui.add(
+                    egui::TextEdit::singleline(input)
+                        .desired_width(52.0)
+                        .font(egui::FontId::proportional(13.0)),
+                );
+                if self.page_jump_focus {
+                    field.request_focus();
+                    self.page_jump_focus = false;
+                }
+                let enter = field.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                if enter {
+                    if let Ok(number) = input.trim().parse::<usize>()
+                        && number >= 1
+                        && number <= self.state.page_count()
+                    {
+                        self.state.goto_page(number - 1);
+                    }
+                    self.page_jump = None;
+                } else if escape
+                    || (field.lost_focus() && ctx.input(|i| i.pointer.any_click()))
+                {
+                    self.page_jump = None;
+                }
+            } else {
+                let jump = ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "{} / {}",
+                                self.state.current_page() + 1,
+                                self.state.page_count()
+                            ))
+                            .size(13.0)
+                            .color(theme::TEXT_WEAK),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text("Click to jump to a page");
+                if jump.clicked() && has_document {
+                    self.page_jump = Some((self.state.current_page() + 1).to_string());
+                    self.page_jump_focus = true;
+                }
+            }
             if icons::icon_button(ui, Icon::NextPage, false, has_document, "Next page (→)") {
                 self.state.next_page();
             }
@@ -575,11 +623,23 @@ impl PreviewApp {
 
         self.state.set_viewport_size(rect.width(), rect.height());
 
-        // Zoom with pinch / ctrl+scroll, scroll with the wheel.
+        // Zoom with pinch / ctrl+scroll (anchored at the cursor), scroll with
+        // the wheel; Shift+wheel scrolls horizontally.
         if response.hovered() {
-            let (scroll, zoom_delta) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+            let (scroll, zoom_delta, shift) =
+                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
             if (zoom_delta - 1.0).abs() > f32::EPSILON {
-                self.state.zoom_by(zoom_delta);
+                let anchor = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .map_or(rect.center(), |pos| pos);
+                let local = anchor - rect.min;
+                self.state.zoom_by_at(
+                    zoom_delta,
+                    local.x.clamp(0.0, rect.width()),
+                    local.y.clamp(0.0, rect.height()),
+                );
+            } else if shift && scroll.y != 0.0 {
+                self.state.pan_x_by(-scroll.y);
             } else {
                 if scroll.y != 0.0 {
                     self.state.scroll_by_px(-scroll.y);
@@ -627,16 +687,115 @@ impl PreviewApp {
                     );
                 }
                 None => {
-                    painter.text(
-                        page_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!("Rendering page {}…", page + 1),
-                        egui::FontId::proportional(16.0),
-                        theme::TEXT_WEAK,
-                    );
+                    paint_loading_placeholder(&painter, page_rect, page, ctx);
                 }
             }
             self.paint_ink(&painter, page, page_rect);
+        }
+
+        self.paint_scrollbar_bars(ui, rect, &painter);
+    }
+
+    /// Horizontal scrollbar (when zoomed wider than the viewport) and a thin
+    /// vertical scrollbar at the right edge of the canvas.
+    fn paint_scrollbar_bars(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas_rect: egui::Rect,
+        painter: &egui::Painter,
+    ) {
+        if self.session.is_none() {
+            return;
+        }
+        const BAR_THICKNESS: f32 = 8.0;
+        const BAR_MARGIN: f32 = 6.0;
+        const MIN_HANDLE: f32 = 28.0;
+
+        // Horizontal bar along the bottom edge.
+        let max_pan = self.state.max_pan_x();
+        if max_pan > 0.0 {
+            let track = egui::Rect::from_min_max(
+                egui::pos2(
+                    canvas_rect.min.x + BAR_MARGIN,
+                    canvas_rect.max.y - BAR_MARGIN - BAR_THICKNESS,
+                ),
+                egui::pos2(
+                    canvas_rect.max.x - BAR_MARGIN,
+                    canvas_rect.max.y - BAR_MARGIN,
+                ),
+            );
+            let content_width = self.state.max_page_width_pt() * self.state.zoom();
+            let width = canvas_rect.width() - 2.0 * BAR_MARGIN;
+            let visible = (canvas_rect.width() / content_width.max(f32::EPSILON)).clamp(0.05, 1.0);
+            let handle_width = (width * visible).max(MIN_HANDLE).min(width);
+            let travel = (width - handle_width).max(0.0);
+            let centre = 0.5 + self.state.pan_x() / (2.0 * max_pan);
+            let handle_x = track.min.x + travel * centre.clamp(0.0, 1.0);
+            let handle = egui::Rect::from_min_size(
+                egui::pos2(handle_x, track.min.y),
+                egui::vec2(handle_width, track.height()),
+            );
+            painter.rect_filled(track, egui::CornerRadius::same(4), theme::SCROLLBAR_TRACK);
+            let response = ui.interact(
+                handle,
+                egui::Id::new("h-scrollbar"),
+                egui::Sense::click_and_drag(),
+            );
+            let colour = if response.dragged() || response.hovered() {
+                theme::SCROLLBAR_HANDLE_ACTIVE
+            } else {
+                theme::SCROLLBAR_HANDLE
+            };
+            painter.rect_filled(handle, egui::CornerRadius::same(4), colour);
+            if response.dragged() && travel > 0.0 {
+                let delta = response.drag_delta().x;
+                // Dragging right moves the content left -> negative pan.
+                self.state.pan_x_by(-delta * 2.0 * max_pan / travel * 0.5);
+            }
+        }
+
+        // Thin vertical bar at the right edge.
+        let max_scroll = self.state.max_scroll_pt();
+        if max_scroll > 0.0 {
+            let track = egui::Rect::from_min_max(
+                egui::pos2(
+                    canvas_rect.max.x - BAR_MARGIN - BAR_THICKNESS,
+                    canvas_rect.min.y + BAR_MARGIN,
+                ),
+                egui::pos2(
+                    canvas_rect.max.x - BAR_MARGIN,
+                    canvas_rect.max.y - BAR_MARGIN,
+                ),
+            );
+            let content_height_px = self.state.content_height_pt() * self.state.zoom();
+            let height = canvas_rect.height() - 2.0 * BAR_MARGIN;
+            let visible =
+                (canvas_rect.height() / content_height_px.max(f32::EPSILON)).clamp(0.05, 1.0);
+            let handle_height = (height * visible).max(MIN_HANDLE).min(height);
+            let travel = (height - handle_height).max(0.0);
+            let fraction = self.state.scroll_pt() / max_scroll;
+            let handle_y = track.min.y + travel * fraction.clamp(0.0, 1.0);
+            let handle = egui::Rect::from_min_size(
+                egui::pos2(track.min.x, handle_y),
+                egui::vec2(track.width(), handle_height),
+            );
+            painter.rect_filled(track, egui::CornerRadius::same(4), theme::SCROLLBAR_TRACK);
+            let response = ui.interact(
+                handle,
+                egui::Id::new("v-scrollbar"),
+                egui::Sense::click_and_drag(),
+            );
+            let colour = if response.dragged() || response.hovered() {
+                theme::SCROLLBAR_HANDLE_ACTIVE
+            } else {
+                theme::SCROLLBAR_HANDLE
+            };
+            painter.rect_filled(handle, egui::CornerRadius::same(4), colour);
+            if response.dragged() && travel > 0.0 {
+                let delta = response.drag_delta().y;
+                self.state
+                    .set_scroll_pt(self.state.scroll_pt() + delta * max_scroll / travel);
+            }
         }
     }
 
@@ -843,6 +1002,39 @@ impl eframe::App for PreviewApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_on_exit();
     }
+}
+
+/// Placeholder painted in a page rectangle while its raster is still being
+/// rendered: a soft shimmer band plus a caption.
+fn paint_loading_placeholder(
+    painter: &egui::Painter,
+    page_rect: egui::Rect,
+    page: usize,
+    ctx: &egui::Context,
+) {
+    let time = ctx.input(|i| i.time) as f32;
+    let phase = (time * 0.8).fract();
+    let band_height = page_rect.height() * 0.22;
+    let band_top = page_rect.min.y + (page_rect.height() - band_height) * phase;
+    let band = egui::Rect::from_min_max(
+        egui::pos2(page_rect.min.x, band_top),
+        egui::pos2(page_rect.max.x, band_top + band_height),
+    );
+    let base = theme::PAGE_FILL;
+    let shimmer = egui::Color32::from_rgb(0xF1, 0xF3, 0xF7);
+    painter.rect_filled(page_rect, egui::CornerRadius::ZERO, base);
+    let clipped_band = band.intersect(page_rect);
+    if clipped_band.height() > 0.0 {
+        painter.rect_filled(clipped_band, egui::CornerRadius::ZERO, shimmer);
+    }
+    painter.text(
+        page_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("Rendering page {}…", page + 1),
+        egui::FontId::proportional(15.0),
+        theme::TEXT_WEAK,
+    );
+    ctx.request_repaint_after(std::time::Duration::from_millis(40));
 }
 
 fn toolbar_separator(ui: &mut egui::Ui) {

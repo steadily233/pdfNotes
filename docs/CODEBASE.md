@@ -211,6 +211,12 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Re
   stale per `needs_rerender`, current page first, at most one request in flight) → paint each
   visible page rect (placeholder gray while loading) + its ink via `paint_ink(page, page_rect)`.
   Worker renders one key per request and calls `ctx.request_repaint()`.
+- UX polish: wheel/pinch/ctrl+scroll zoom is anchored at the cursor (`zoom_by_at` with the
+  hovered pointer), Shift+wheel pans horizontally (also wheel `scroll.x`), a horizontal
+  scrollbar (bottom) and a thin vertical one (right) appear while content overflows
+  (`paint_scrollbar_bars`), the toolbar page indicator (`n / m`) and the `G` key open an inline
+  page-jump text field (Enter jumps, Esc cancels), and loading pages show a shimmering
+  placeholder (`paint_loading_placeholder`).
 - Pointer handling in `canvas`: `primary_pressed` inside the canvas → `state.page_at(local)`:
   if on a page, `ink.set_page(page)` + `ink.pointer_down` with `DragMode::Ink`; otherwise
   `DragMode::Pan` (`state.scroll_by_px(-delta.y)`, `state.pan_x_by(delta.x)`). While dragging ink,
@@ -242,7 +248,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 192)
+cargo test --workspace                 # all tests (currently 211)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

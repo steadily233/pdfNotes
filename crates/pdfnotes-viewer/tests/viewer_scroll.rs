@@ -322,3 +322,140 @@ fn manual_zoom_is_not_changed_by_viewport_resizes() {
     assert_close(state.zoom(), 3.0);
     assert!(!state.is_fit_width());
 }
+
+// --- cursor-anchored zoom ---------------------------------------------------
+
+#[test]
+fn zoom_at_keeps_the_content_point_under_the_cursor() {
+    let mut state = three_pages();
+    // Cursor at (300, 100): fit zoom 2.0, scroll 0, page 0 at (0, 0, 400, 600).
+    // The page point under the cursor is ((300-0)/2, (100-0)/2) = (150, 50).
+    state.zoom_at(4.0, 300.0, 100.0);
+
+    assert_close(state.zoom(), 4.0);
+    let (sx, sy) = state.page_to_screen(0, 150.0, 50.0).unwrap();
+    assert_close(sx, 300.0);
+    assert_close(sy, 100.0);
+}
+
+#[test]
+fn zoom_at_anchors_at_the_top_left_corner() {
+    let mut state = three_pages();
+    // Page point (0, 0) is at screen (0, 0) in fit mode. Zooming there must
+    // keep it there: no scroll change, pan_x compensates the wider content.
+    state.zoom_at(4.0, 0.0, 0.0);
+
+    assert_close(state.scroll_pt(), 0.0);
+    // Content 800 px wide, viewport 400 -> pan_x = +200 pushes the page's left
+    // edge to screen x = 0.
+    assert_close(state.pan_x(), 200.0);
+    let (sx, sy) = state.page_to_screen(0, 0.0, 0.0).unwrap();
+    assert_close(sx, 0.0);
+    assert_close(sy, 0.0);
+}
+
+#[test]
+fn zoom_at_through_the_document_keeps_the_page_point_fixed() {
+    let mut state = three_pages();
+    state.goto_page(1); // page 1 starts at 312 pt; scroll = 312.
+    state.zoom_at(4.0, 220.0, 333.0);
+
+    // The cursor was over page 1 at page point ((220-0)/2, (333)/2) = (110, 166.5) in
+    // fit mode before the zoom.
+    let (sx, sy) = state.page_to_screen(1, 110.0, 166.5).unwrap();
+    assert_close(sx, 220.0);
+    assert_close(sy, 333.0);
+}
+
+#[test]
+fn zoom_at_ignores_invalid_factors_and_points() {
+    let mut state = three_pages();
+    let before = state.clone();
+    state.zoom_at(f32::NAN, 10.0, 10.0);
+    state.zoom_at(0.0, 10.0, 10.0);
+    state.zoom_at(-2.0, 10.0, 10.0);
+    state.zoom_at(2.0, f32::NAN, 10.0);
+    assert_eq!(state, before);
+}
+
+#[test]
+fn zoom_by_at_multiplies_the_zoom_at_the_cursor() {
+    let mut state = three_pages();
+    state.zoom_by_at(2.0, 300.0, 100.0);
+    assert_close(state.zoom(), 4.0);
+    let (sx, sy) = state.page_to_screen(0, 150.0, 50.0).unwrap();
+    assert_close(sx, 300.0);
+    assert_close(sy, 100.0);
+}
+
+#[test]
+fn zoom_at_clamps_to_the_zoom_bounds() {
+    let mut state = three_pages();
+    state.zoom_at(100.0, 100.0, 100.0);
+    assert_close(state.zoom(), MAX_ZOOM);
+    state.zoom_at(0.0001, 100.0, 100.0);
+    assert_close(state.zoom(), MIN_ZOOM);
+}
+
+// --- scroll ranges for scrollbars --------------------------------------------
+
+#[test]
+fn max_scroll_and_max_pan_report_the_scrollable_range() {
+    let mut state = three_pages();
+    // Content 924 pt tall, viewport 500 px at zoom 2 -> 250 pt -> 674 pt max.
+    assert_close(state.max_scroll_pt(), 674.0);
+    assert_close(state.max_pan_x(), 0.0);
+
+    state.set_zoom(4.0);
+    assert_close(state.max_pan_x(), 200.0);
+    assert_close(state.max_scroll_pt(), 924.0 - 500.0 / 4.0);
+}
+
+#[test]
+fn max_page_width_reports_the_widest_page() {
+    let state = three_pages();
+    assert_close(state.max_page_width_pt(), 200.0);
+}
+
+#[test]
+fn set_scroll_pt_clamps_and_ignores_non_finite_values() {
+    let mut state = three_pages();
+    state.set_scroll_pt(100.0);
+    assert_close(state.scroll_pt(), 100.0);
+    state.set_scroll_pt(100_000.0);
+    assert_close(state.scroll_pt(), 674.0);
+    state.set_scroll_pt(f32::NAN);
+    assert_close(state.scroll_pt(), 674.0);
+}
+
+#[test]
+fn max_scroll_is_zero_for_short_documents_and_max_pan_zero_when_content_fits() {
+    let small = ViewerState::new(vec![size(100.0, 100.0)]);
+    let mut small = small;
+    small.set_viewport_size(400.0, 500.0);
+    assert_close(small.max_scroll_pt(), 0.0);
+    assert_close(small.max_pan_x(), 0.0);
+}
+
+#[test]
+fn pan_x_to_sets_the_horizontal_offset_clamped() {
+    let mut state = three_pages();
+    state.set_zoom(4.0);
+    state.set_pan_x(120.0);
+    assert_close(state.pan_x(), 120.0);
+    state.set_pan_x(10_000.0);
+    assert_close(state.pan_x(), 200.0);
+    state.set_pan_x(f32::NAN);
+    assert_close(state.pan_x(), 200.0);
+}
+
+// --- page jumps --------------------------------------------------------------
+
+#[test]
+fn goto_page_clamps_the_target_and_reports_out_of_range() {
+    let mut state = three_pages();
+    assert!(!state.goto_page(99));
+    assert_eq!(state.current_page(), 0);
+    assert!(state.goto_page(2));
+    assert_eq!(state.current_page(), 2);
+}

@@ -161,6 +161,42 @@ impl ViewerState {
         self.pan_x
     }
 
+    /// Sets the horizontal pan offset, clamped to the scrollable range
+    /// (non-finite values are ignored).
+    pub fn set_pan_x(&mut self, pan_x: f32) {
+        if pan_x.is_finite() {
+            self.pan_x = pan_x;
+            self.clamp_pan_x();
+        }
+    }
+
+    /// Width of the widest page in PDF points (the width of the scrolling
+    /// column).
+    pub const fn max_page_width_pt(&self) -> f32 {
+        self.max_page_width_pt
+    }
+
+    /// Sets the vertical scroll offset in PDF points, clamped to the
+    /// scrollable range (non-finite values are ignored).
+    pub fn set_scroll_pt(&mut self, scroll_pt: f32) {
+        if scroll_pt.is_finite() {
+            self.scroll_pt = scroll_pt;
+            self.clamp_scroll();
+        }
+    }
+
+    /// Largest valid vertical scroll offset in PDF points (0 when the content
+    /// fits the viewport).
+    pub fn max_scroll_pt(&self) -> f32 {
+        (self.content_height_pt - self.viewport.1 / self.zoom()).max(0.0)
+    }
+
+    /// Largest valid horizontal pan offset in logical pixels (0 when the
+    /// widest page fits the viewport).
+    pub fn max_pan_x(&self) -> f32 {
+        ((self.max_page_width_pt * self.zoom()) - self.viewport.0).max(0.0) / 2.0
+    }
+
     /// Pans horizontally by `delta_px` logical pixels, clamped to the bounds of
     /// the widest page.
     pub fn pan_x_by(&mut self, delta_px: f32) {
@@ -178,6 +214,46 @@ impl ViewerState {
         }
     }
 
+    /// Multiplies the current zoom by `factor`, keeping the content point
+    /// under the viewport-local point `(x, y)` (logical pixels, e.g. the
+    /// cursor) fixed on screen. Non-finite or non-positive factors and
+    /// non-finite points are ignored.
+    pub fn zoom_by_at(&mut self, factor: f32, x: f32, y: f32) {
+        if factor.is_finite() && factor > 0.0 && x.is_finite() && y.is_finite() {
+            self.zoom_at(self.zoom() * factor, x, y);
+        }
+    }
+
+    /// Sets a manual zoom factor (clamped to `MIN_ZOOM..=MAX_ZOOM`) while
+    /// keeping the content point under the viewport-local point `(x, y)`
+    /// (logical pixels, e.g. the cursor) fixed on screen.
+    ///
+    /// Non-finite or non-positive zooms and non-finite points are ignored.
+    pub fn zoom_at(&mut self, zoom: f32, x: f32, y: f32) {
+        if !zoom.is_finite() || zoom <= 0.0 || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let old_zoom = self.zoom();
+        self.mode = ZoomMode::Manual(zoom.clamp(MIN_ZOOM, MAX_ZOOM));
+        let new_zoom = self.zoom();
+        if (new_zoom - old_zoom).abs() <= f32::EPSILON {
+            return;
+        }
+        // Content point (in stack coordinates) under the cursor before the zoom.
+        let column_left_old =
+            self.viewport.0 / 2.0 - self.max_page_width_pt * old_zoom / 2.0 + self.pan_x;
+        let content_x_pt = (x - column_left_old) / old_zoom;
+        let content_y_pt = self.scroll_pt + y / old_zoom;
+
+        // Place that content point back under the cursor at the new zoom.
+        let column_left_new = x - content_x_pt * new_zoom;
+        self.pan_x =
+            column_left_new - self.viewport.0 / 2.0 + self.max_page_width_pt * new_zoom / 2.0;
+        self.scroll_pt = content_y_pt - y / new_zoom;
+        self.clamp_scroll();
+        self.clamp_pan_x();
+    }
+
     /// Zooms in one step (see [`ZOOM_STEP`]).
     pub fn zoom_in(&mut self) {
         self.zoom_by(ZOOM_STEP);
@@ -190,17 +266,13 @@ impl ViewerState {
 
     /// Sets a manual zoom factor, clamped to `MIN_ZOOM..=MAX_ZOOM`.
     /// Non-finite values are ignored. The content point at the viewport centre
-    /// stays at the centre.
+    /// stays at the centre (see [`ViewerState::zoom_at`] to anchor elsewhere).
     pub fn set_zoom(&mut self, zoom: f32) {
         if !zoom.is_finite() {
             return;
         }
-        let old_zoom = self.zoom();
-        self.mode = ZoomMode::Manual(zoom.clamp(MIN_ZOOM, MAX_ZOOM));
-        let new_zoom = self.zoom();
-        self.anchor_centre(old_zoom, new_zoom);
-        self.clamp_scroll();
-        self.clamp_pan_x();
+        let centre = (self.viewport.0 / 2.0, self.viewport.1 / 2.0);
+        self.zoom_at(zoom.max(MIN_ZOOM), centre.0, centre.1);
     }
 
     /// Returns to fit-width mode, re-centres horizontally and keeps the content
@@ -329,12 +401,12 @@ impl ViewerState {
     }
 
     fn clamp_scroll(&mut self) {
-        let max_scroll = (self.content_height_pt - self.viewport.1 / self.zoom()).max(0.0);
+        let max_scroll = self.max_scroll_pt();
         self.scroll_pt = self.scroll_pt.clamp(0.0, max_scroll);
     }
 
     fn clamp_pan_x(&mut self) {
-        let max_pan = ((self.max_page_width_pt * self.zoom()) - self.viewport.0) / 2.0;
-        self.pan_x = self.pan_x.clamp(-max_pan.max(0.0), max_pan.max(0.0));
+        let max_pan = self.max_pan_x();
+        self.pan_x = self.pan_x.clamp(-max_pan, max_pan);
     }
 }

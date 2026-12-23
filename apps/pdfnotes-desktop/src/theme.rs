@@ -27,6 +27,12 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x7B, 0xF6);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xE4, 0xEE, 0xFD);
 /// Selection outline color (matches the accent).
 pub const SELECTION: Color32 = ACCENT;
+/// Scrollbar track (subtle gray bar at the canvas edge).
+pub const SCROLLBAR_TRACK: Color32 = Color32::from_black_alpha(12);
+/// Scrollbar handle.
+pub const SCROLLBAR_HANDLE: Color32 = Color32::from_black_alpha(70);
+/// Scrollbar handle while hovered or dragged.
+pub const SCROLLBAR_HANDLE_ACTIVE: Color32 = Color32::from_black_alpha(120);
 /// Error text color.
 pub const ERROR_TEXT: Color32 = Color32::from_rgb(0xB4, 0x2B, 0x2B);
 /// Error pill background.
