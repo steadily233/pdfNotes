@@ -175,7 +175,11 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
   `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
 - `Tool { Pen, Highlighter, Eraser, Lasso, Shape }`; `Tool::stroke_style(size)`, `Tool::stroke_kind()`
   (`Shape` draws with the pen style/colour at the current size).
-- `shapes`: `ShapeKind::{Rectangle, Ellipse, Line, Arrow}` (`ALL`, `label()`), `shape_points(kind, start, end)`
+- `shapes` + sharp rendering: shape strokes are committed with `Stroke.sharp = true`; the ribbon
+  renderer then draws straight segments with constant width to the corners, clamped miter joins
+  (max 2.5× radius) and butt caps (no Catmull-Rom rounding, no taper) — crisp 90° rectangle
+  corners. `sharp` is persisted in the PDF private payload (`/S 1`) and part of the ink-layer
+  signature. `ShapeKind::{Rectangle, Ellipse, Line, Arrow}` (`ALL`, `label()`), `shape_points(kind, start, end)`
   (drag box defines the shape; rectangle/ellipse are closed polylines, ellipse has 48 segments closed
   with the exact start point, line is `[start, end]`, arrow is shaft + two open barbs at the end;
   drags smaller than `MIN_SHAPE_SIZE_PT` produce nothing). `InkCanvas::shape_kind()/set_shape_kind`,
