@@ -184,8 +184,11 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
   with the exact start point, line is `[start, end]`, arrow is shaft + two open barbs at the end;
   drags smaller than `MIN_SHAPE_SIZE_PT` produce nothing). `InkCanvas::shape_kind()/set_shape_kind`,
   `active_shape() -> Option<(ShapeKind, Vec<InkPoint>)>` for live preview; shape drags commit an
-  ordinary stroke (pen style, pen colour, current size, no pressures) as one undo step, and
-  `cancel`/tool switch aborts them.
+  ordinary stroke with `sharp = true` (pen style, pen colour, current size, no pressures) as one
+  undo step, and `cancel`/tool switch aborts them. Sharp strokes are drawn by the ribbon renderer
+  as straight segments with constant width to the corners, clamped miter joins (max 2.5x radius)
+  and butt caps (no Catmull-Rom rounding, no taper) — crisp 90-degree rectangle corners. `sharp`
+  is persisted in the PDF private payload (`/S 1`) and part of the ink-layer signature.
 `EraserMode { Object (default), Partial }`: `InkCanvas::eraser_mode()/set_eraser_mode`; in
 `Partial` mode the eraser cuts only the part of a stroke under the eraser circle (radius
 `ERASER_RADIUS_PT + width/2`), splitting the stroke into pieces (crossing points and pressures
