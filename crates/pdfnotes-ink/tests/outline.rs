@@ -287,3 +287,31 @@ fn a_self_crossing_stroke_stays_a_valid_simple_ribbon() {
         "{min_x},{min_y},{max_x},{max_y}"
     );
 }
+
+#[test]
+fn a_very_short_stroke_stays_small_and_bounded() {
+    // Regression: a stroke that has just started (two nearly coincident
+    // points, or a tap) must not blow up into a giant disc at the pen tip.
+    let two_close = stroke_outline(&stroke(
+        StrokeKind::Pen,
+        vec![p(100.0, 200.0), p(100.4, 200.0)],
+        Vec::new(),
+        2.2,
+    ));
+    let single = stroke_outline(&stroke(
+        StrokeKind::Pen,
+        vec![p(100.0, 200.0)],
+        Vec::new(),
+        2.2,
+    ));
+
+    for mesh in [&two_close, &single] {
+        assert_valid_mesh(mesh);
+        for vertex in &mesh.vertices {
+            assert!(
+                vertex.distance_to(p(100.0, 200.0)) < 4.0,
+                "short stroke must stay near the pen tip: {vertex:?}"
+            );
+        }
+    }
+}

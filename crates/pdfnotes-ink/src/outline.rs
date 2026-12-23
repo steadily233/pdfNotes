@@ -80,7 +80,7 @@ fn triangulate(shape: StrokeShape) -> Outline {
                 return match (left.first(), right.first()) {
                     (Some(&l), Some(&r)) => disc(
                         InkPoint::new((l.0 + r.0) / 2.0, (l.1 + r.1) / 2.0),
-                        l.0.hypot(r.0 - l.0) / 2.0 + 1e-3,
+                        (r.0 - l.0).hypot(r.1 - l.1) / 2.0 + 1e-3,
                     ),
                     _ => Outline::default(),
                 };

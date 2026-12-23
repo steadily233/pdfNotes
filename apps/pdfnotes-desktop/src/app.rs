@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, Stroke, StrokeId, StrokeSize, Tool,
-    palettes, stroke_outline,
+    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, Stroke, StrokeId, StrokeKind,
+    StrokeSize, Tool, palettes, stroke_outline,
 };
 use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
@@ -32,6 +32,43 @@ const NOTEBOOK_INITIAL_PAGES: usize = 1;
 struct PageTexture {
     key: RenderKey,
     texture: egui::TextureHandle,
+}
+
+/// A cached outline of one committed stroke plus the signature it was built
+/// from. Any edit (new points, move, scale, partial erase, style change)
+/// alters the signature and triggers a rebuild.
+struct CachedOutline {
+    signature: StrokeSignature,
+    outline: Outline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StrokeSignature {
+    points: usize,
+    pressures: usize,
+    first: (f32, f32),
+    last: (f32, f32),
+    width_bits: u32,
+    kind: StrokeKind,
+}
+
+fn stroke_signature(stroke: &Stroke) -> StrokeSignature {
+    let first = stroke
+        .points
+        .first()
+        .map_or((0.0, 0.0), |point| (point.x, point.y));
+    let last = stroke
+        .points
+        .last()
+        .map_or((0.0, 0.0), |point| (point.x, point.y));
+    StrokeSignature {
+        points: stroke.points.len(),
+        pressures: stroke.pressures.len(),
+        first,
+        last,
+        width_bits: stroke.style.width_pt.to_bits(),
+        kind: stroke.style.kind,
+    }
 }
 
 /// Real pointer pressure for this frame, if the platform reported one (e.g.
@@ -252,9 +289,10 @@ pub struct PreviewApp {
     close_requested: bool,
     /// Last title sent to the window manager.
     window_title: String,
-    /// Cached ink outlines per tab, keyed by `(tab id, ink revision)`; rebuilt
-    /// only when the ink changes so every stroke is not re-outlined per frame.
-    outline_cache: HashMap<u64, (u64, HashMap<StrokeId, Outline>)>,
+    /// Cached ink outlines per tab, keyed by stroke id and a cheap geometry
+    /// signature: a stroke is only re-outlined when it actually changed (new
+    /// stroke, moved, scaled, partially erased), never per frame.
+    outline_cache: HashMap<u64, HashMap<StrokeId, CachedOutline>>,
     initial_path: Option<PathBuf>,
 }
 
@@ -628,6 +666,10 @@ impl PreviewApp {
             theme::toggle(ctx);
             return;
         }
+        if command && shift && ctx.input(|i| i.key_pressed(egui::Key::D)) {
+            theme::toggle(ctx);
+            return;
+        }
         if command
             && ctx.input(|i| i.key_pressed(egui::Key::Z))
             && let Some(ink) = self.ink_mut()
@@ -910,6 +952,15 @@ impl PreviewApp {
             }
             if icons::icon_button(
                 ui,
+                Icon::ThemeToggle,
+                theme::current(ctx) == theme::Mode::Dark,
+                true,
+                "Toggle dark mode (Cmd/Ctrl+Shift+D)",
+            ) {
+                theme::toggle(ctx);
+            }
+            if icons::icon_button(
+                ui,
                 Icon::Settings,
                 self.popover == Popover::Settings,
                 true,
@@ -1108,6 +1159,16 @@ impl PreviewApp {
             && let Some(ink) = self.ink_mut()
         {
             ink.set_stabilizer_strength(strength);
+        }
+        ui.add_space(6.0);
+
+        let mut dark = theme::current(ui.ctx()) == theme::Mode::Dark;
+        if ui
+            .checkbox(&mut dark, "Dark mode")
+            .on_hover_text("Toggle between light and dark chrome (Cmd/Ctrl+Shift+D)")
+            .changed()
+        {
+            theme::toggle(ui.ctx());
         }
         ui.add_space(6.0);
 
@@ -1761,34 +1822,6 @@ impl PreviewApp {
         page_rect: egui::Rect,
     ) {
         let p = theme::c(painter.ctx());
-
-        // (Re)build the outline cache only when the ink changed since the last
-        // frame; committed strokes are immutable between revisions. The borrow
-        // of `ink` is scoped so the cache (a different field) can be mutated.
-        {
-            let Some(tab) = self.tab(tab_id) else {
-                return;
-            };
-            let ink = tab.session.ink();
-            let revision = ink.revision();
-            let stale = self
-                .outline_cache
-                .get(&tab_id)
-                .is_none_or(|(cached, _)| *cached != revision);
-            if stale {
-                let strokes: Vec<Stroke> = ink.strokes().to_vec();
-                let outlines = strokes
-                    .iter()
-                    .map(|stroke| (stroke.id, stroke_outline(stroke)))
-                    .collect();
-                self.outline_cache.insert(tab_id, (revision, outlines));
-            }
-        }
-
-        let Some(tab) = self.tab(tab_id) else {
-            return;
-        };
-        let ink = tab.session.ink();
         let zoom = self.panes[pane_index].state.zoom();
         let to_screen = |point: &InkPoint| -> egui::Pos2 {
             egui::pos2(
@@ -1797,19 +1830,61 @@ impl PreviewApp {
             )
         };
 
-        for stroke in ink.strokes_on_page(page) {
-            if let Some(outline) = self.outline_cache[&tab_id].1.get(&stroke.id) {
-                paint_stroke(painter, outline, stroke.style.color, &to_screen);
+        // Update only the cached outlines of strokes that changed (or are new)
+        // and merge all strokes of this page into one mesh for painting.
+        let mut mesh = egui::Mesh::default();
+        {
+            let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+                return;
+            };
+            let ink = tab.session.ink();
+            let cache = self.outline_cache.entry(tab_id).or_default();
+            for stroke in ink.strokes_on_page(page) {
+                let signature = stroke_signature(stroke);
+                let entry = cache.entry(stroke.id).or_insert_with(|| CachedOutline {
+                    signature,
+                    outline: stroke_outline(stroke),
+                });
+                if entry.signature != signature {
+                    entry.signature = signature;
+                    entry.outline = stroke_outline(stroke);
+                }
+                append_outline(&mut mesh, &entry.outline, stroke.style.color, &to_screen);
             }
         }
 
+        // Drop cache entries of strokes that no longer exist on any page.
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
+            let ink = tab.session.ink();
+            if let Some(cache) = self.outline_cache.get_mut(&tab_id) {
+                let count = ink.strokes().len();
+                if cache.len() > count {
+                    let ids: std::collections::HashSet<StrokeId> =
+                        ink.strokes().iter().map(|stroke| stroke.id).collect();
+                    cache.retain(|id, _| ids.contains(id));
+                }
+            }
+        }
+
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let ink = tab.session.ink();
+
         if page != ink.page() {
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
             return;
         }
 
         if let Some(active) = ink.active_stroke() {
             let outline = stroke_outline(active);
-            paint_stroke(painter, &outline, active.style.color, &to_screen);
+            append_outline(&mut mesh, &outline, active.style.color, &to_screen);
+        }
+
+        if !mesh.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
         }
 
         if !ink.selection().is_empty() {
@@ -1989,8 +2064,9 @@ fn toolbar_separator(ui: &mut egui::Ui) {
 
 /// Paints a stroke as a filled variable-width ribbon (round caps, pressure
 /// modulated width) built from [`stroke_outline`].
-fn paint_stroke(
-    painter: &egui::Painter,
+/// Appends one outline to `mesh`, mapping page points to screen coordinates.
+fn append_outline(
+    mesh: &mut egui::Mesh,
     outline: &Outline,
     color: pdfnotes_ink::Rgba8,
     to_screen: &impl Fn(&InkPoint) -> egui::Pos2,
@@ -1999,14 +2075,13 @@ fn paint_stroke(
         return;
     }
     let color = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a);
-    let mut mesh = egui::Mesh::default();
+    let base = mesh.vertices.len() as u32;
     for vertex in &outline.vertices {
         mesh.colored_vertex(to_screen(vertex), color);
     }
     for [a, b, c] in &outline.triangles {
-        mesh.add_triangle(*a, *b, *c);
+        mesh.add_triangle(base + *a, base + *b, base + *c);
     }
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn is_pdf(path: &Path) -> bool {

@@ -439,7 +439,9 @@ impl InkCanvas {
                     .unwrap_or(StrokeStyle::PEN);
                 style.color = self.color_for(style.kind);
                 let id = self.allocate_id();
-                self.gesture_snapshot = Some(self.strokes.clone());
+                // No snapshot at pointer-down: the undo snapshot for a new
+                // stroke is simply the stroke list before the commit, taken
+                // once in `pointer_up` (avoids cloning all strokes twice).
                 self.stabilizer.reset();
                 let start = self.stabilizer.push(clamped);
                 self.interaction = Interaction::Drawing {
@@ -584,7 +586,8 @@ impl InkCanvas {
                 has_real_pressure,
                 last_pressure,
             } => {
-                self.record_undo();
+                let snapshot = self.strokes.clone();
+                self.push_undo(snapshot);
                 // End the stroke at the actual pen position, not at the lagging
                 // stabilized position.
                 if let Some(last) = stroke.points.last().copied()
