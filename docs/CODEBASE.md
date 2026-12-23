@@ -75,7 +75,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 63)
+cargo test --workspace                 # all tests (currently 58)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf
