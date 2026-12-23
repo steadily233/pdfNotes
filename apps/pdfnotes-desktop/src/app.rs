@@ -721,9 +721,10 @@ impl PreviewApp {
 
     // --- overlay UI ----------------------------------------------------------
 
-    /// Floating UI layered over the canvas: toolbar, tab strip, popovers,
-    /// status and error pills.
-    fn overlay(&mut self, ctx: &egui::Context) {
+    /// Floating UI layered over the canvas: toolbar, popovers, status and
+    /// error pills. `canvas_top` is the top edge of the canvas area (below the
+    /// docked tab bar, or 0 when no document is open).
+    fn overlay(&mut self, ctx: &egui::Context, canvas_top: f32) {
         const STATUS_TTL_SECS: f64 = 1.5;
         if let Some((message, shown_at)) = self.status.clone() {
             if self.now_secs - shown_at < STATUS_TTL_SECS {
@@ -746,7 +747,7 @@ impl PreviewApp {
             }
         }
 
-        let below_top = if self.tabs.is_empty() { 76.0 } else { 122.0 };
+        let below_top = canvas_top + 76.0;
 
         if let Some(error) = self.error.clone() {
             egui::Area::new(egui::Id::new("error"))
@@ -764,24 +765,13 @@ impl PreviewApp {
         }
 
         egui::Area::new(egui::Id::new("toolbar"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, canvas_top + 14.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme::toolbar_frame().show(ui, |ui| {
                     self.floating_toolbar(ctx, ui);
                 });
             });
-
-        if !self.tabs.is_empty() {
-            egui::Area::new(egui::Id::new("tab-strip"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    theme::tab_strip_frame().show(ui, |ui| {
-                        self.tab_strip(ui);
-                    });
-                });
-        }
 
         if self.popover != Popover::None {
             egui::Area::new(egui::Id::new("popover"))
@@ -976,9 +966,10 @@ impl PreviewApp {
         });
     }
 
-    /// Floating tab strip: one pill per open document, a close "×" per tab and
-    /// the split-screen toggle.
-    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+    /// Docked tab bar at the very top of the window: one tab per open document
+    /// (active tab white with accent title, `×` closes, Cmd/Ctrl+W) and the
+    /// split-screen toggle pinned to the right end.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
         let focused_tab = self.panes[self.focused_pane].tab;
         let other_tab = if self.split {
@@ -991,21 +982,33 @@ impl PreviewApp {
         let mut toggle_split = false;
 
         ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
             for tab in &self.tabs {
                 let is_focused = focused_tab == Some(tab.id);
                 let is_other = other_tab == Some(tab.id);
                 let fill = if is_focused {
-                    theme::ACCENT_SOFT
+                    theme::TOOLBAR_FILL
                 } else if is_other {
                     theme::TAB_SECONDARY_FILL
                 } else {
                     egui::Color32::TRANSPARENT
                 };
-                let title = truncate_title(&tab.title, 22);
+                let border = if is_focused {
+                    theme::TOOLBAR_BORDER
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                let title = truncate_title(&tab.title, 24);
                 egui::Frame::NONE
                     .fill(fill)
-                    .corner_radius(egui::CornerRadius::same(9))
-                    .inner_margin(egui::Margin::symmetric(9, 4))
+                    .stroke(egui::Stroke::new(1.0, border))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 9,
+                        ne: 9,
+                        sw: 4,
+                        se: 4,
+                    })
+                    .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
                         let label = ui
@@ -1036,17 +1039,25 @@ impl PreviewApp {
                         }
                     });
             }
-            ui.add_space(2.0);
-            if icons::icon_button(
-                ui,
-                Icon::SplitView,
-                self.split,
-                self.split || !self.tabs.is_empty(),
-                "Split screen: two panes side by side (different or same document)",
-            ) {
-                toggle_split = true;
-            }
+            // Split-screen toggle pinned to the right end of the bar.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::icon_button(
+                    ui,
+                    Icon::SplitView,
+                    self.split,
+                    self.split || !self.tabs.is_empty(),
+                    "Split screen: two panes side by side (different or same document)",
+                ) {
+                    toggle_split = true;
+                }
+            });
         });
+        // Hairline separating the tab bar from the canvas below it.
+        ui.painter().hline(
+            ui.clip_rect().x_range(),
+            ui.clip_rect().bottom() - 0.5,
+            egui::Stroke::new(1.0, theme::TOOLBAR_BORDER),
+        );
 
         if toggle_split {
             self.toggle_split();
@@ -1793,6 +1804,23 @@ impl eframe::App for PreviewApp {
             self.error = None;
         }
 
+        // Docked tab bar at the very top of the window; the canvas (and the
+        // floating toolbar) live below it.
+        let mut canvas_top = 0.0;
+        if !self.tabs.is_empty() {
+            let response = egui::TopBottomPanel::top("tab-bar")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::TAB_BAR_FILL)
+                        .inner_margin(egui::Margin::symmetric(10, 5)),
+                )
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    self.tab_bar(ui);
+                });
+            canvas_top = response.response.rect.bottom();
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -1821,7 +1849,7 @@ impl eframe::App for PreviewApp {
             self.close_requested = true;
         }
 
-        self.overlay(ctx);
+        self.overlay(ctx, canvas_top);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

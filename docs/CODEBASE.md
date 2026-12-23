@@ -225,10 +225,12 @@ one undo step per erase gesture).
   rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
   vector icons (`icons::icon_button`): Open, NewNotebook, Pen/Marker/Eraser/Lasso, S/M/L dots,
   colour swatches (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage,
-  Settings, plus the page indicator (`n / m`, click or `G` to jump). Below it a floating **tab strip**
-  (`theme::tab_strip_frame`): one pill per open document (title + `×`, focused tab accent-soft,
-  tab of the other split pane highlighted) and the **split-screen** toggle (two columns).
-  Popovers (`Popover { None, Settings, AddPage, NewNotebook }`, `theme::popup_frame` below the tab
+  Settings, plus the page indicator (`n / m`, click or `G` to jump). Above the canvas, docked to the
+  very top of the window, is the **tab bar** (`egui::TopBottomPanel::top("tab-bar")`,
+  `theme::TAB_BAR_FILL`, bottom hairline, shown while at least one tab is open): one tab chip per
+  open document (white with accent title when focused, `TAB_SECONDARY_FILL` when shown in the other
+  split pane, `×` closes / Cmd/Ctrl+W) and the **split-screen** toggle pinned to the right end. The
+  floating toolbar and popovers are offset below the tab bar (`canvas_top`). Popovers (`Popover { None, Settings, AddPage, NewNotebook }`, `theme::popup_frame` below the tab
   strip): **Settings** = Stabiliser slider + "Split eraser" checkbox; **AddPage** = "Blank page" /
   "Grid page" (`Session::insert_page_after`); **NewNotebook** = "Blank notebook" / "Grid notebook"
   → save dialog → `Session::create_notebook_at` → opens in a tab. Popovers close on canvas press,

@@ -55,7 +55,16 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
-### Latest change: save fallback + split-screen rework
+### Latest change: docked tab bar
+
+- Tabs now live in a proper **docked tab bar at the very top of the window**
+  (`egui::TopBottomPanel::top("tab-bar")`): tab chips (focused = white with accent title, other split
+  pane tab = soft grey, `×` to close, Cmd/Ctrl+W) and the split toggle on the right end; a hairline
+  separates it from the canvas. The floating toolbar (and popovers/error pill) float below the tab
+  bar via `canvas_top`. Removed the old floating pill strip under the toolbar
+  (`theme::tab_strip_frame`).
+
+### Previous change: save fallback + split-screen rework
 
 - **`Autosave failed: … Operation not permitted`**: caused by saving into macOS TCC-protected
   folders (`~/Downloads`, `~/Desktop`, `~/Documents`): the save/open dialog grants the target file

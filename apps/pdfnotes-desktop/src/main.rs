@@ -2,8 +2,9 @@
 //!
 //! Usage: `pdfnotes-desktop [file.pdf]`
 //!
-//! Every opened PDF or newly created notebook lives in a tab (tab strip under
-//! the toolbar; close with × or Cmd/Ctrl+W). The split-screen button shows two
+//! Every opened PDF or newly created notebook lives in a tab in the docked tab
+//! bar at the very top of the window (the toolbar floats below it; close tabs
+//! with × or Cmd/Ctrl+W). The split-screen button shows two
 //! documents side by side; each pane has its own scroll/zoom camera, and
 //! clicking a pane focuses it for the toolbar and shortcuts. The notebook
 //! button creates a new blank or squared (5 mm grid) A4 PDF via a save dialog.

@@ -35,6 +35,8 @@ pub const SCROLLBAR_HANDLE: Color32 = Color32::from_black_alpha(70);
 pub const SCROLLBAR_HANDLE_ACTIVE: Color32 = Color32::from_black_alpha(120);
 /// Subtle accent frame around the focused pane while split.
 pub const FOCUS_BORDER: Color32 = Color32::from_rgba_premultiplied(0x1C, 0x49, 0x90, 150);
+/// Background of the docked tab bar at the top of the window.
+pub const TAB_BAR_FILL: Color32 = Color32::from_rgb(0xF1, 0xF2, 0xF5);
 /// Background of a tab that is shown in the non-focused split pane.
 pub const TAB_SECONDARY_FILL: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF4);
 /// Error text color.
@@ -70,16 +72,6 @@ pub fn toolbar_frame() -> egui::Frame {
         .corner_radius(CornerRadius::same(18))
         .shadow(floating_shadow())
         .inner_margin(Margin::symmetric(10, 6))
-}
-
-/// Frame of the floating tab strip (below the toolbar).
-pub fn tab_strip_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(TOOLBAR_FILL)
-        .stroke(Stroke::new(1.0, TOOLBAR_BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .shadow(floating_shadow())
-        .inner_margin(Margin::symmetric(8, 5))
 }
 
 /// Frame of a floating popover (settings, add-page menu).
