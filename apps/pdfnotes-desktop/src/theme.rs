@@ -18,6 +18,45 @@ pub enum Mode {
     Dark,
 }
 
+/// True while the dark theme is active.
+pub fn is_dark(ctx: &egui::Context) -> bool {
+    current(ctx) == Mode::Dark
+}
+
+/// How document pages are displayed.
+///
+/// In dark mode the page raster is inverted (black paper, light text) and the
+/// background behind the page is the dark canvas colour, so pages blend into
+/// the app instead of glowing white.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLook {
+    /// Background fill drawn behind the page (and used for transparent
+    /// pixels of the page texture).
+    pub background: Color32,
+    /// Whether page pixels should be inverted (dark paper).
+    pub invert: bool,
+    /// Tint applied when painting the page texture (`WHITE` = none).
+    pub tint: Color32,
+}
+
+/// The page appearance for the current theme.
+pub fn page_look(ctx: &egui::Context) -> PageLook {
+    let palette = c(ctx);
+    if is_dark(ctx) {
+        PageLook {
+            background: Color32::from_rgb(0x12, 0x13, 0x15),
+            invert: true,
+            tint: Color32::WHITE,
+        }
+    } else {
+        PageLook {
+            background: palette.page_fill,
+            invert: false,
+            tint: Color32::WHITE,
+        }
+    }
+}
+
 /// Currently selected theme mode.
 pub fn current(ctx: &egui::Context) -> Mode {
     ctx.data(|data| data.get_temp::<Mode>(mode_key()).unwrap_or_default())
@@ -201,4 +240,35 @@ pub fn apply(ctx: &egui::Context) {
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(4.0, 4.0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_mode_is_the_default() {
+        let ctx = egui::Context::default();
+        assert_eq!(current(&ctx), Mode::Dark);
+        assert!(is_dark(&ctx));
+        let look = page_look(&ctx);
+        assert!(look.invert, "dark mode inverts pages");
+        assert!(look.background.r() < 40, "dark page background");
+    }
+
+    #[test]
+    fn light_mode_keeps_white_pages() {
+        let ctx = egui::Context::default();
+        set(&ctx, Mode::Light);
+        let look = page_look(&ctx);
+        assert!(!look.invert);
+        assert_eq!(look.background, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        set(&ctx, Mode::Dark);
+        assert!(is_dark(&ctx));
+    }
+
+    #[test]
+    fn default_mode_is_dark() {
+        assert_eq!(Mode::default(), Mode::Dark);
+    }
 }

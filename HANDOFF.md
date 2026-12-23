@@ -55,6 +55,17 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: dark mode renders dark pages
+
+- **Dark pages**: in dark mode the PDF page raster is inverted to black paper with light text
+  (`page_color_image` in the app; `theme::page_look` gives the dark page background `#121315`, also
+  used for the loading placeholder). Page textures report `dark` and re-render when the theme flips.
+- **Ink colour**: neutral (grey-scale) ink is inverted for display in dark mode
+  (`ink_layer::dark_ink_color`: black pen -> white; alpha kept); coloured strokes stay unchanged.
+  Applied to committed strokes (re-rasterized ink layers track `is_dark()`) and the live
+  stroke/shape preview. The stored/PDF ink colour is never changed — only the screen rendering.
+- Tests: 304 total (dark_ink_color, theme defaults/page_look).
+
 ### Latest change: split-screen page rendering fix
 
 - Two panes showing the same tab no longer fight over textures: `request_renders` no longer evicts
@@ -128,7 +139,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - **App**: autosave is skipped while a drag gesture is active (never blocks mid-stroke/mid-erase).
 - Tests: 277 total.
 
-### Latest change: eraser thickness fix + workspace memory
+### Previous change: eraser thickness fix + workspace memory
 
 - **Eraser made strokes thicker**: partial erasing called `split_polyline`, which fabricated
   `pressures = [1.0, ...]` for strokes that had no stored pressures (plain pen strokes simulate

@@ -351,12 +351,13 @@ impl ViewerState {
     /// too: when zoomed in and panned sideways a page can be off-screen to the
     /// left or right and needs no rendering.
     fn page_intersects_viewport(&self, page: usize) -> bool {
-        self.page_rect(page).is_some_and(|(left, top, width, height)| {
-            top + height > 0.0
-                && top < self.viewport.1
-                && left + width > 0.0
-                && left < self.viewport.0
-        })
+        self.page_rect(page)
+            .is_some_and(|(left, top, width, height)| {
+                top + height > 0.0
+                    && top < self.viewport.1
+                    && left + width > 0.0
+                    && left < self.viewport.0
+            })
     }
 
     /// Rectangle of a page in viewport-local logical pixels as

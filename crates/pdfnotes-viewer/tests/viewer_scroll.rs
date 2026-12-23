@@ -478,7 +478,11 @@ fn horizontally_panned_away_pages_are_not_visible() {
     // So instead scroll so page 0 is above the viewport and page 1 visible: page 0 spans y 0..100 (200px at zoom 2),
     // page 1 starts at 112pt -> y = 224px. Scroll 250px (125pt): page 0 at -250..-50 (above), page 1 at -26..plenty.
     state.set_scroll_pt(125.0);
-    assert_eq!(state.visible_pages(), vec![1], "page 0 is scrolled off the top");
+    assert_eq!(
+        state.visible_pages(),
+        vec![1],
+        "page 0 is scrolled off the top"
+    );
 }
 
 #[test]

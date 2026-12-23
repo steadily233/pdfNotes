@@ -268,8 +268,13 @@ one undo step per erase gesture).
   (half-filled circle, accent-filled while dark mode is active), plus the page indicator
   (`n / m`, click or `G` to jump). The size presets are disabled while the eraser/lasso/shape
   tool is active (only pen and highlighter sizes matter). The app has a **dark mode**
-  (`theme::Mode::{Light, Dark}`, stored in egui context data): the toolbar ThemeToggle button, a
-  "Dark mode" checkbox in the Settings popover and `Cmd/Ctrl+Shift+D` all toggle it. Chrome (canvas, toolbar, tab bar, popovers,
+  (`theme::Mode::{Light, Dark}`, stored in egui context data; **Dark is the default**): the toolbar
+  ThemeToggle button, a "Dark mode" checkbox in the Settings popover and `Cmd/Ctrl+Shift+D` all
+  toggle it. `theme::page_look(ctx)` gives the page appearance: in dark mode pages are **inverted**
+  (black paper #121315 with light text, transparent pixels take the dark page background) and
+  near-neutral (grey-scale, channel spread <= 36) ink is inverted to light via
+  `ink_layer::dark_ink_color` (black pen -> white; coloured strokes stay unchanged); page textures
+  and ink layers are re-rendered when the theme changes. Chrome (canvas, toolbar, tab bar, popovers,
   scrollbars, focus frame) switches between light and dark; the page *paper* stays white (it is the
   rasterized document). All colours live in `theme::c(ctx) -> Palette`; shadows/frames take `ctx`
   (`theme::page_shadow(ctx)`, `theme::toolbar_frame(ctx)`, …). Above the canvas, docked to the

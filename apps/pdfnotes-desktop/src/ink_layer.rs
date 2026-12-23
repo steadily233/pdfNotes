@@ -163,6 +163,28 @@ pub struct InkLayer {
     texture: egui::TextureHandle,
     drawn: HashMap<StrokeId, DrawnStroke>,
     resources: Resources,
+    /// Dark-mode rendering: near-black ink is drawn light so handwriting stays
+    /// readable on the inverted dark page.
+    dark: bool,
+}
+
+/// Converts an ink colour for dark mode: **achromatic** (black / grey)
+/// strokes are inverted to light (so handwriting stays readable on the
+/// inverted dark page); coloured strokes are kept as they are.
+pub fn dark_ink_color(color: pdfnotes_ink::Rgba8) -> pdfnotes_ink::Rgba8 {
+    if !is_neutral(color) {
+        return color;
+    }
+    pdfnotes_ink::Rgba8::new(255 - color.r, 255 - color.g, 255 - color.b, color.a)
+}
+
+/// Whether a colour is a neutral (grey-scale) colour: its channels are close
+/// to each other. Black pen ink is neutral, red/green/blue/purple are not.
+fn is_neutral(color: pdfnotes_ink::Rgba8) -> bool {
+    const NEUTRAL_SPREAD: u8 = 36;
+    let max = color.r.max(color.g).max(color.b);
+    let min = color.r.min(color.g).min(color.b);
+    max - min <= NEUTRAL_SPREAD
 }
 
 impl InkLayer {
@@ -174,6 +196,7 @@ impl InkLayer {
         page_size: PageSize,
         desired_scale: f32,
         all_strokes: &[Stroke],
+        dark: bool,
     ) -> Self {
         let (scale, size_px) = fit_scale(page_size, desired_scale);
         let mut resources = Resources::default();
@@ -186,6 +209,7 @@ impl InkLayer {
             Affine::scale(f64::from(scale)),
             &page_strokes,
             &mut resources,
+            dark,
         );
         let image = egui::ColorImage::from_rgba_premultiplied(size_px, pixmap.data_as_u8_slice());
         let texture = ctx.load_texture("ink-layer", image, egui::TextureOptions::LINEAR);
@@ -211,7 +235,13 @@ impl InkLayer {
             texture,
             drawn,
             resources,
+            dark,
         }
+    }
+
+    /// Whether this layer was rendered for dark mode.
+    pub fn is_dark(&self) -> bool {
+        self.dark
     }
 
     /// Texture pixels per page point.
@@ -310,6 +340,7 @@ impl InkLayer {
                 Affine::scale(f64::from(self.scale)),
                 &page_strokes,
                 &mut self.resources,
+                self.dark,
             );
             let image =
                 egui::ColorImage::from_rgba_premultiplied(self.size_px, pixmap.data_as_u8_slice());
@@ -335,6 +366,7 @@ impl InkLayer {
                 transform,
                 &page_strokes,
                 &mut self.resources,
+                self.dark,
             );
             let image = egui::ColorImage::from_rgba_premultiplied(
                 [width, height],
@@ -355,6 +387,7 @@ fn render_pixmap(
     transform: Affine,
     strokes: &[&Stroke],
     resources: &mut Resources,
+    dark: bool,
 ) -> Pixmap {
     let width = size_px[0].clamp(1, u16::MAX as usize) as u16;
     let height = size_px[1].clamp(1, u16::MAX as usize) as u16;
@@ -366,7 +399,11 @@ fn render_pixmap(
         if polygon.len() < 3 {
             continue;
         }
-        let color = stroke.style.color;
+        let color = if dark {
+            dark_ink_color(stroke.style.color)
+        } else {
+            stroke.style.color
+        };
         render_ctx.set_paint(Color::from_rgba8(color.r, color.g, color.b, color.a));
         render_ctx.fill_path(&polygon_path(&polygon));
     }
@@ -443,7 +480,7 @@ mod tests {
     fn layer_creates_and_updates_its_texture_incrementally() {
         let ctx = egui::Context::default();
         let mut strokes = vec![stroke(1, 20.0, 30.0)];
-        let mut layer = InkLayer::new(&ctx, 0, page(), 2.0, &strokes);
+        let mut layer = InkLayer::new(&ctx, 0, page(), 2.0, &strokes, false);
         let size = layer.texture.size();
         assert_eq!(layer.texture.size(), size);
 
@@ -467,5 +504,42 @@ mod tests {
         strokes.clear();
         layer.sync(&strokes);
         assert_eq!(layer.texture.size(), size);
+    }
+}
+
+#[cfg(test)]
+mod dark_tests {
+    use super::*;
+
+    fn c(r: u8, g: u8, b: u8) -> pdfnotes_ink::Rgba8 {
+        pdfnotes_ink::Rgba8::new(r, g, b, 255)
+    }
+
+    #[test]
+    fn black_ink_becomes_white_in_dark_mode() {
+        assert_eq!(dark_ink_color(c(26, 26, 26)), c(229, 229, 229));
+        assert_eq!(dark_ink_color(c(0, 0, 0)), c(255, 255, 255));
+    }
+
+    #[test]
+    fn light_and_bright_colours_stay_unchanged() {
+        // Yellow highlighter, red and green pen colours are bright enough.
+        assert_eq!(dark_ink_color(c(255, 224, 77)), c(255, 224, 77));
+        assert_eq!(dark_ink_color(c(206, 46, 46)), c(206, 46, 46));
+        assert_eq!(dark_ink_color(c(38, 150, 74)), c(38, 150, 74));
+        // Alpha is preserved when inverting.
+        let inverted = dark_ink_color(pdfnotes_ink::Rgba8::new(20, 20, 20, 120));
+        assert_eq!(
+            (inverted.r, inverted.g, inverted.b, inverted.a),
+            (235, 235, 235, 120)
+        );
+    }
+
+    #[test]
+    fn grey_tones_are_inverted() {
+        assert_eq!(dark_ink_color(c(128, 128, 128)), c(127, 127, 127));
+        assert_eq!(dark_ink_color(c(60, 60, 60)), c(195, 195, 195));
+        // Dark grey with a tiny tint is still neutral.
+        assert_eq!(dark_ink_color(c(40, 44, 42)), c(215, 211, 213));
     }
 }

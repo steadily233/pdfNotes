@@ -22,7 +22,7 @@ use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
 use crate::icons::{self, Icon};
-use crate::ink_layer::InkLayer;
+use crate::ink_layer::{InkLayer, dark_ink_color};
 use crate::prefs::{self, WorkspacePrefs};
 use crate::theme;
 use crate::worker::RenderWorker;
@@ -34,6 +34,8 @@ const NOTEBOOK_INITIAL_PAGES: usize = 1;
 struct PageTexture {
     key: RenderKey,
     texture: egui::TextureHandle,
+    /// Rendered for dark mode (inverted page).
+    dark: bool,
 }
 
 /// Real pointer pressure for this frame, if the platform reported one (e.g.
@@ -148,9 +150,12 @@ impl DocumentTab {
             self.pending = None;
             match done.result {
                 Ok(page) => {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [page.width() as usize, page.height() as usize],
+                    let dark = theme::is_dark(ctx);
+                    let image = page_color_image(
+                        page.width() as usize,
+                        page.height() as usize,
                         page.rgba(),
+                        dark,
                     );
                     let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
                     self.textures.insert(
@@ -158,6 +163,7 @@ impl DocumentTab {
                         PageTexture {
                             key: done.key,
                             texture,
+                            dark,
                         },
                     );
                     self.failed = None;
@@ -190,12 +196,12 @@ impl DocumentTab {
         let spec = render_spec_for(zoom, ctx.pixels_per_point());
         let mut candidates = visible.to_vec();
         candidates.sort_by_key(|page| (*page != current_page, page.abs_diff(current_page)));
+        let dark = theme::is_dark(ctx);
         for page in candidates {
             let wanted = RenderKey { page, spec };
-            let up_to_date = self
-                .textures
-                .get(&page)
-                .is_some_and(|cached| !needs_rerender(Some(cached.key), wanted));
+            let up_to_date = self.textures.get(&page).is_some_and(|cached| {
+                !needs_rerender(Some(cached.key), wanted) && cached.dark == dark
+            });
             if up_to_date || self.failed == Some(wanted) {
                 continue;
             }
@@ -1598,6 +1604,7 @@ impl PreviewApp {
         // painting (scale changes only once zooming settled; ink edits update
         // incrementally inside the layer).
         let desired_layer_scale = zoom * ctx.pixels_per_point();
+        let dark = theme::is_dark(ctx);
         for &page in &visible {
             let Some(page_size) = self.panes[pane_index].state.page_size(page) else {
                 continue;
@@ -1609,6 +1616,7 @@ impl PreviewApp {
                 page_size,
                 desired_layer_scale,
                 zoom_stable,
+                dark,
             );
         }
 
@@ -1618,8 +1626,9 @@ impl PreviewApp {
             };
             let page_rect =
                 egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(width, height));
+            let look = theme::page_look(ctx);
             painter.add(theme::page_shadow(ctx).as_shape(page_rect, egui::CornerRadius::ZERO));
-            painter.rect_filled(page_rect, egui::CornerRadius::ZERO, p.page_fill);
+            painter.rect_filled(page_rect, egui::CornerRadius::ZERO, look.background);
             let texture = self
                 .tab(tab_id)
                 .and_then(|tab| tab.textures.get(&page))
@@ -2022,6 +2031,7 @@ impl PreviewApp {
     /// differs clearly from the layer's scale it is rebuilt once zooming has
     /// settled (an extreme mismatch rebuilds immediately so the ink does not
     /// stay blurry). Ink edits are applied incrementally by `InkLayer::sync`.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_ink_layer(
         &mut self,
         ctx: &egui::Context,
@@ -2030,6 +2040,7 @@ impl PreviewApp {
         page_size: PageSize,
         desired_scale: f32,
         zoom_stable: bool,
+        dark: bool,
     ) {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
@@ -2042,13 +2053,16 @@ impl PreviewApp {
                 let current = layer.scale();
                 let extreme = desired_scale > current * 3.0 || desired_scale < current / 3.0;
                 let mismatch = desired_scale > current * 1.25 || desired_scale < current * 0.6;
-                layer.page_size() != page_size || extreme || (mismatch && zoom_stable)
+                layer.is_dark() != dark
+                    || layer.page_size() != page_size
+                    || extreme
+                    || (mismatch && zoom_stable)
             }
         };
         if recreate {
             self.ink_layers.insert(
                 key,
-                InkLayer::new(ctx, page, page_size, desired_scale, strokes),
+                InkLayer::new(ctx, page, page_size, desired_scale, strokes, dark),
             );
         } else if let Some(layer) = self.ink_layers.get_mut(&key) {
             layer.sync(strokes);
@@ -2082,10 +2096,23 @@ impl PreviewApp {
             return;
         }
 
+        let dark_mode = theme::is_dark(painter.ctx());
+        let preview_color = |color: pdfnotes_ink::Rgba8| -> pdfnotes_ink::Rgba8 {
+            if dark_mode {
+                dark_ink_color(color)
+            } else {
+                color
+            }
+        };
         if let Some(active) = ink.active_stroke() {
             let outline = stroke_outline(active);
             let mut mesh = egui::Mesh::default();
-            append_outline(&mut mesh, &outline, active.style.color, &to_screen);
+            append_outline(
+                &mut mesh,
+                &outline,
+                preview_color(active.style.color),
+                &to_screen,
+            );
             if !mesh.is_empty() {
                 painter.add(egui::Shape::mesh(mesh));
             }
@@ -2107,7 +2134,12 @@ impl PreviewApp {
             };
             let outline = stroke_outline(&preview);
             let mut mesh = egui::Mesh::default();
-            append_outline(&mut mesh, &outline, preview.style.color, &to_screen);
+            append_outline(
+                &mut mesh,
+                &outline,
+                preview_color(preview.style.color),
+                &to_screen,
+            );
             if !mesh.is_empty() {
                 painter.add(egui::Shape::mesh(mesh));
             }
@@ -2281,8 +2313,13 @@ fn paint_loading_placeholder(
         egui::pos2(page_rect.min.x, band_top),
         egui::pos2(page_rect.max.x, band_top + band_height),
     );
-    let base = theme::c(ctx).page_fill;
-    let shimmer = theme::c(ctx).loading_shimmer;
+    let look = theme::page_look(ctx);
+    let base = look.background;
+    let shimmer = if look.invert {
+        egui::Color32::from_rgb(0x1E, 0x20, 0x24)
+    } else {
+        theme::c(ctx).loading_shimmer
+    };
     painter.rect_filled(page_rect, egui::CornerRadius::ZERO, base);
     let clipped_band = band.intersect(page_rect);
     if clipped_band.height() > 0.0 {
@@ -2312,6 +2349,29 @@ fn toolbar_separator(ui: &mut egui::Ui) {
 
 /// Paints a stroke as a filled variable-width ribbon (round caps, pressure
 /// modulated width) built from [`stroke_outline`].
+/// Converts a rendered page (straight RGBA, white background) into an egui
+/// image; in dark mode the page is inverted (black paper, light text) and
+/// transparent pixels take the dark page background.
+fn page_color_image(width: usize, height: usize, rgba: &[u8], dark: bool) -> egui::ColorImage {
+    if !dark {
+        return egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+    }
+    let pixels: Vec<egui::Color32> = rgba
+        .chunks_exact(4)
+        .map(|px| {
+            let alpha = px[3];
+            if alpha == 0 {
+                return egui::Color32::from_rgb(0x12, 0x13, 0x15);
+            }
+            let r = 255 - px[0];
+            let g = 255 - px[1];
+            let b = 255 - px[2];
+            egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        })
+        .collect();
+    egui::ColorImage::new([width, height], pixels)
+}
+
 /// Appends one outline to `mesh`, mapping page points to screen coordinates.
 fn append_outline(
     mesh: &mut egui::Mesh,
