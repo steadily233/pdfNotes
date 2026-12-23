@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes,
-    stroke_outline,
+    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, Stroke, StrokeId, StrokeSize, Tool,
+    palettes, stroke_outline,
 };
 use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
@@ -252,6 +252,9 @@ pub struct PreviewApp {
     close_requested: bool,
     /// Last title sent to the window manager.
     window_title: String,
+    /// Cached ink outlines per tab, keyed by `(tab id, ink revision)`; rebuilt
+    /// only when the ink changes so every stroke is not re-outlined per frame.
+    outline_cache: HashMap<u64, (u64, HashMap<StrokeId, Outline>)>,
     initial_path: Option<PathBuf>,
 }
 
@@ -277,6 +280,7 @@ impl PreviewApp {
             page_jump_focus: false,
             close_requested: false,
             window_title: String::new(),
+            outline_cache: HashMap::new(),
             initial_path,
         };
         app.open_initial(&cc.egui_ctx);
@@ -1749,7 +1753,7 @@ impl PreviewApp {
     }
 
     fn paint_ink(
-        &self,
+        &mut self,
         painter: &egui::Painter,
         tab_id: u64,
         pane_index: usize,
@@ -1757,6 +1761,30 @@ impl PreviewApp {
         page_rect: egui::Rect,
     ) {
         let p = theme::c(painter.ctx());
+
+        // (Re)build the outline cache only when the ink changed since the last
+        // frame; committed strokes are immutable between revisions. The borrow
+        // of `ink` is scoped so the cache (a different field) can be mutated.
+        {
+            let Some(tab) = self.tab(tab_id) else {
+                return;
+            };
+            let ink = tab.session.ink();
+            let revision = ink.revision();
+            let stale = self
+                .outline_cache
+                .get(&tab_id)
+                .is_none_or(|(cached, _)| *cached != revision);
+            if stale {
+                let strokes: Vec<Stroke> = ink.strokes().to_vec();
+                let outlines = strokes
+                    .iter()
+                    .map(|stroke| (stroke.id, stroke_outline(stroke)))
+                    .collect();
+                self.outline_cache.insert(tab_id, (revision, outlines));
+            }
+        }
+
         let Some(tab) = self.tab(tab_id) else {
             return;
         };
@@ -1770,7 +1798,9 @@ impl PreviewApp {
         };
 
         for stroke in ink.strokes_on_page(page) {
-            paint_stroke(painter, stroke, &to_screen);
+            if let Some(outline) = self.outline_cache[&tab_id].1.get(&stroke.id) {
+                paint_stroke(painter, outline, stroke.style.color, &to_screen);
+            }
         }
 
         if page != ink.page() {
@@ -1778,7 +1808,8 @@ impl PreviewApp {
         }
 
         if let Some(active) = ink.active_stroke() {
-            paint_stroke(painter, active, &to_screen);
+            let outline = stroke_outline(active);
+            paint_stroke(painter, &outline, active.style.color, &to_screen);
         }
 
         if !ink.selection().is_empty() {
@@ -1960,19 +1991,14 @@ fn toolbar_separator(ui: &mut egui::Ui) {
 /// modulated width) built from [`stroke_outline`].
 fn paint_stroke(
     painter: &egui::Painter,
-    stroke: &Stroke,
+    outline: &Outline,
+    color: pdfnotes_ink::Rgba8,
     to_screen: &impl Fn(&InkPoint) -> egui::Pos2,
 ) {
-    let outline = stroke_outline(stroke);
     if outline.triangles.is_empty() {
         return;
     }
-    let color = egui::Color32::from_rgba_unmultiplied(
-        stroke.style.color.r,
-        stroke.style.color.g,
-        stroke.style.color.b,
-        stroke.style.color.a,
-    );
+    let color = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a);
     let mut mesh = egui::Mesh::default();
     for vertex in &outline.vertices {
         mesh.colored_vertex(to_screen(vertex), color);

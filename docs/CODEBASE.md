@@ -179,9 +179,11 @@ one undo step per erase gesture).
   streamline 0.5, easeOutSine easing; `size = width_pt / sqrt(2)` so the medium-pressure width is
   the nominal `width_pt`. Pressure is simulated from velocity when no real pressures are given.
 - `outline`: `stroke_outline(&Stroke) -> Outline { vertices, triangles }` builds the perfect-freehand
-  polygon, `simplify_polygon` removes duplicate/collinear vertices (needed for clean ear clipping),
-  and `triangulate` ear-clips it into a fillable mesh. The desktop app paints it via `egui::Mesh`
-  (concave-safe).
+  outline and triangulates it as a **ribbon strip** (paired left/right rails + rounded cap fans) —
+  linear in the point count and correct even when a stroke crosses itself (no ear clipping, which
+  fills "holes" in self-intersecting outlines). Single taps become a disc. The desktop app paints
+  the mesh via `egui::Mesh`; committed-stroke outlines are cached per tab by ink `revision()`, so a
+  stroke is only re-outlined when it changes (the active stroke is outlined live).
 - `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `size()`, `set_size`,
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,

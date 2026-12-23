@@ -1,12 +1,17 @@
-//! A faithful Rust port of [`perfect-freehand`](https://github.com/steveruizok/perfect-freehand),
+//! A Rust port of [`perfect-freehand`](https://github.com/steveruizok/perfect-freehand),
 //! the stroke-outline algorithm behind Excalidraw's freehand drawing.
 //!
-//! Given a sampled centerline, it produces a closed polygon around the stroke
-//! with variable width driven by (real or speed-simulated) pressure, smoothed
-//! edges, rounded caps and rounded sharp-corner caps — the signature
-//! Excalidraw "ink" look. Defaults match Excalidraw's freedraw tool:
-//! `thinning = 0.6`, `smoothing = 0.5`, `streamline = 0.5`, `easeOutSine`
-//! easing, pressure simulated from velocity, no tapering.
+//! Given a sampled centerline it produces the stroke's outline as a *ribbon*
+//! (paired left/right points plus rounded caps) with variable width driven by
+//! (real or speed-simulated) pressure — the signature Excalidraw "ink" look.
+//! Defaults match Excalidraw's freedraw tool: `thinning = 0.6`, `streamline =
+//! 0.5`, `easeOutSine` easing, pressure simulated from velocity, no tapering.
+//!
+//! One deliberate deviation from upstream: the edge-thinning `smoothing`
+//! filter is omitted, so `left` and `right` always stay paired. That lets the
+//! outline be triangulated as a simple strip (fast, and correct even when a
+//! stroke crosses itself) instead of relying on a self-intersecting polygon
+//! and a nonzero-winding rasterizer that egui does not provide.
 
 use crate::geometry::InkPoint;
 
@@ -37,18 +42,15 @@ const UNIT_OFFSET: (f32, f32) = (1.0, 1.0);
 
 /// Excalidraw's freedraw `thinning` (how strongly pressure thins the line).
 pub const THINNING: f32 = 0.6;
-/// Excalidraw's freedraw `smoothing` (edge softening).
-pub const SMOOTHING: f32 = 0.5;
 /// Excalidraw's default `streamline` (centerline interpolation).
 pub const STREAMLINE: f32 = 0.5;
 
 /// Options for one stroke outline.
 #[derive(Debug, Clone, Copy)]
 struct StrokeOptions {
-    /// Base diameter of the stroke (see [`stroke_polygon`] for the mapping).
+    /// Base diameter of the stroke (see [`stroke_shape`] for the mapping).
     size: f32,
     thinning: f32,
-    smoothing: f32,
     streamline: f32,
     simulate_pressure: bool,
     /// Treat the points as a completed stroke (snap the last point to the
@@ -66,20 +68,48 @@ struct StrokePoint {
     running_length: f32,
 }
 
-/// Computes the full outline polygon of a stroke.
+/// The structured outline of a stroke, ready to be triangulated as a strip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StrokeShape {
+    /// A very short stroke drawn as a disc.
+    Dot {
+        /// Disc centre.
+        center: (f32, f32),
+        /// Disc outline (a closed ring around `center`).
+        ring: Vec<(f32, f32)>,
+    },
+    /// A ribbon: paired `left`/`right` points (same length) plus rounded caps.
+    Ribbon {
+        /// Points on the left side of the centerline, start to end.
+        left: Vec<(f32, f32)>,
+        /// Points on the right side of the centerline, start to end.
+        right: Vec<(f32, f32)>,
+        /// Rounded start cap: from `right[0]` around to `left[0]`.
+        start_cap: Vec<(f32, f32)>,
+        /// Rounded end cap: from `left[last]` around to `right[last]`.
+        end_cap: Vec<(f32, f32)>,
+    },
+}
+
+/// Computes the structured outline of a stroke.
 ///
 /// `width_pt` is the *nominal* visual width (the diameter at medium pressure);
 /// `thinning` controls how much pressure thins the line (0.6 = pen, less for a
 /// marker). When `pressures` is `None`, pressure is simulated from the drawing
 /// speed; otherwise the provided per-point pressures (0..=1) are used.
-pub fn stroke_polygon(
+pub fn stroke_shape(
     points: &[InkPoint],
     pressures: Option<&[f32]>,
     width_pt: f32,
     thinning: f32,
-) -> Vec<(f32, f32)> {
+) -> StrokeShape {
     if points.is_empty() {
-        return Vec::new();
+        return StrokeShape::Ribbon {
+            left: Vec::new(),
+            right: Vec::new(),
+            start_cap: Vec::new(),
+            end_cap: Vec::new(),
+        };
     }
     // Map the nominal width onto perfect-freehand's `size`: with easeOutSine
     // easing and default pressure 0.5, the diameter equals `size / sqrt(2) *
@@ -89,7 +119,6 @@ pub fn stroke_polygon(
     let options = StrokeOptions {
         size,
         thinning,
-        smoothing: SMOOTHING,
         streamline: STREAMLINE,
         simulate_pressure,
         last: true,
@@ -97,7 +126,7 @@ pub fn stroke_polygon(
 
     let input = to_input_points(points, pressures);
     let stroke_points = get_stroke_points(&input, &options);
-    get_stroke_outline_points(&stroke_points, &options)
+    get_stroke_outline(&stroke_points, &options)
 }
 
 /// Converts page points (+ optional pressures) into `[x, y, pressure]` triples.
@@ -148,12 +177,6 @@ fn len(a: (f32, f32)) -> f32 {
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.1 - b.1).hypot(a.0 - b.0)
-}
-
-fn dist2(a: (f32, f32), b: (f32, f32)) -> f32 {
-    let dx = a.0 - b.0;
-    let dy = a.1 - b.1;
-    dx * dx + dy * dy
 }
 
 fn uni(a: (f32, f32)) -> (f32, f32) {
@@ -269,8 +292,8 @@ fn get_stroke_points(input: &[(f32, f32, f32)], options: &StrokeOptions) -> Vec<
         let vector = uni(sub(prev.point, point));
         prev = StrokePoint {
             point,
-            pressure: if pts[i].2 >= 0.0 {
-                pts[i].2
+            pressure: if input_point.2 >= 0.0 {
+                input_point.2
             } else {
                 DEFAULT_PRESSURE
             },
@@ -287,14 +310,18 @@ fn get_stroke_points(input: &[(f32, f32, f32)], options: &StrokeOptions) -> Vec<
 
 // --- outline ----------------------------------------------------------------
 
-/// Upstream `getStrokeOutlinePoints`.
-fn get_stroke_outline_points(points: &[StrokePoint], options: &StrokeOptions) -> Vec<(f32, f32)> {
+/// Upstream `getStrokeOutlinePoints`, restructured so `left`/`right` stay paired.
+fn get_stroke_outline(points: &[StrokePoint], options: &StrokeOptions) -> StrokeShape {
     if points.is_empty() || options.size <= 0.0 {
-        return Vec::new();
+        return StrokeShape::Ribbon {
+            left: Vec::new(),
+            right: Vec::new(),
+            start_cap: Vec::new(),
+            end_cap: Vec::new(),
+        };
     }
 
     let total_length = points[points.len() - 1].running_length;
-    let min_distance = (options.size * options.smoothing).powi(2);
 
     let mut left_points: Vec<(f32, f32)> = Vec::new();
     let mut right_points: Vec<(f32, f32)> = Vec::new();
@@ -308,8 +335,6 @@ fn get_stroke_outline_points(points: &[StrokePoint], options: &StrokeOptions) ->
     let mut first_radius: Option<f32> = None;
 
     let mut prev_vector = points[0].vector;
-    let mut prev_left_point = points[0].point;
-    let mut prev_right_point = prev_left_point;
     let mut is_prev_point_sharp_corner = false;
 
     for (i, stroke_point) in points.iter().enumerate() {
@@ -362,10 +387,8 @@ fn get_stroke_outline_points(points: &[StrokePoint], options: &StrokeOptions) ->
             let step = 1.0 / CORNER_CAP_SEGMENTS as f32;
             let mut t = 0.0;
             while t <= 1.0 {
-                let left = rot_around(sub(point, offset), point, FIXED_PI * t);
-                left_points.push(left);
-                let right = rot_around(add(point, offset), point, FIXED_PI * -t);
-                right_points.push(right);
+                left_points.push(rot_around(sub(point, offset), point, FIXED_PI * t));
+                right_points.push(rot_around(add(point, offset), point, FIXED_PI * -t));
                 t += step;
             }
             if is_next_point_sharp_corner {
@@ -387,16 +410,8 @@ fn get_stroke_outline_points(points: &[StrokePoint], options: &StrokeOptions) ->
 
         // Regular point: offset by the perpendicular of the lerped vector.
         let offset = mul(per(lrp(next_vector, vector, next_dpr)), radius);
-        let left = sub(point, offset);
-        if i <= 1 || dist2(prev_left_point, left) > min_distance {
-            left_points.push(left);
-            prev_left_point = left;
-        }
-        let right = add(point, offset);
-        if i <= 1 || dist2(prev_right_point, right) > min_distance {
-            right_points.push(right);
-            prev_right_point = right;
-        }
+        left_points.push(sub(point, offset));
+        right_points.push(add(point, offset));
 
         prev_pressure = pressure;
         prev_vector = vector;
@@ -410,30 +425,28 @@ fn get_stroke_outline_points(points: &[StrokePoint], options: &StrokeOptions) ->
         add(points[0].point, UNIT_OFFSET)
     };
     if points.len() == 1 {
-        return draw_dot(first_point, first_radius.unwrap_or(radius));
+        return StrokeShape::Dot {
+            center: first_point,
+            ring: draw_dot(first_point, first_radius.unwrap_or(radius)),
+        };
     }
 
-    // Start cap (round).
-    let mut start_cap: Vec<(f32, f32)> = Vec::new();
-    if let Some(&right_start) = right_points.first() {
-        start_cap = draw_round_start_cap(first_point, right_start, START_CAP_SEGMENTS);
-    }
+    // Start cap (round): from right[0] around to left[0].
+    let start_cap = right_points
+        .first()
+        .map(|right_start| draw_round_start_cap(first_point, *right_start, START_CAP_SEGMENTS))
+        .unwrap_or_default();
 
-    // End cap (round).
+    // End cap (round): from left[last] around to right[last].
     let direction = per(neg(points[points.len() - 1].vector));
     let end_cap = draw_round_end_cap(last_point, direction, radius, END_CAP_SEGMENTS);
 
-    // Winding: left side forward, around the end cap, back along the right
-    // side, then close with the start cap.
-    let mut outline = Vec::with_capacity(
-        left_points.len() + right_points.len() + start_cap.len() + end_cap.len(),
-    );
-    outline.extend(left_points);
-    outline.extend(end_cap);
-    right_points.reverse();
-    outline.extend(right_points);
-    outline.extend(start_cap);
-    outline
+    StrokeShape::Ribbon {
+        left: left_points,
+        right: right_points,
+        start_cap,
+        end_cap,
+    }
 }
 
 /// Average of the first few points' pressure (prevents "fat starts").
@@ -450,7 +463,7 @@ fn compute_initial_pressure(points: &[StrokePoint], options: &StrokeOptions) -> 
     acc
 }
 
-/// A filled dot for very short strokes.
+/// A filled dot for very short strokes (returns a closed ring around `center`).
 fn draw_dot(center: (f32, f32), radius: f32) -> Vec<(f32, f32)> {
     let offset_point = add(center, UNIT_OFFSET);
     let start = prj(center, uni(per(sub(center, offset_point))), -radius);

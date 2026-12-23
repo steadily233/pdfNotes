@@ -255,3 +255,35 @@ fn outline_is_deterministic() {
 
     assert_eq!(a, b);
 }
+
+#[test]
+fn a_self_crossing_stroke_stays_a_valid_simple_ribbon() {
+    // A loop that crosses itself (like an "8" or a circle drawn twice). With a
+    // strip triangulation the outline is always a valid ribbon: no degenerate
+    // triangles and no index out of bounds, even where the centerline crosses.
+    let loop_points: Vec<InkPoint> = (0..=48)
+        .map(|i| {
+            let angle = std::f32::consts::TAU * i as f32 / 48.0;
+            // Two turns -> the stroke overlaps/crosses itself.
+            p(
+                60.0 + 40.0 * (angle * 2.0).cos(),
+                60.0 + 40.0 * (angle * 2.0).sin(),
+            )
+        })
+        .collect();
+    let mesh = stroke_outline(&stroke(
+        StrokeKind::Pen,
+        loop_points.clone(),
+        vec![0.7; loop_points.len()],
+        3.0,
+    ));
+
+    assert_valid_mesh(&mesh);
+    // Every vertex stays within a couple of stroke widths of the loop bounds
+    // (a broken triangulation would spike far outside).
+    let (min_x, min_y, max_x, max_y) = bounds(&mesh.vertices);
+    assert!(
+        min_x > 10.0 && min_y > 10.0 && max_x < 110.0 && max_y < 110.0,
+        "{min_x},{min_y},{max_x},{max_y}"
+    );
+}
