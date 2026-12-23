@@ -55,6 +55,24 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: eraser & save performance overhaul
+
+- **Eraser**: one single-pass `erase_along(from, to)` per pointer move instead of one
+  `erase_partial_at` per interpolated sample. Hit test = capsule swept between the two pointer
+  samples (`geometry::polyline_hits_capsule`, squared distances, per-segment + per-stroke bbox
+  rejection); only hit strokes are split, and only against eraser circles near their bounding box
+  (`circle_range_along`). Benchmark: 400 strokes x 400 pts: 3.3 ms -> 0.24 ms per move; a single
+  huge drag jump 103 ms -> 10 ms.
+- **Saving**: `AnnotatedPdf::save` appended the *whole* document on every save and `Session::save`
+  re-parsed the file afterwards (170-230 ms, +MBs per autosave). Now: genuine incremental updates
+  of only changed objects (`changed` tracking + metadata-only `save_state` skeleton, no
+  re-parse/clone), `write_annotations` reuses annotation objects for unchanged strokes (content
+  hash + equality), `real()` converts f32->f64 directly (no format+parse per number), strokes are
+  borrowed instead of cloned, and `Session` compacts only when incremental growth exceeds ~50 % +
+  64 KB. Benchmark (500 strokes): steady-state save ~5 ms, file grows ~3 KB per save.
+- **App**: autosave is skipped while a drag gesture is active (never blocks mid-stroke/mid-erase).
+- Tests: 277 total.
+
 ### Latest change: eraser thickness fix + workspace memory
 
 - **Eraser made strokes thicker**: partial erasing called `split_polyline`, which fabricated
@@ -72,7 +90,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   `prefs::encode/decode/load_from/save_to` are unit-tested.
 - Tests: 276 total.
 
-### Latest change: pen-start dot, perf, dark-mode button
+### Previous change: pen-start dot, perf, dark-mode button
 
 - **Big black dot at pen-down**: the degenerate-ribbon fallback computed the disc radius as
   `l.x.hypot(r.x - l.x)` (used the x coordinate as a length!) instead of the distance between the

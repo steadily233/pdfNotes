@@ -130,8 +130,12 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   private payload, `/OC` reference to the `pdfnotes Ink` OCG (`/OCProperties` `/OCGs` + `/D
   /Order` created once). Foreign annotations on the page are preserved; empty list removes all
   pdfnotes ink. Unknown page -> `PageOutOfRange`.
-- `save() -> Result<Vec<u8>>` — incremental update: original bytes + appended objects + xref
-  with `/Prev` (`lopdf::IncrementalDocument`); subsequent saves chain from the new bytes.
+- `save() -> Result<Vec<u8>>` — **true incremental update**: only the objects added/changed since
+  the last save are appended (`changed: BTreeSet<ObjectId>`, maintained by `write_annotations`,
+  `ensure_layer` and `insert_page_after`); the previous revision is kept as a metadata-only
+  skeleton (`save_state`, no objects), so a save neither re-parses nor clones the whole document.
+  `write_annotations` matches provided strokes to existing annotations (content hash + equality)
+  and only rebuilds annotations whose stroke changed — unchanged strokes keep their objects.
   `save_compact() -> Result<Vec<u8>>` — full rewrite without stale revisions (`doc.save_to`).
 - Page insertion: `PageTemplate { Blank, Grid }`, `GRID_STEP_PT = 14.173228` (5 mm),
   `GRID_LINE_WIDTH_PT = 0.4`. `insert_page_after(after, template) -> Result<usize>`:
@@ -149,7 +153,9 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 `is_dirty()`, `sync(now_ms) -> bool` (detects edits via `InkCanvas::revision()`, records the
 edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Result<Vec<u8>>`
 (empty `Vec` when clean; writes the ink into the PDF incrementally), `save_to_file(&Path)`
-(atomic temp-file + rename, no sidecar), `autosave_at(&Path, now_ms)`,
+(atomic temp-file + rename, no sidecar), `autosave_at(&Path, now_ms)`, compaction policy (compacts
+when incremental updates have grown the file >50 % + 64 KB over the last compact/open size; no
+re-parse after save),
 `insert_page_after(after, PageTemplate, now_ms) -> Result<usize>` (inserts a blank/grid page, shifts
 ink via `InkCanvas::insert_page_at`, writes annotations + incremental save, rebuilds the rasterizer
 bytes, marks the session dirty at `now_ms`), `create_notebook(pages, template) -> Result<Session>`
@@ -223,8 +229,11 @@ one undo step per erase gesture).
 - Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
   apart; all points clamp to the page. **Eraser default is partial** (Excalidraw behaviour): it
   erases only the touched part, splitting strokes at the eraser circle (`ERASER_RADIUS_PT` 8 +
-  `width_pt/2`, interpolated crossing points); a fast drag erases along the trajectory between
-  samples (no gaps). Pieces of a stroke that had no stored pressures get none either (simulated at
+  `width_pt/2`, interpolated crossing points). `pointer_move` calls `erase_along(from, to)` once
+  per drag step: hit test = capsule swept between the two pointer samples
+  (`geometry::polyline_hits_capsule`, squared distances, per-segment bbox rejection, per-stroke
+  bbox pre-check); only hit strokes are split, against the few eraser circles near their bounding
+  box (`circle_range_along`) — no per-sample rescans, no gaps. Pieces of a stroke that had no stored pressures get none either (simulated at
   render time), so partial erasing never changes a stroke's thickness. `EraserMode::Object` removes
   whole touched strokes. One gesture = one undo step.
   **Lasso**: polygon (>= 3 points) selects current-page strokes with a point inside or a segment
