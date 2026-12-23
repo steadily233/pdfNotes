@@ -15,8 +15,8 @@ A lightweight GoodNotes-style PDF annotation app (Rust, Android + iOS).
 
 ## 2. Current state
 
-Milestone **M0 (preview spike)** is done: a headless CLI that renders PDF pages to PNG,
-so the rendering core can be verified before any mobile UI exists.
+Milestone **M0 (preview)** is done: a headless CLI that renders PDF pages to PNG plus a
+desktop preview GUI, so the rendering core can be verified before any mobile UI exists.
 
 Workspace layout:
 
@@ -32,8 +32,16 @@ crates/
     src/ops.rs                 file-level ops, 1-based page numbers
     src/png_encode.rs          encode/decode/write PNG (png crate)
     src/lib.rs, main.rs        run(Cli) + thin binary
+  pdfnotes-viewer/             headless view-model: navigation, zoom, pan, render policy
+    src/state.rs               ViewerState
+    src/policy.rs              RenderKey, dpi_for_zoom, render_spec_for, needs_rerender
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
+apps/
+  pdfnotes-desktop/            eframe/egui preview GUI (binary `pdfnotes-desktop`)
+    src/app.rs                 PreviewApp: toolbar, canvas, input -> ViewerState
+    src/worker.rs              background render thread (mpsc, drops stale jobs)
+    src/main.rs                window setup, optional `[file.pdf]` argument
 docs/CODEBASE.md               this file
 ```
 
@@ -59,6 +67,27 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 - CLI: `pdfnotes-preview info <pdf>` and `pdfnotes-preview render <pdf> (--page N | --all) [--dpi D] [--out PATH]`.
   Default outputs: `<dir>/<stem>-page<N>.png`; `--all` -> `<dir>/<stem>-pages/<stem>-page<N>.png`.
 
+`pdfnotes-viewer` (no GUI deps):
+- `ViewerState::new(page_count, PageSize)` — page (0-based), zoom mode (FitWidth default), pan.
+  `set_page_size`, `set_viewport_size`, `zoom()` (logical px per pt), `is_fit_width()`,
+  `content_size()`, `pan()`, `next_page()`, `prev_page()`, `goto_page(0)`, `zoom_in()`,
+  `zoom_out()`, `zoom_by(factor)`, `set_zoom(zoom)` (clamped to `MIN_ZOOM=0.1..=MAX_ZOOM=8`),
+  `fit_width()`, `pan_by(dx, dy)`. Pan = offset of page centre from viewport centre, clamped.
+  Changing pages resets pan; manual zoom survives viewport resizes.
+- `RenderKey { page, spec }`, `dpi_for_zoom(zoom, pixels_per_point)` (=`zoom*ppp*72`, clamped to
+  18..600, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
+  `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
+
+`pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`):
+- `pdfnotes-desktop [file.pdf]`. Open: toolbar / Cmd+O / drag-and-drop. Keys: ←/→/PgUp/PgDn page,
+  Home/End first/last, ↑/↓ pan, +/- zoom, 0 fit width, 1 actual size, Cmd+Q quit.
+  Mouse: scroll pan, pinch/Ctrl+scroll zoom, drag pan.
+- `PreviewApp` owns `ViewerState`, `Arc<PdfDocument>`, one `TextureHandle` (`shown: RenderKey`),
+  `pending: Option<RenderKey>` and `last_request_id`. Flow per frame: poll worker results →
+  upload texture if id is current → in canvas compute `RenderKey{page, render_spec_for(zoom, ppp)}`
+  → if `needs_rerender(shown, wanted)` and not already pending, submit to `RenderWorker`.
+  Worker skips stale queued jobs and calls `ctx.request_repaint()` when done.
+
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
 
@@ -75,12 +104,13 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 58)
+cargo test --workspace                 # all tests (currently 85)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf
 cargo run -p pdfnotes-preview -- render path/to/file.pdf --page 1 --dpi 144 --out page1.png
 cargo run -p pdfnotes-preview -- render path/to/file.pdf --all --dpi 96
+cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 ```
 
 ## 6. Decisions & rationale
@@ -89,6 +119,11 @@ cargo run -p pdfnotes-preview -- render path/to/file.pdf --all --dpi 96
 - `RenderSpec::pixel_size` **truncates** (not rounds) so it matches hayro's `(size * scale) as u16`; a test pins the contract.
 - PNG encode/decode lives in `preview`, not `core`/`render`, to keep those dependency-light.
 - `RenderedPage` uses straight (non-premultiplied) RGBA; screenshots/goldens compare directly.
+- **Desktop GUI**: `eframe = "0.33"` (classic `App::update` + panel API). Newer eframe (0.34+) requires
+  rustc 1.95 and changed the App/panel API; the toolchain here is 1.94. `rfd` for the native file dialog.
+- The egui app is a thin shell: all viewer logic is unit-tested in `pdfnotes-viewer`, so GUI code
+  stays untested-but-trivial. Rendering happens off the UI thread; stale rasters are shown scaled
+  until the sharp one arrives.
 
 ## 7. Known limits / edge cases
 
@@ -101,6 +136,7 @@ cargo run -p pdfnotes-preview -- render path/to/file.pdf --all --dpi 96
 
 1. **M0b**: verify real-world PDFs (rendered demo: `logicnotes.pdf` -> 992x1403 at 120 dpi). Possibly golden-image tests + large-file timing.
 2. **M1 PDF write path** (`pdfnotes-pdf`, `lopdf`): read/append `/Ink` annotations + `/AP` appearance streams + `/PieceInfo` private stroke data + `/OC` layer; incremental save; compacting rewrite. Roundtrip + interop tests (Preview/Acrobat/Chrome).
-3. **M2 Canvas**: tile cache, zoom/pan, wgpu overlay for strokes, input pipeline, undo/redo.
-4. **M3 Shells**: `notes-ffi` (UniFFI) + SwiftUI/Compose apps (library = file list, import via Files/SAF, toolbar presets).
-5. **M4 Hardening / release**.
+3. **M1b**: verify `pdfnotes-desktop` UX on real PDFs (zoom anchor at cursor, continuous scroll, page thumbnails).
+4. **M2 Canvas/Ink**: stroke model, wgpu/vello overlay, input pipeline, undo/redo (reuse `ViewerState` + `hayro::kurbo`).
+5. **M3 Shells**: `notes-ffi` (UniFFI) + SwiftUI/Compose apps (library = file list, import via Files/SAF, toolbar presets).
+6. **M4 Hardening / release**.

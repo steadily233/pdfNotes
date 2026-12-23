@@ -1,0 +1,13 @@
+[package]
+name = "pdfnotes-viewer"
+description = "Headless view-model (zoom, pan, navigation, render policy) for the pdfnotes viewer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfnotes-core.workspace = true
+
+[lints]
+workspace = true
