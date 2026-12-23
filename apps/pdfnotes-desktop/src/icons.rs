@@ -5,7 +5,7 @@
 //! any DPI and the binary stays small.
 
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
-use pdfnotes_ink::StrokeSize;
+use pdfnotes_ink::{Rgba8, StrokeSize};
 
 use crate::theme;
 
@@ -123,6 +123,40 @@ pub fn text_button(
             egui::FontId::proportional(12.0),
             color,
         );
+    }
+    let response = response.on_hover_text(tooltip);
+    enabled && response.clicked()
+}
+
+/// A round colour swatch button. The swatch is filled with `color`; when
+/// `selected` an accent ring is drawn around it. Returns `true` when clicked.
+pub fn color_swatch_button(
+    ui: &mut egui::Ui,
+    color: Rgba8,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(BUTTON_SIZE - 6.0, BUTTON_SIZE), egui::Sense::click());
+    let hovered = enabled && response.hovered();
+    let center = rect.center();
+    let radius = 9.0;
+    {
+        let painter = ui.painter();
+        if hovered {
+            painter.circle_filled(center, radius + 5.0, theme::ACCENT_SOFT);
+        }
+        let fill = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a);
+        painter.circle_filled(center, radius, fill);
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(1.0, Color32::from_black_alpha(60)),
+        );
+        if selected {
+            painter.circle_stroke(center, radius + 3.0, Stroke::new(2.0, theme::ACCENT));
+        }
     }
     let response = response.on_hover_text(tooltip);
     enabled && response.clicked()

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use pdfnotes_core::{PageSize, RenderedPage};
-use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool, stroke_outline};
+use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes, stroke_outline};
 use pdfnotes_session::Session;
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
@@ -465,6 +465,39 @@ impl PreviewApp {
                 {
                     ink.set_size(candidate);
                 }
+            }
+            toolbar_separator(ui);
+
+            // Colour swatches for the active drawing tool (the eraser and
+            // lasso show the pen palette).
+            let palette = palettes::for_tool(tool);
+            let current_color = self.ink().map(InkCanvas::color);
+            for (index, swatch) in palette.iter().enumerate() {
+                let selected = current_color == Some(*swatch);
+                let hint = format!("Colour {}", index + 1);
+                let clicked =
+                    icons::color_swatch_button(ui, *swatch, selected, has_document, &hint);
+                if clicked && let Some(ink) = self.ink_mut() {
+                    ink.set_color(*swatch);
+                }
+            }
+            toolbar_separator(ui);
+
+            // Stabiliser strength (0 = raw input, 0.9 = strong smoothing).
+            let mut strength = self.ink().map_or(
+                pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
+                InkCanvas::stabilizer_strength,
+            );
+            let slider = ui.add_enabled(
+                has_document,
+                egui::Slider::new(&mut strength, 0.0..=0.9)
+                    .show_value(false)
+                    .text("Stabiliser"),
+            );
+            if slider.changed()
+                && let Some(ink) = self.ink_mut()
+            {
+                ink.set_stabilizer_strength(strength);
             }
             toolbar_separator(ui);
 

@@ -169,6 +169,11 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Re
   gesture, clears selection/undo/redo, keeps ids and avoids reusing them), `revision()` (monotonic
   counter bumped on every stroke-list mutation — committed stroke, erase, move, delete,
   undo/redo, replace; selecting or changing tool/page does not bump it).
+  Colours: `color() -> Rgba8` (highlighter colour while the highlighter is active, pen colour
+  otherwise) and `set_color(Rgba8)` (affects new strokes of the active tool only; highlighter
+  alpha 255 -> default 120, otherwise clamped to `MIN_HIGHLIGHTER_ALPHA=16..=MAX_HIGHLIGHTER_ALPHA=200`).
+  `palettes::{PEN, HIGHLIGHTER, for_tool(Tool)}`: 5 presets each (pen: black, blue, red, green,
+  purple; highlighter: yellow, green, pink, blue, orange), first entry = default.
 - Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (reset at pointer_down),
   kept if >= `MIN_POINT_DISTANCE_PT` from the last sample (the live preview shows these stabilized
   points); on `pointer_up` the last raw pointer position is appended (so the stroke ends at the pen
@@ -190,7 +195,9 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Re
 - `pdfnotes-desktop [file.pdf]`. UI: full-window light canvas (pages with soft shadows), floating
   floating rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
   vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots, Undo/Redo/Trash
-  (undo/redo = corner arrows), prev/next page, zoom −/+/FitWidth/100%; the file name lives in the
+  (undo/redo = corner arrows), prev/next page, zoom −/+/FitWidth/100%; colour swatches for the
+  active tool (`icons::color_swatch_button`, palette from `pdfnotes_ink::palettes`), a compact
+  "Stabiliser" slider (0..=0.9) mapped to `InkCanvas::set_stabilizer_strength`; the file name lives in the
   window title. No panels — the canvas owns the whole window;
   the toolbar is an overlay (`Area`, `Order::Foreground`), pointer presses over it are ignored by the
   canvas (`ctx.is_pointer_over_area()`). Keys: ←/→/PgUp/PgDn page, Home/End first/last, ↑/↓ scroll,

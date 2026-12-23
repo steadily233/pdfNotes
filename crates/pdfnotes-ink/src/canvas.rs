@@ -10,7 +10,7 @@ use pdfnotes_core::PageSize;
 use crate::geometry::{InkPoint, distance_to_polyline, point_in_polygon, segments_intersect};
 use crate::outline::pressures_for_stroke;
 use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_scalars, smooth_stroke};
-use crate::stroke::{Stroke, StrokeId, StrokeSize, StrokeStyle};
+use crate::stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};
 
 /// Radius of the object eraser in PDF points.
 pub const ERASER_RADIUS_PT: f32 = 8.0;
@@ -23,6 +23,11 @@ pub const LASSO_MIN_STEP_PT: f32 = 1.0;
 pub const SELECTION_HIT_TOLERANCE_PT: f32 = 6.0;
 /// Maximum number of undo steps kept in memory.
 pub const MAX_UNDO: usize = 100;
+/// Lowest alpha accepted for a highlighter colour.
+pub const MIN_HIGHLIGHTER_ALPHA: u8 = 16;
+/// Highest alpha accepted for a highlighter colour (highlighters stay
+/// translucent so text underneath remains readable).
+pub const MAX_HIGHLIGHTER_ALPHA: u8 = 200;
 
 /// The active tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +51,49 @@ impl Tool {
             Self::Pen => Some(StrokeStyle::pen(size)),
             Self::Highlighter => Some(StrokeStyle::highlighter(size)),
             Self::Eraser | Self::Lasso => None,
+        }
+    }
+
+    /// The stroke kind this tool draws, or `None` for non-drawing tools.
+    pub const fn stroke_kind(self) -> Option<StrokeKind> {
+        match self {
+            Self::Pen => Some(StrokeKind::Pen),
+            Self::Highlighter => Some(StrokeKind::Highlighter),
+            Self::Eraser | Self::Lasso => None,
+        }
+    }
+}
+
+/// Small default colour palettes for the two drawing tools (the first entry
+/// is the tool's default colour, see [`StrokeStyle::PEN`] and
+/// [`StrokeStyle::HIGHLIGHTER`]).
+pub mod palettes {
+    use crate::stroke::Rgba8;
+
+    /// Pen colours: near black, blue, red, green, purple.
+    pub const PEN: [Rgba8; 5] = [
+        Rgba8::new(26, 26, 26, 255),
+        Rgba8::new(31, 94, 214, 255),
+        Rgba8::new(206, 46, 46, 255),
+        Rgba8::new(38, 150, 74, 255),
+        Rgba8::new(126, 64, 190, 255),
+    ];
+
+    /// Highlighter colours: yellow, green, pink, blue, orange (translucent).
+    pub const HIGHLIGHTER: [Rgba8; 5] = [
+        Rgba8::new(255, 224, 77, 120),
+        Rgba8::new(120, 232, 132, 120),
+        Rgba8::new(255, 122, 178, 120),
+        Rgba8::new(120, 196, 255, 120),
+        Rgba8::new(255, 170, 70, 120),
+    ];
+
+    /// The palette for a tool, or `&[]` for non-drawing tools.
+    pub const fn for_tool(tool: crate::canvas::Tool) -> &'static [Rgba8] {
+        match tool {
+            crate::canvas::Tool::Pen => &PEN,
+            crate::canvas::Tool::Highlighter => &HIGHLIGHTER,
+            crate::canvas::Tool::Eraser | crate::canvas::Tool::Lasso => &[],
         }
     }
 }
@@ -82,6 +130,10 @@ pub struct InkCanvas {
     page: usize,
     tool: Tool,
     size: StrokeSize,
+    /// Colour used for new pen strokes.
+    pen_color: Rgba8,
+    /// Colour used for new highlighter strokes.
+    highlighter_color: Rgba8,
     stabilizer: Stabilizer,
     selection: Vec<StrokeId>,
     interaction: Interaction,
@@ -104,6 +156,8 @@ impl InkCanvas {
             page,
             tool: Tool::Pen,
             size: StrokeSize::Medium,
+            pen_color: StrokeStyle::PEN.color,
+            highlighter_color: StrokeStyle::HIGHLIGHTER.color,
             stabilizer: Stabilizer::new(DEFAULT_STABILIZER_STRENGTH),
             selection: Vec::new(),
             interaction: Interaction::Idle,
@@ -133,6 +187,45 @@ impl InkCanvas {
     /// their width.
     pub fn set_size(&mut self, size: StrokeSize) {
         self.size = size;
+    }
+
+    /// Colour of the active drawing tool: the highlighter colour while the
+    /// highlighter is active, the pen colour otherwise (the eraser and lasso
+    /// report the pen colour).
+    pub const fn color(&self) -> Rgba8 {
+        match self.tool.stroke_kind() {
+            Some(StrokeKind::Highlighter) => self.highlighter_color,
+            _ => self.pen_color,
+        }
+    }
+
+    /// Sets the colour for new strokes of the active drawing tool (pen or
+    /// highlighter, see [`InkCanvas::color`]). Existing strokes keep their
+    /// colour.
+    ///
+    /// Highlighter colours are normalised: an opaque alpha is replaced by the
+    /// default translucent highlighter alpha, and any other alpha is clamped
+    /// to `MIN_HIGHLIGHTER_ALPHA..=MAX_HIGHLIGHTER_ALPHA`.
+    pub fn set_color(&mut self, color: Rgba8) {
+        match self.tool.stroke_kind() {
+            Some(StrokeKind::Highlighter) => {
+                let alpha = if color.a == u8::MAX {
+                    StrokeStyle::HIGHLIGHTER.color.a
+                } else {
+                    color.a.clamp(MIN_HIGHLIGHTER_ALPHA, MAX_HIGHLIGHTER_ALPHA)
+                };
+                self.highlighter_color = Rgba8::new(color.r, color.g, color.b, alpha);
+            }
+            _ => self.pen_color = color,
+        }
+    }
+
+    /// The colour for strokes of the given kind.
+    const fn color_for(&self, kind: StrokeKind) -> Rgba8 {
+        match kind {
+            StrokeKind::Pen => self.pen_color,
+            StrokeKind::Highlighter => self.highlighter_color,
+        }
     }
 
     /// Effective stabilizer strength used while drawing.
@@ -257,10 +350,11 @@ impl InkCanvas {
 
         match self.tool {
             Tool::Pen | Tool::Highlighter => {
-                let style = self
+                let mut style = self
                     .tool
                     .stroke_style(self.size)
                     .unwrap_or(StrokeStyle::PEN);
+                style.color = self.color_for(style.kind);
                 let id = self.allocate_id();
                 self.gesture_snapshot = Some(self.strokes.clone());
                 self.stabilizer.reset();

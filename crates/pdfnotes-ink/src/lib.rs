@@ -13,8 +13,8 @@ pub mod smoothing;
 pub mod stroke;
 
 pub use canvas::{
-    ERASER_RADIUS_PT, InkCanvas, LASSO_MIN_STEP_PT, MAX_UNDO, MIN_POINT_DISTANCE_PT,
-    SELECTION_HIT_TOLERANCE_PT, Tool,
+    ERASER_RADIUS_PT, InkCanvas, LASSO_MIN_STEP_PT, MAX_HIGHLIGHTER_ALPHA, MAX_UNDO,
+    MIN_HIGHLIGHTER_ALPHA, MIN_POINT_DISTANCE_PT, SELECTION_HIT_TOLERANCE_PT, Tool, palettes,
 };
 pub use geometry::InkPoint;
 pub use outline::{Outline, pressures_for_stroke, stroke_outline};
