@@ -22,6 +22,7 @@ use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
 use crate::icons::{self, Icon};
+use crate::prefs::{self, WorkspacePrefs};
 use crate::theme;
 use crate::worker::RenderWorker;
 
@@ -293,6 +294,9 @@ pub struct PreviewApp {
     /// signature: a stroke is only re-outlined when it actually changed (new
     /// stroke, moved, scaled, partially erased), never per frame.
     outline_cache: HashMap<u64, HashMap<StrokeId, CachedOutline>>,
+    /// Encoded workspace last written to the preferences file (avoids writing
+    /// the file on every frame).
+    last_workspace: String,
     initial_path: Option<PathBuf>,
 }
 
@@ -319,10 +323,77 @@ impl PreviewApp {
             close_requested: false,
             window_title: String::new(),
             outline_cache: HashMap::new(),
+            last_workspace: String::new(),
             initial_path,
         };
-        app.open_initial(&cc.egui_ctx);
+        if app.initial_path.is_some() {
+            app.open_initial(&cc.egui_ctx);
+        } else {
+            app.restore_workspace(&cc.egui_ctx);
+        }
         app
+    }
+
+    /// Reopens the tabs remembered from the last session (missing files are
+    /// skipped) and restores the focused tab and the split view.
+    fn restore_workspace(&mut self, ctx: &egui::Context) {
+        let Some(saved) = prefs::load() else {
+            return;
+        };
+        let mut opened: Vec<u64> = Vec::new();
+        for path in &saved.tabs {
+            if !path.is_file() {
+                continue;
+            }
+            let before: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+            self.open_path(path.clone(), ctx);
+            if let Some(new_id) = self
+                .tabs
+                .iter()
+                .map(|tab| tab.id)
+                .find(|id| !before.contains(id))
+            {
+                opened.push(new_id);
+            }
+        }
+        if opened.is_empty() {
+            return;
+        }
+        let focused_id = opened[saved.focused.min(opened.len() - 1)];
+        self.set_pane_tab(0, focused_id);
+        self.focused_pane = 0;
+        if saved.split {
+            let secondary = opened[(saved.focused + 1) % opened.len()];
+            self.split = true;
+            let state = self.viewer_for_tab(Some(secondary));
+            self.panes[1].tab = Some(secondary);
+            self.panes[1].state = state;
+        }
+    }
+
+    /// The current workspace state (open tabs, focused tab, split flag).
+    fn workspace_snapshot(&self) -> WorkspacePrefs {
+        let focused_tab = self.panes[self.focused_pane].tab;
+        let focused = self
+            .tabs
+            .iter()
+            .position(|tab| Some(tab.id) == focused_tab)
+            .unwrap_or(0);
+        WorkspacePrefs {
+            tabs: self.tabs.iter().map(|tab| tab.path.clone()).collect(),
+            focused,
+            split: self.split,
+        }
+    }
+
+    /// Writes the workspace preferences if they changed since the last write.
+    fn persist_workspace(&mut self) {
+        let snapshot = self.workspace_snapshot();
+        let encoded = prefs::encode(&snapshot);
+        if encoded != self.last_workspace {
+            prefs::save(&snapshot);
+            self.last_workspace = encoded;
+        }
     }
 
     fn open_initial(&mut self, ctx: &egui::Context) {
@@ -1999,6 +2070,9 @@ impl eframe::App for PreviewApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
+        // Remember the open documents for the next launch.
+        self.persist_workspace();
+
         // The window manager asked to close: flush pending ink first.
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_requested {
             self.save_on_exit();
@@ -2010,6 +2084,7 @@ impl eframe::App for PreviewApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_on_exit();
+        self.persist_workspace();
     }
 }
 

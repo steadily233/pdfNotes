@@ -941,6 +941,12 @@ impl InkCanvas {
                 next_strokes.push(stroke);
                 continue;
             }
+            // A stroke without stored pressures uses speed-simulated pressure
+            // at render time. Splitting must keep that convention: do not
+            // invent per-point pressures (that would suddenly render the
+            // remaining pieces much thicker).
+            let has_stored_pressures =
+                !stroke.pressures.is_empty() && stroke.pressures.len() == stroke.points.len();
             let pieces = split_polyline(&stroke.points, &stroke.pressures, point, radius);
             if pieces.len() == 1 && pieces[0].0 == stroke.points {
                 next_strokes.push(stroke);
@@ -961,7 +967,11 @@ impl InkCanvas {
                     page: stroke.page,
                     style: stroke.style,
                     points,
-                    pressures,
+                    pressures: if has_stored_pressures {
+                        pressures
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }

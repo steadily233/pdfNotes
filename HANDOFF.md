@@ -55,6 +55,23 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: eraser thickness fix + workspace memory
+
+- **Eraser made strokes thicker**: partial erasing called `split_polyline`, which fabricated
+  `pressures = [1.0, ...]` for strokes that had no stored pressures (plain pen strokes simulate
+  pressure at render time). `stroke_outline` then used the fabricated full-pressure values, so the
+  remaining pieces rendered almost twice as thick. Fix: pieces keep "no stored pressures" when the
+  original had none (real stylus pressures still stay aligned). Tests:
+  `partial_erasing_a_simulated_pressure_stroke_does_not_invent_pressures`,
+  `partial_erasing_does_not_make_strokes_thicker`,
+  `partial_erasing_keeps_real_stylus_pressures_aligned`.
+- **Remember last open document(s)**: new `apps/pdfnotes-desktop/src/prefs.rs` stores the open tabs,
+  focused tab and split flag in the per-user config dir
+  (`~/Library/Application Support/pdfnotes/workspace.txt` on macOS). The app restores the workspace
+  on launch (skipping files that no longer exist); a CLI file argument still takes precedence.
+  `prefs::encode/decode/load_from/save_to` are unit-tested.
+- Tests: 276 total.
+
 ### Latest change: pen-start dot, perf, dark-mode button
 
 - **Big black dot at pen-down**: the degenerate-ribbon fallback computed the disc radius as

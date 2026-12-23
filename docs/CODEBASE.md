@@ -56,6 +56,7 @@ apps/
   pdfnotes-desktop/            eframe/egui preview GUI (binary `pdfnotes-desktop`)
     src/app.rs                 PreviewApp: floating toolbar, canvas, input -> ViewerState
     src/icons.rs               minimal vector icons drawn with egui's painter + icon buttons
+    src/prefs.rs               workspace preferences (last open tabs/focus/split), unit-tested
     src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
     src/worker.rs              background render thread (mpsc)
     src/main.rs                window setup, optional `[file.pdf]` argument
@@ -222,9 +223,10 @@ one undo step per erase gesture).
 - Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
   apart; all points clamp to the page. **Eraser default is partial** (Excalidraw behaviour): it
   erases only the touched part, splitting strokes at the eraser circle (`ERASER_RADIUS_PT` 8 +
-  `width_pt/2`, interpolated crossing points/pressures); a fast drag erases along the trajectory
-  between samples (no gaps). `EraserMode::Object` removes whole touched strokes. One gesture = one
-  undo step.
+  `width_pt/2`, interpolated crossing points); a fast drag erases along the trajectory between
+  samples (no gaps). Pieces of a stroke that had no stored pressures get none either (simulated at
+  render time), so partial erasing never changes a stroke's thickness. `EraserMode::Object` removes
+  whole touched strokes. One gesture = one undo step.
   **Lasso**: polygon (>= 3 points) selects current-page strokes with a point inside or a segment
   crossing the polygon; dragging a selected stroke (within `SELECTION_HIT_TOLERANCE_PT` 6 + width/2)
   moves the whole selection (clamped, one undo step); `delete_selection` removes it.

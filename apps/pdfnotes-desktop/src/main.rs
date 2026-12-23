@@ -25,6 +25,7 @@
 
 mod app;
 mod icons;
+mod prefs;
 mod theme;
 mod worker;
 
