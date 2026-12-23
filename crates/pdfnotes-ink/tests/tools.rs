@@ -3,7 +3,8 @@
 
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    InkCanvas, InkPoint, MAX_UNDO, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle, Tool,
+    EraserMode, InkCanvas, InkPoint, MAX_UNDO, Stroke, StrokeId, StrokeKind, StrokeSize,
+    StrokeStyle, Tool,
 };
 
 fn p(x: f32, y: f32) -> InkPoint {
@@ -41,7 +42,7 @@ fn lasso_rect(canvas: &mut InkCanvas, min: (f32, f32), max: (f32, f32)) {
 // --- drawing ----------------------------------------------------------------
 
 #[test]
-fn pen_draws_a_smoothed_stroke_from_pointer_down_move_up() {
+fn pen_draws_a_stroke_from_pointer_down_move_up() {
     let mut canvas = InkCanvas::new(0);
     canvas.set_stabilizer_strength(0.0);
 
@@ -54,19 +55,15 @@ fn pen_draws_a_smoothed_stroke_from_pointer_down_move_up() {
     let stroke = &canvas.strokes()[0];
     assert_eq!(stroke.page, 0);
     assert_eq!(stroke.style, StrokeStyle::PEN);
+    // Points are stored raw: the Excalidraw-style smoothing (streamline) and
+    // variable width happen at render time in `stroke_outline`.
     assert_eq!(
-        stroke.points.first().copied(),
-        Some(p(10.0, 10.0)),
-        "start point must be kept"
-    );
-    assert_eq!(
-        stroke.points.last().copied(),
-        Some(p(30.0, 14.0)),
-        "end point must be kept"
+        dot_points(stroke),
+        vec![(10.0, 10.0), (20.0, 12.0), (30.0, 14.0)]
     );
     assert!(
-        stroke.points.len() > 3,
-        "committed strokes are refined into a smooth curve"
+        stroke.pressures.is_empty(),
+        "pressure is simulated on render"
     );
 }
 
@@ -232,6 +229,7 @@ fn undo_history_is_capped() {
 #[test]
 fn eraser_removes_strokes_touched_by_its_radius() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_eraser_mode(EraserMode::Object);
     draw_line(&mut canvas, (10.0, 10.0), (100.0, 10.0));
     canvas.set_tool(Tool::Eraser);
 
@@ -263,6 +261,7 @@ fn eraser_leaves_far_strokes_alone() {
 #[test]
 fn eraser_accounts_for_the_stroke_width() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_eraser_mode(EraserMode::Object);
     canvas.set_tool(Tool::Highlighter);
     draw_line(&mut canvas, (10.0, 100.0), (100.0, 100.0));
     canvas.set_tool(Tool::Pen);
@@ -283,6 +282,7 @@ fn eraser_accounts_for_the_stroke_width() {
 #[test]
 fn dragging_the_eraser_removes_several_strokes_in_one_gesture() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_eraser_mode(EraserMode::Object);
     draw_line(&mut canvas, (10.0, 50.0), (100.0, 50.0));
     draw_line(&mut canvas, (10.0, 100.0), (100.0, 100.0));
     draw_line(&mut canvas, (10.0, 300.0), (100.0, 300.0));
@@ -572,7 +572,7 @@ fn changing_the_page_clears_the_selection_and_aborts_interactions() {
 // --- smoothing, stabilizer and sizes ---------------------------------------
 
 #[test]
-fn smoothing_is_applied_on_commit_but_not_to_the_active_stroke() {
+fn points_are_stored_raw_and_smoothed_only_at_render_time() {
     let mut canvas = InkCanvas::new(0);
     canvas.set_stabilizer_strength(0.0);
 
@@ -584,14 +584,24 @@ fn smoothing_is_applied_on_commit_but_not_to_the_active_stroke() {
 
     let committed = &canvas.strokes()[0];
     assert_eq!(active_len, 3, "the live preview shows the sampled points");
-    assert!(committed.points.len() > 3, "committed stroke is smoothed");
+    assert_eq!(committed.points.len(), 3, "the centerline is stored raw");
     assert_eq!(committed.points.first().copied(), Some(p(0.0, 0.0)));
     assert_eq!(committed.points.last().copied(), Some(p(50.0, 50.0)));
+    // The smooth look comes from the outline, not from the stored centerline.
+    let outline = pdfnotes_ink::stroke_outline(committed);
+    assert!(outline.vertices.len() > committed.points.len());
 }
 
 #[test]
-fn default_stabilizer_reduces_jitter_while_drawing() {
+fn default_stabilizer_is_off_for_excalidraw_like_ink() {
+    let canvas = InkCanvas::new(0);
+    assert_eq!(canvas.stabilizer_strength(), 0.0);
+}
+
+#[test]
+fn raised_stabilizer_reduces_jitter_while_drawing() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.5);
     assert!(canvas.stabilizer_strength() > 0.0);
 
     canvas.pointer_down(p(100.0, 100.0), page());
@@ -657,7 +667,7 @@ fn set_size_changes_the_width_of_new_strokes_only() {
 }
 
 #[test]
-fn committed_strokes_store_pressures_for_every_point() {
+fn committed_strokes_store_no_pressures_without_real_pressure_input() {
     let mut canvas = InkCanvas::new(0);
     canvas.set_stabilizer_strength(0.0);
 
@@ -667,16 +677,13 @@ fn committed_strokes_store_pressures_for_every_point() {
     canvas.pointer_up();
 
     let stroke = &canvas.strokes()[0];
-    assert_eq!(stroke.pressures.len(), stroke.points.len());
-    for pressure in &stroke.pressures {
-        assert!(pressure.is_finite(), "{pressure}");
-        assert!((0.2..=1.0).contains(pressure), "{pressure}");
-    }
+    assert!(stroke.pressures.is_empty());
 }
 
 #[test]
 fn the_stroke_ends_at_the_last_raw_pointer_position_despite_the_stabilizer() {
     let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.9);
     assert!(canvas.stabilizer_strength() > 0.0);
 
     canvas.pointer_down(p(10.0, 10.0), page());

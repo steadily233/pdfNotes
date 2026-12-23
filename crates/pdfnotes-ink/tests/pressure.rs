@@ -64,7 +64,7 @@ fn pressure_is_clamped_and_nan_is_ignored() {
 }
 
 #[test]
-fn without_pressure_input_the_stroke_falls_back_to_simulated_pressure() {
+fn without_pressure_input_the_stroke_simulates_pressure_at_render_time() {
     let mut canvas = InkCanvas::new(0);
     canvas.pointer_down(p(10.0, 10.0), page());
     canvas.pointer_move(p(60.0, 10.0), page());
@@ -72,13 +72,37 @@ fn without_pressure_input_the_stroke_falls_back_to_simulated_pressure() {
     canvas.pointer_up();
 
     let stroke = &canvas.strokes()[0];
-    assert_eq!(stroke.pressures.len(), stroke.points.len());
-    // Simulated pressures use the 0.25..=1 band and taper at both ends.
-    assert!(stroke.pressures.iter().all(|value| *value >= 0.2));
+    // No stored pressures: the Excalidraw-style pressure simulation happens in
+    // `stroke_outline` from the drawing speed.
+    assert!(stroke.pressures.is_empty());
+    let outline = pdfnotes_ink::stroke_outline(stroke);
+    assert!(
+        !outline.triangles.is_empty(),
+        "simulated pressure still renders"
+    );
 }
 
 #[test]
-fn mixed_input_prefers_real_pressure_once_any_sample_carries_one() {
+fn mixed_input_keeps_real_pressure_when_the_first_sample_carries_one() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.pointer_down_with_pressure(p(10.0, 10.0), Some(0.3), page());
+    canvas.pointer_move(p(60.0, 10.0), page());
+    canvas.pointer_move(p(120.0, 10.0), page());
+    canvas.pointer_up();
+
+    let stroke = &canvas.strokes()[0];
+    assert_eq!(stroke.pressures.len(), stroke.points.len());
+    assert!(
+        stroke.pressures[0] < 0.5,
+        "real pressure is kept: {:?}",
+        stroke.pressures
+    );
+}
+
+#[test]
+fn real_pressure_is_discarded_when_the_first_sample_has_none() {
+    // A gesture whose first sample carries no pressure cannot align a full
+    // per-point pressure list, so it falls back to speed simulation.
     let mut canvas = InkCanvas::new(0);
     canvas.pointer_down(p(10.0, 10.0), page());
     canvas.pointer_move_with_pressure(p(60.0, 10.0), Some(0.3), page());
@@ -86,11 +110,7 @@ fn mixed_input_prefers_real_pressure_once_any_sample_carries_one() {
     canvas.pointer_up();
 
     let stroke = &canvas.strokes()[0];
-    assert_eq!(stroke.pressures.len(), stroke.points.len());
-    // The real sample (0.3) dominates the start of the stroke instead of the
-    // simulated band (>= 0.25 with taper ~0.19). Just assert it's valid and
-    // present; exact values depend on smoothing.
-    assert!(stroke.pressures[0] < 0.5);
+    assert!(stroke.pressures.is_empty());
 }
 
 #[test]
@@ -160,18 +180,12 @@ fn new_pressure_gesture_resets_pressure_state() {
     canvas.pointer_move_with_pressure(p(60.0, 10.0), Some(0.1), page());
     canvas.pointer_up();
 
-    // Second stroke without pressure must not inherit the first one.
+    // A second stroke without pressure must not inherit the first gesture's
+    // real pressure (it falls back to speed simulation at render time).
     canvas.pointer_down(p(10.0, 100.0), page());
     canvas.pointer_move(p(60.0, 100.0), page());
     canvas.pointer_move(p(120.0, 120.0), page());
     canvas.pointer_up();
     let second = &canvas.strokes()[1];
-    // Simulated pressures stay in the 0.25..=1 band (tapered at the ends), no
-    // sample is as low as the 0.1 of the first gesture's real pressure.
-    assert!(
-        second.pressures.iter().any(|value| *value >= 0.25),
-        "simulated pressure should be used again: {:?}",
-        second.pressures
-    );
-    assert!(second.pressures.iter().all(|value| *value >= 0.15));
+    assert!(second.pressures.is_empty(), "{:?}", second.pressures);
 }

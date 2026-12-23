@@ -9,7 +9,11 @@
 use crate::geometry::InkPoint;
 
 /// Stabilizer strength used unless configured otherwise (0 = off, 0.9 = heavy).
-pub const DEFAULT_STABILIZER_STRENGTH: f32 = 0.5;
+///
+/// The default is `0.0`: the Excalidraw-like smoothing comes from
+/// `perfect-freehand`'s streamline, not from an input stabilizer. Users who
+/// prefer a GoodNotes-style "steady hand" can raise this in the settings.
+pub const DEFAULT_STABILIZER_STRENGTH: f32 = 0.0;
 /// Upper bound for the stabilizer strength.
 pub const MAX_STABILIZER_STRENGTH: f32 = 0.9;
 /// Number of Chaikin refinement passes applied by [`smooth_stroke`].

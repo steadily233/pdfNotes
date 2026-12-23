@@ -1,37 +1,19 @@
-//! Variable-width stroke outlines for natural ink rendering.
+//! Ink rendering: variable-width stroke outlines (Excalidraw look).
 //!
-//! Inspired by Excalidraw's `perfect-freehand` renderer: instead of stroking a
-//! polyline with a constant width (which looks mechanical and angular because
-//! of flat joins), a stroke is turned into a filled ribbon with round caps and
-//! a width that follows the pen pressure. When no pressure data is stored, it
-//! is simulated from the sampling speed: fast movement thins the line, slow
-//! movement thickens it, and both ends taper slightly.
+//! The outline polygon is produced by [`freehand::stroke_polygon`] — a faithful
+//! port of `perfect-freehand` (the algorithm behind Excalidraw's freehand
+//! strokes) — and triangulated into a fillable mesh. Strokes are drawn as a
+//! smooth ribbon with rounded caps, speed- (or stylus-) modulated width and
+//! rounded sharp corners, exactly like Excalidraw.
 
+use crate::freehand::{self, THINNING};
 use crate::geometry::InkPoint;
 use crate::stroke::{Stroke, StrokeKind};
-
-/// Minimum simulated pressure (fast movement).
-const MIN_PRESSURE: f32 = 0.25;
-/// How strongly pressure modulates the width of a pen stroke.
-const PEN_THINNING: f32 = 0.5;
-/// How strongly pressure modulates the width of a highlighter stroke.
-const HIGHLIGHTER_THINNING: f32 = 0.15;
-/// Sample step (in multiples of the stroke width) at which pressure decays to
-/// the minimum.
-const PRESSURE_DISTANCE_FACTOR: f32 = 2.0;
-/// Taper factor applied to the first and last sample.
-const TAPER_EDGE: f32 = 0.75;
-/// Taper factor applied to the second and second-to-last sample.
-const TAPER_NEAR_EDGE: f32 = 0.9;
-/// Number of segments used for each round cap.
-const CAP_SEGMENTS: usize = 6;
-/// Number of segments of the disc drawn for a single-point stroke.
-const DISC_SEGMENTS: usize = 12;
 
 /// Triangulated ink geometry of a stroke in page coordinates.
 ///
 /// Vertices are in page points; triangles index into `vertices`. Painted as a
-/// filled triangle mesh (works for concave ribbons, unlike convex polygons).
+/// filled triangle mesh (concave-safe).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Outline {
     /// Mesh vertices in page coordinates.
@@ -40,211 +22,201 @@ pub struct Outline {
     pub triangles: Vec<[u32; 3]>,
 }
 
-/// Simulates per-point pressure (0..=1) from the spacing of consecutive
-/// samples. Returns one pressure per input point (tapered at both ends,
-/// smoothed along the stroke).
-pub fn pressures_for_stroke(points: &[InkPoint], width_pt: f32) -> Vec<f32> {
-    let count = points.len();
-    if count == 0 {
-        return Vec::new();
-    }
-    if count == 1 {
-        return vec![1.0];
-    }
-
-    let reference = width_pt.max(0.5) * PRESSURE_DISTANCE_FACTOR;
-    let mut pressures = Vec::with_capacity(count);
-    for index in 0..count {
-        let step = if index + 1 < count {
-            points[index].distance_to(points[index + 1])
-        } else {
-            points[index - 1].distance_to(points[index])
-        };
-        let pressure = (1.0 - step / reference).clamp(MIN_PRESSURE, 1.0);
-        pressures.push(pressure);
-    }
-
-    // Light moving average to avoid single-sample spikes.
-    let original = pressures.clone();
-    for index in 0..count {
-        let previous = original[index.saturating_sub(1)];
-        let next = original[(index + 1).min(count - 1)];
-        pressures[index] = (previous + 2.0 * original[index] + next) / 4.0;
-    }
-
-    // Taper both ends like a pen touching down and lifting off.
-    for (index, pressure) in pressures.iter_mut().enumerate() {
-        let distance_from_edge = index.min(count - 1 - index);
-        let taper = match distance_from_edge {
-            0 => TAPER_EDGE,
-            1 => TAPER_NEAR_EDGE,
-            _ => 1.0,
-        };
-        *pressure = (*pressure * taper).clamp(MIN_PRESSURE, 1.0);
-    }
-    pressures
-}
-
 /// Builds the triangulated ink outline of a stroke.
 ///
 /// Uses the stroke's stored pressures when they match its points, otherwise
-/// simulates them on the fly (e.g. for the live preview while drawing).
+/// simulates pressure from the drawing speed (Excalidraw behaviour). The
+/// highlighter thins less than the pen (it stays wide and marker-like).
 pub fn stroke_outline(stroke: &Stroke) -> Outline {
-    let points = &stroke.points;
-    let count = points.len();
-    if count == 0 {
-        return Outline::default();
-    }
-
-    let base_radius = stroke.style.width_pt / 2.0;
     let thinning = match stroke.style.kind {
-        StrokeKind::Pen => PEN_THINNING,
-        StrokeKind::Highlighter => HIGHLIGHTER_THINNING,
+        StrokeKind::Pen => THINNING,
+        StrokeKind::Highlighter => 0.15,
     };
-    let simulated;
-    let pressures: &[f32] = if stroke.pressures.len() == count {
-        &stroke.pressures
-    } else {
-        simulated = pressures_for_stroke(points, stroke.style.width_pt);
-        &simulated
-    };
-    let radius_at = |index: usize| -> f32 {
-        let pressure = pressures.get(index).copied().unwrap_or(1.0).clamp(0.0, 1.0);
-        base_radius * (1.0 - thinning + thinning * pressure)
-    };
+    let pressures =
+        (stroke.pressures.len() == stroke.points.len()).then_some(stroke.pressures.as_slice());
+    let polygon =
+        freehand::stroke_polygon(&stroke.points, pressures, stroke.style.width_pt, thinning);
 
-    if count == 1 {
-        return disc(points[0], radius_at(0));
+    let vertices: Vec<InkPoint> = polygon.iter().map(|(x, y)| InkPoint::new(*x, *y)).collect();
+    let vertices = simplify_polygon(&vertices);
+    let triangles = triangulate(&vertices);
+    Outline {
+        vertices,
+        triangles,
     }
+}
 
-    let tangent_at = |index: usize| -> (f32, f32) {
-        let previous = points[index.saturating_sub(1)];
-        let next = points[(index + 1).min(count - 1)];
-        let dx = next.x - previous.x;
-        let dy = next.y - previous.y;
-        let length = dx.hypot(dy);
-        if length <= f32::EPSILON {
-            (1.0, 0.0)
-        } else {
-            (dx / length, dy / length)
+/// Removes duplicate and collinear vertices from a closed polygon.
+///
+/// The `perfect-freehand` outline closes with a nearly-coincident first/last
+/// point, and straight sides are made of collinear points — both of which make
+/// ear clipping produce degenerate triangles. Dropping them is lossless for
+/// rendering.
+fn simplify_polygon(polygon: &[InkPoint]) -> Vec<InkPoint> {
+    if polygon.len() < 3 {
+        return polygon.to_vec();
+    }
+    // Drop consecutive near-duplicates, then merge the closing point with the
+    // first point.
+    let mut deduped: Vec<InkPoint> = Vec::with_capacity(polygon.len());
+    for point in polygon {
+        if deduped
+            .last()
+            .is_some_and(|last| last.distance_to(*point) < 1e-4)
+        {
+            continue;
         }
+        deduped.push(*point);
+    }
+    if deduped.len() >= 2 && deduped[0].distance_to(*deduped.last().unwrap()) < 1e-4 {
+        deduped.pop();
+    }
+
+    // Drop vertices that are collinear with (and between) their neighbours.
+    let count = deduped.len();
+    let mut result = Vec::with_capacity(count);
+    for index in 0..count {
+        let a = deduped[(index + count - 1) % count];
+        let b = deduped[index];
+        let c = deduped[(index + 1) % count];
+        let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        let dot = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y);
+        if cross.abs() < 1e-4 && dot >= 0.0 {
+            continue;
+        }
+        result.push(b);
+    }
+    result
+}
+
+/// Triangulates a simple polygon by ear clipping.
+///
+/// The winding of the resulting triangles is whatever the input order gives;
+/// egui's 2D rasterizer does not cull backfaces, so orientation is irrelevant.
+/// Degenerate input (fewer than three vertices, zero area) yields no triangles.
+fn triangulate(polygon: &[InkPoint]) -> Vec<[u32; 3]> {
+    let n = polygon.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let area = signed_area(polygon);
+    if area.abs() < 1e-6 {
+        return Vec::new();
+    }
+
+    let mut indices: Vec<u32> = (0..n as u32).collect();
+    let mut triangles = Vec::new();
+    let mut guard = 0;
+
+    while indices.len() > 3 && guard < n * n {
+        guard += 1;
+        let mut ear_found = false;
+        for i in 0..indices.len() {
+            let prev = indices[(i + indices.len() - 1) % indices.len()];
+            let current = indices[i];
+            let next = indices[(i + 1) % indices.len()];
+            let a = polygon[prev as usize];
+            let b = polygon[current as usize];
+            let c = polygon[next as usize];
+
+            if !is_ear(a, b, c, polygon, &indices, area) {
+                continue;
+            }
+            triangles.push([prev, current, next]);
+            indices.remove(i);
+            ear_found = true;
+            break;
+        }
+        if !ear_found {
+            break;
+        }
+    }
+
+    if indices.len() == 3 {
+        let (a, b, c) = (
+            polygon[indices[0] as usize],
+            polygon[indices[1] as usize],
+            polygon[indices[2] as usize],
+        );
+        let triangle_area = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs();
+        if triangle_area > 1e-9 {
+            triangles.push([indices[0], indices[1], indices[2]]);
+        }
+    } else if indices.len() > 3 {
+        // Extremely unlikely after simplification; fall back to a fan around
+        // the centroid of the remaining vertices so the region is still filled.
+        fan_from_centroid(polygon, &indices, &mut triangles);
+    }
+    triangles
+}
+
+/// Last-resort triangulation: fan from the first remaining vertex.
+///
+/// Only used if ear clipping stalls (essentially impossible after
+/// [`simplify_polygon`]); a fan around the first vertex fills any simple
+/// remaining region well enough as a safety net.
+fn fan_from_centroid(_polygon: &[InkPoint], indices: &[u32], triangles: &mut Vec<[u32; 3]>) {
+    if indices.len() < 3 {
+        return;
+    }
+    let root = indices[0];
+    for i in 1..indices.len() - 1 {
+        triangles.push([root, indices[i], indices[i + 1]]);
+    }
+}
+
+/// Twice the signed area (positive for CCW, negative for CW).
+fn signed_area(polygon: &[InkPoint]) -> f32 {
+    let mut area = 0.0;
+    for i in 0..polygon.len() {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % polygon.len()];
+        area += a.x * b.y - b.x * a.y;
+    }
+    area
+}
+
+/// A point `b` forms an "ear" (a convex vertex whose triangle contains no
+/// other polygon vertex) if `area` (the polygon orientation) is CCW; mirrored
+/// logic for CW polygons.
+fn is_ear(
+    a: InkPoint,
+    b: InkPoint,
+    c: InkPoint,
+    polygon: &[InkPoint],
+    indices: &[u32],
+    area: f32,
+) -> bool {
+    let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let convex = if area > 0.0 {
+        cross > 1e-6
+    } else {
+        cross < -1e-6
     };
-
-    let mut vertices: Vec<InkPoint> = Vec::with_capacity(count * 2 + CAP_SEGMENTS * 2 + 2);
-    let mut left = Vec::with_capacity(count);
-    let mut right = Vec::with_capacity(count);
-    for (index, point) in points.iter().enumerate() {
-        let (tx, ty) = tangent_at(index);
-        let (nx, ny) = (-ty, tx);
-        let radius = radius_at(index);
-        left.push(vertices.len() as u32);
-        vertices.push(InkPoint::new(point.x + nx * radius, point.y + ny * radius));
-        right.push(vertices.len() as u32);
-        vertices.push(InkPoint::new(point.x - nx * radius, point.y - ny * radius));
+    if !convex {
+        return false;
     }
-
-    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(count * 2 + CAP_SEGMENTS * 4);
-    for index in 0..count - 1 {
-        let l0 = left[index];
-        let r0 = right[index];
-        let l1 = left[index + 1];
-        let r1 = right[index + 1];
-        triangles.push([l0, r0, r1]);
-        triangles.push([l0, r1, l1]);
+    // No other polygon vertex may lie inside the triangle (a, b, c).
+    for &index in indices {
+        let p = polygon[index as usize];
+        if p == a || p == b || p == c {
+            continue;
+        }
+        if point_in_triangle(p, a, b, c) {
+            return false;
+        }
     }
-
-    // End cap: semicircle from the left side through the forward tangent to
-    // the right side.
-    let (tx, ty) = tangent_at(count - 1);
-    add_cap(
-        &mut vertices,
-        &mut triangles,
-        left[count - 1],
-        right[count - 1],
-        CapGeometry {
-            center: points[count - 1],
-            radius: radius_at(count - 1),
-            normal: (-ty, tx),
-            tangent: (tx, ty),
-        },
-    );
-
-    // Start cap: semicircle from the right side through the backward tangent
-    // to the left side.
-    let (tx, ty) = tangent_at(0);
-    add_cap(
-        &mut vertices,
-        &mut triangles,
-        right[0],
-        left[0],
-        CapGeometry {
-            center: points[0],
-            radius: radius_at(0),
-            normal: (ty, -tx),
-            tangent: (-tx, -ty),
-        },
-    );
-
-    Outline {
-        vertices,
-        triangles,
-    }
+    true
 }
 
-/// Frame of a round cap: semicircle around `center` from `normal` to
-/// `-normal`, bulging towards `tangent`.
-struct CapGeometry {
-    center: InkPoint,
-    radius: f32,
-    normal: (f32, f32),
-    tangent: (f32, f32),
-}
-
-/// Appends a round cap as a triangle fan from `fan_root` to `fan_end` via
-/// interior semicircle vertices.
-fn add_cap(
-    vertices: &mut Vec<InkPoint>,
-    triangles: &mut Vec<[u32; 3]>,
-    fan_root: u32,
-    fan_end: u32,
-    cap: CapGeometry,
-) {
-    let mut chain = Vec::with_capacity(CAP_SEGMENTS + 1);
-    chain.push(fan_root);
-    for step in 1..CAP_SEGMENTS {
-        let angle = std::f32::consts::PI * step as f32 / CAP_SEGMENTS as f32;
-        let cos = angle.cos();
-        let sin = angle.sin();
-        let ox = cap.normal.0 * cos + cap.tangent.0 * sin;
-        let oy = cap.normal.1 * cos + cap.tangent.1 * sin;
-        chain.push(vertices.len() as u32);
-        vertices.push(InkPoint::new(
-            cap.center.x + ox * cap.radius,
-            cap.center.y + oy * cap.radius,
-        ));
-    }
-    chain.push(fan_end);
-    for index in 1..chain.len() - 1 {
-        triangles.push([chain[0], chain[index], chain[index + 1]]);
-    }
-}
-
-/// A filled disc (triangle fan around the ring) for a single-point stroke.
-fn disc(center: InkPoint, radius: f32) -> Outline {
-    let mut vertices = Vec::with_capacity(DISC_SEGMENTS);
-    for step in 0..DISC_SEGMENTS {
-        let angle = std::f32::consts::TAU * step as f32 / DISC_SEGMENTS as f32;
-        vertices.push(InkPoint::new(
-            center.x + radius * angle.cos(),
-            center.y + radius * angle.sin(),
-        ));
-    }
-    let mut triangles = Vec::with_capacity(DISC_SEGMENTS - 2);
-    for index in 1..DISC_SEGMENTS - 1 {
-        triangles.push([0, index as u32, (index + 1) as u32]);
-    }
-    Outline {
-        vertices,
-        triangles,
-    }
+fn point_in_triangle(p: InkPoint, a: InkPoint, b: InkPoint, c: InkPoint) -> bool {
+    let sign = |p1: InkPoint, p2: InkPoint, p3: InkPoint| -> f32 {
+        (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y)
+    };
+    let d1 = sign(p, a, b);
+    let d2 = sign(p, b, c);
+    let d3 = sign(p, c, a);
+    let has_neg = d1 < -1e-6 || d2 < -1e-6 || d3 < -1e-6;
+    let has_pos = d1 > 1e-6 || d2 > 1e-6 || d3 > 1e-6;
+    !(has_neg && has_pos)
 }

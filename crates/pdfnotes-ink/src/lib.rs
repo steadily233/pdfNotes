@@ -7,6 +7,7 @@
 //! [`InkCanvas`] and paints the resulting [`Stroke`]s.
 
 pub mod canvas;
+pub mod freehand;
 pub mod geometry;
 pub mod outline;
 pub mod smoothing;
@@ -17,6 +18,6 @@ pub use canvas::{
     MIN_HIGHLIGHTER_ALPHA, MIN_POINT_DISTANCE_PT, SELECTION_HIT_TOLERANCE_PT, Tool, palettes,
 };
 pub use geometry::InkPoint;
-pub use outline::{Outline, pressures_for_stroke, stroke_outline};
+pub use outline::{Outline, stroke_outline};
 pub use smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_stroke};
 pub use stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};

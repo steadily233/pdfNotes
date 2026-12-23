@@ -46,8 +46,9 @@ crates/
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
     src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
-    src/smoothing.rs           Stabilizer (input filter), smooth_stroke/smooth_scalars (Chaikin)
-    src/outline.rs             pressures_for_stroke (simulated pressure), stroke_outline (filled ribbon mesh)
+    src/freehand.rs            perfect-freehand port (getStrokePoints/getStrokeOutlinePoints, pressure sim)
+    src/smoothing.rs           Stabilizer (input filter), smooth_stroke/smooth_scalars (Chaikin, optional)
+    src/outline.rs             stroke_outline (perfect-freehand polygon -> triangulated mesh)
     src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
@@ -167,16 +168,20 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
 `ERASER_RADIUS_PT + width/2`), splitting the stroke into pieces (crossing points and pressures
 are interpolated; the first piece keeps the original `StrokeId`, further pieces get fresh ids;
 one undo step per erase gesture).
-- `smoothing`: `Stabilizer::new(strength)` (0..=0.9, default 0.5; exponential input filter: `push(raw)`
-  returns smoothed point, first point passes through), `smooth_stroke(&points)` and
-  `smooth_scalars(&values)` (3 Chaikin passes, keep endpoints, <3 values unchanged, length doubles per
-  pass so points and pressures stay aligned).
-- `outline` (Excalidraw/perfect-freehand-inspired ink rendering): `pressures_for_stroke(points,
-  width_pt)` simulates pressure (0.25..=1) from sample spacing (fast = thin), smoothed and tapered
-  at both ends; `stroke_outline(&Stroke) -> Outline { vertices: Vec<InkPoint>, triangles: Vec<[u32;3]> }`
-  builds a filled variable-width ribbon with round caps (pen thinning 0.5, highlighter 0.15;
-  stored pressures, or simulated on the fly for live strokes; 1-point strokes become a disc).
-  The desktop app paints the mesh with `egui::Mesh` (concave-safe, unlike `PathShape`).
+- `smoothing`: `Stabilizer::new(strength)` (0..=0.9, **default 0.0 = off**; exponential input
+  filter: `push(raw)` returns the smoothed point, first point passes through). `smooth_stroke` /
+  `smooth_scalars` (3 Chaikin passes) are kept as optional helpers but are **not** used by the
+  commit path anymore — the Excalidraw look comes from `freehand`.
+- `freehand` (faithful Rust port of `perfect-freehand`, the algorithm behind Excalidraw):
+  `stroke_polygon(points, pressures: Option<&[f32]>, width_pt, thinning) -> Vec<(f32,f32)>` returns
+  the closed outline polygon (variable width, round caps, rounded sharp corners, speed-simulated
+  pressure). Defaults match Excalidraw: thinning 0.6 (pen) / 0.15 (highlighter), smoothing 0.5,
+  streamline 0.5, easeOutSine easing; `size = width_pt / sqrt(2)` so the medium-pressure width is
+  the nominal `width_pt`. Pressure is simulated from velocity when no real pressures are given.
+- `outline`: `stroke_outline(&Stroke) -> Outline { vertices, triangles }` builds the perfect-freehand
+  polygon, `simplify_polygon` removes duplicate/collinear vertices (needed for clean ear clipping),
+  and `triangulate` ear-clips it into a fillable mesh. The desktop app paints it via `egui::Mesh`
+  (concave-safe).
 - `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `size()`, `set_size`,
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
@@ -203,16 +208,19 @@ one undo step per erase gesture).
   alpha 255 -> default 120, otherwise clamped to `MIN_HIGHLIGHTER_ALPHA=16..=MAX_HIGHLIGHTER_ALPHA=200`).
   `palettes::{PEN, HIGHLIGHTER, for_tool(Tool)}`: 5 presets each (pen: black, blue, red, green,
   purple; highlighter: yellow, green, pink, blue, orange), first entry = default.
-- Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (reset at pointer_down),
-  kept if >= `MIN_POINT_DISTANCE_PT` from the last sample (the live preview shows these stabilized
-  points); on `pointer_up` the last raw pointer position is appended (so the stroke ends at the pen
-  despite stabilizer lag), pressures are simulated + smoothed (`pressures_for_stroke`,
-  `smooth_scalars`) and `smooth_stroke` refines the polyline; committed `Stroke.pressures` has the
-  same length as `points`. New strokes use `Tool::stroke_style(canvas.size())`; existing strokes keep
+- Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (off by default), kept if
+  >= `MIN_POINT_DISTANCE_PT` from the last sample; on `pointer_up` the last raw pointer position is
+  appended (stroke ends at the pen). The centerline is stored **raw** — smoothing (streamline) and
+  variable width happen in `stroke_outline` via `freehand`. `Stroke.pressures` is empty unless the
+  gesture carried real stylus pressure (aligned to `points`); otherwise pressure is simulated from
+  speed at render time. New strokes use `Tool::stroke_style(canvas.size())`; existing strokes keep
   their width.
 - Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
-  apart; all points clamp to the page. **Eraser is object-based**: removes whole strokes whose
-  polyline is within `ERASER_RADIUS_PT` (8) + `width_pt/2`; one gesture = one undo step.
+  apart; all points clamp to the page. **Eraser default is partial** (Excalidraw behaviour): it
+  erases only the touched part, splitting strokes at the eraser circle (`ERASER_RADIUS_PT` 8 +
+  `width_pt/2`, interpolated crossing points/pressures); a fast drag erases along the trajectory
+  between samples (no gaps). `EraserMode::Object` removes whole touched strokes. One gesture = one
+  undo step.
   **Lasso**: polygon (>= 3 points) selects current-page strokes with a point inside or a segment
   crossing the polygon; dragging a selected stroke (within `SELECTION_HIT_TOLERANCE_PT` 6 + width/2)
   moves the whole selection (clamped, one undo step); `delete_selection` removes it.

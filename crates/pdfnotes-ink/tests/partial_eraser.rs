@@ -39,9 +39,10 @@ fn x_bounds(stroke: &Stroke) -> (f32, f32) {
 }
 
 #[test]
-fn default_eraser_mode_is_whole_object() {
+fn default_eraser_mode_is_partial() {
+    // Excalidraw's eraser erases only the touched part by default.
     let canvas = InkCanvas::new(0);
-    assert_eq!(canvas.eraser_mode(), EraserMode::Object);
+    assert_eq!(canvas.eraser_mode(), EraserMode::Partial);
 }
 
 #[test]

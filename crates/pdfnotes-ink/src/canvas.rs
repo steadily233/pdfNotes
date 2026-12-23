@@ -8,8 +8,7 @@
 use pdfnotes_core::PageSize;
 
 use crate::geometry::{InkPoint, distance_to_polyline, point_in_polygon, segments_intersect};
-use crate::outline::pressures_for_stroke;
-use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_scalars, smooth_stroke};
+use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer};
 use crate::stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};
 
 /// Radius of the object eraser in PDF points.
@@ -134,7 +133,11 @@ enum Interaction {
         /// terminated exactly at the raw pointer position).
         last_pressure: Option<f32>,
     },
-    Erasing,
+    Erasing {
+        /// Previous erase point, so a fast drag erases along the segment
+        /// between samples instead of leaving gaps.
+        last: Option<InkPoint>,
+    },
     Lasso {
         points: Vec<InkPoint>,
     },
@@ -186,7 +189,7 @@ impl InkCanvas {
             next_id: 1,
             page,
             tool: Tool::Pen,
-            eraser_mode: EraserMode::Object,
+            eraser_mode: EraserMode::Partial,
             size: StrokeSize::Medium,
             pen_color: StrokeStyle::PEN.color,
             highlighter_color: StrokeStyle::HIGHLIGHTER.color,
@@ -455,7 +458,9 @@ impl InkCanvas {
             }
             Tool::Eraser => {
                 self.gesture_snapshot = Some(self.strokes.clone());
-                self.interaction = Interaction::Erasing;
+                self.interaction = Interaction::Erasing {
+                    last: Some(clamped),
+                };
                 self.erase_at(clamped);
             }
             Tool::Lasso => {
@@ -526,9 +531,29 @@ impl InkCanvas {
                 }
                 self.interaction = drawing;
             }
-            erasing @ Interaction::Erasing => {
-                self.interaction = erasing;
+            erasing @ Interaction::Erasing { .. } => {
+                let previous = match erasing {
+                    Interaction::Erasing { last } => last,
+                    _ => None,
+                };
+                if let Some(previous) = previous {
+                    // Erase along the path between samples so quick drags
+                    // leave no gaps (sample at most half a radius apart).
+                    let step = (ERASER_RADIUS_PT / 2.0).max(0.5);
+                    let length = previous.distance_to(clamped);
+                    let segments = ((length / step).ceil() as usize).max(1);
+                    for index in 1..segments {
+                        let t = index as f32 / segments as f32;
+                        self.erase_at(InkPoint::new(
+                            previous.x + (clamped.x - previous.x) * t,
+                            previous.y + (clamped.y - previous.y) * t,
+                        ));
+                    }
+                }
                 self.erase_at(clamped);
+                self.interaction = Interaction::Erasing {
+                    last: Some(clamped),
+                };
             }
             mut lasso @ Interaction::Lasso { .. } => {
                 if let Interaction::Lasso { points } = &mut lasso {
@@ -549,7 +574,7 @@ impl InkCanvas {
     /// Handles the release of the primary button, committing the gesture.
     pub fn pointer_up(&mut self) {
         match std::mem::replace(&mut self.interaction, Interaction::Idle) {
-            Interaction::Idle | Interaction::Erasing | Interaction::Moving { .. } => {
+            Interaction::Idle | Interaction::Erasing { .. } | Interaction::Moving { .. } => {
                 self.gesture_snapshot = None;
             }
             Interaction::Drawing {
@@ -570,17 +595,16 @@ impl InkCanvas {
                         pressures.push(last_pressure.unwrap_or(0.5));
                     }
                 }
-                // Real stylus pressure is used when the gesture carried any,
-                // otherwise ballpoint-like pressure is simulated from the
-                // sampling speed. Points and pressures are refined together
-                // into a smooth curve.
-                let raw_pressures = if has_real_pressure && pressures.len() == stroke.points.len() {
+                // Store the raw sampled points. The Excalidraw-like smoothing
+                // (streamline) and variable width happen in `stroke_outline`;
+                // no Chaikin refinement is applied to the stored centerline.
+                // Real stylus pressure is kept when a gesture carried any,
+                // otherwise pressure is simulated from speed at render time.
+                stroke.pressures = if has_real_pressure && pressures.len() == stroke.points.len() {
                     pressures
                 } else {
-                    pressures_for_stroke(&stroke.points, stroke.style.width_pt)
+                    Vec::new()
                 };
-                stroke.pressures = smooth_scalars(&raw_pressures);
-                stroke.points = smooth_stroke(&stroke.points);
                 self.strokes.push(stroke);
                 self.revision += 1;
             }

@@ -118,6 +118,7 @@ fn an_erased_stroke_is_removed_from_the_saved_pdf() {
 
     {
         let canvas = session.ink_mut();
+        canvas.set_eraser_mode(pdfnotes_ink::EraserMode::Object);
         canvas.set_tool(Tool::Eraser);
         canvas.pointer_down(InkPoint::new(100.0, 100.0), page_size());
         canvas.pointer_up();
@@ -426,6 +427,7 @@ fn saved_strokes_can_be_erased_after_reopening_and_the_erase_persists() {
     // Erase the loaded stroke, save, and check the PDF is clean again.
     {
         let ink = reopened.ink_mut();
+        ink.set_eraser_mode(pdfnotes_ink::EraserMode::Object);
         ink.set_tool(pdfnotes_ink::Tool::Eraser);
         ink.pointer_down(pdfnotes_ink::InkPoint::new(85.0, 20.0), size);
         ink.pointer_up();

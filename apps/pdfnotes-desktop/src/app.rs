@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    EraserMode, InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes, stroke_outline,
+    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes,
+    stroke_outline,
 };
 use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
@@ -1412,7 +1413,45 @@ impl PreviewApp {
             self.paint_ink(&painter, tab_id, pane_index, page, page_rect);
         }
 
+        self.paint_eraser_cursor(ctx, &painter, pane_index, rect);
         self.paint_scrollbar_bars(ui, pane_index, rect, &painter);
+    }
+
+    /// Subtle circle showing the eraser's radius while the eraser tool is
+    /// active and the pointer hovers this pane.
+    fn paint_eraser_cursor(
+        &self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        pane_index: usize,
+        rect: egui::Rect,
+    ) {
+        if pane_index != self.focused_pane {
+            return;
+        }
+        let Some(tab_id) = self.panes[pane_index].tab else {
+            return;
+        };
+        let Some(tab) = self.tab(tab_id) else {
+            return;
+        };
+        if tab.session.ink().tool() != Tool::Eraser {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+        else {
+            return;
+        };
+        if !rect.contains(pos) {
+            return;
+        }
+        let radius = (ERASER_RADIUS_PT * self.panes[pane_index].state.zoom()).max(8.0);
+        painter.circle_stroke(pos, radius, egui::Stroke::new(1.5, theme::c(ctx).accent));
+        painter.circle_stroke(
+            pos,
+            radius,
+            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(160)),
+        );
     }
 
     /// Horizontal scrollbar (when zoomed wider than the viewport) and a thin
