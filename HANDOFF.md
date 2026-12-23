@@ -55,7 +55,15 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
-### Latest change: docked tab bar
+### Latest change: dark mode
+
+- **Dark mode** (`theme::Mode::{Light, Dark}`, persisted in egui context data): Settings popover
+  "Dark mode" checkbox and `Cmd/Ctrl+Shift+D` toggle. Chrome goes dark (canvas #1E1F22, toolbar
+  #2A2C30, tab bar #252629, accent #4C8DFF, light scrollbars/shadows) while the page paper stays
+  white (rasterized document). `theme.rs` now exposes `theme::c(ctx) -> Palette` and
+  `page_shadow(ctx)`/`toolbar_frame(ctx)`/`popup_frame(ctx)`; `theme::apply` re-runs on toggle.
+
+### Previous change: docked tab bar
 
 - Tabs now live in a proper **docked tab bar at the very top of the window**
   (`egui::TopBottomPanel::top("tab-bar")`): tab chips (focused = white with accent title, other split

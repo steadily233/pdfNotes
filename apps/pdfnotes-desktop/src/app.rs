@@ -619,6 +619,10 @@ impl PreviewApp {
             }
             return;
         }
+        if command && shift && ctx.input(|i| i.key_pressed(egui::Key::D)) {
+            theme::toggle(ctx);
+            return;
+        }
         if command
             && ctx.input(|i| i.key_pressed(egui::Key::Z))
             && let Some(ink) = self.ink_mut()
@@ -725,6 +729,7 @@ impl PreviewApp {
     /// error pills. `canvas_top` is the top edge of the canvas area (below the
     /// docked tab bar, or 0 when no document is open).
     fn overlay(&mut self, ctx: &egui::Context, canvas_top: f32) {
+        let p = theme::c(ctx);
         const STATUS_TTL_SECS: f64 = 1.5;
         if let Some((message, shown_at)) = self.status.clone() {
             if self.now_secs - shown_at < STATUS_TTL_SECS {
@@ -733,12 +738,12 @@ impl PreviewApp {
                     .interactable(false)
                     .show(ctx, |ui| {
                         egui::Frame::NONE
-                            .fill(theme::TOOLBAR_FILL)
-                            .stroke(egui::Stroke::new(1.0, theme::TOOLBAR_BORDER))
+                            .fill(p.toolbar_fill)
+                            .stroke(egui::Stroke::new(1.0, p.toolbar_border))
                             .corner_radius(egui::CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(12, 6))
                             .show(ui, |ui| {
-                                ui.colored_label(theme::TEXT_WEAK, message);
+                                ui.colored_label(p.text_weak, message);
                             });
                     });
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.25));
@@ -755,11 +760,11 @@ impl PreviewApp {
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(theme::ERROR_FILL)
+                        .fill(p.error_fill)
                         .corner_radius(egui::CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(12, 6))
                         .show(ui, |ui| {
-                            ui.colored_label(theme::ERROR_TEXT, error);
+                            ui.colored_label(p.error_text, error);
                         });
                 });
         }
@@ -768,7 +773,7 @@ impl PreviewApp {
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, canvas_top + 14.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                theme::toolbar_frame().show(ui, |ui| {
+                theme::toolbar_frame(ctx).show(ui, |ui| {
                     self.floating_toolbar(ctx, ui);
                 });
             });
@@ -778,7 +783,7 @@ impl PreviewApp {
                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, below_top))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    theme::popup_frame().show(ui, |ui| match self.popover {
+                    theme::popup_frame(ctx).show(ui, |ui| match self.popover {
                         Popover::None => {}
                         Popover::Settings => self.settings_popover(ui),
                         Popover::AddPage => self.add_page_popover(ctx, ui),
@@ -953,7 +958,7 @@ impl PreviewApp {
                                 self.focused_state().page_count()
                             ))
                             .size(13.0)
-                            .color(theme::TEXT_WEAK),
+                            .color(theme::c(ctx).text_weak),
                         )
                         .sense(egui::Sense::click()),
                     )
@@ -970,6 +975,7 @@ impl PreviewApp {
     /// (active tab white with accent title, `×` closes, Cmd/Ctrl+W) and the
     /// split-screen toggle pinned to the right end.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::c(ui.ctx());
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
         let focused_tab = self.panes[self.focused_pane].tab;
         let other_tab = if self.split {
@@ -987,14 +993,14 @@ impl PreviewApp {
                 let is_focused = focused_tab == Some(tab.id);
                 let is_other = other_tab == Some(tab.id);
                 let fill = if is_focused {
-                    theme::TOOLBAR_FILL
+                    p.toolbar_fill
                 } else if is_other {
-                    theme::TAB_SECONDARY_FILL
+                    p.tab_secondary_fill
                 } else {
                     egui::Color32::TRANSPARENT
                 };
                 let border = if is_focused {
-                    theme::TOOLBAR_BORDER
+                    p.toolbar_border
                 } else {
                     egui::Color32::TRANSPARENT
                 };
@@ -1013,13 +1019,13 @@ impl PreviewApp {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
                         let label = ui
                             .add(
-                                egui::Label::new(egui::RichText::new(title).size(12.5).color(
-                                    if is_focused {
-                                        theme::ACCENT
+                                egui::Label::new(
+                                    egui::RichText::new(title).size(12.5).color(if is_focused {
+                                        p.accent
                                     } else {
-                                        theme::TEXT
-                                    },
-                                ))
+                                        p.text
+                                    }),
+                                )
                                 .sense(egui::Sense::click()),
                             )
                             .on_hover_text("Show in this pane");
@@ -1029,7 +1035,7 @@ impl PreviewApp {
                         let close_label = ui
                             .add(
                                 egui::Label::new(
-                                    egui::RichText::new("×").size(15.0).color(theme::TEXT_WEAK),
+                                    egui::RichText::new("×").size(15.0).color(p.text_weak),
                                 )
                                 .sense(egui::Sense::click()),
                             )
@@ -1056,7 +1062,7 @@ impl PreviewApp {
         ui.painter().hline(
             ui.clip_rect().x_range(),
             ui.clip_rect().bottom() - 0.5,
-            egui::Stroke::new(1.0, theme::TOOLBAR_BORDER),
+            egui::Stroke::new(1.0, p.toolbar_border),
         );
 
         if toggle_split {
@@ -1072,12 +1078,13 @@ impl PreviewApp {
 
     /// Content of the settings popover: stabiliser strength and eraser mode.
     fn settings_popover(&mut self, ui: &mut egui::Ui) {
+        let p = theme::c(ui.ctx());
         let has_document = self.focused_tab().is_some();
         ui.set_min_width(240.0);
         ui.label(
             egui::RichText::new("Settings")
                 .size(13.0)
-                .color(theme::TEXT_WEAK),
+                .color(p.text_weak),
         );
         ui.add_space(6.0);
 
@@ -1127,7 +1134,7 @@ impl PreviewApp {
         ui.label(
             egui::RichText::new("Insert page after this one")
                 .size(12.5)
-                .color(theme::TEXT_WEAK),
+                .color(theme::c(ctx).text_weak),
         );
         ui.add_space(4.0);
         if icons::menu_item(ui, Icon::PageBlank, "Blank page", has_document) {
@@ -1146,7 +1153,7 @@ impl PreviewApp {
         ui.label(
             egui::RichText::new("New notebook (A4 PDF)")
                 .size(12.5)
-                .color(theme::TEXT_WEAK),
+                .color(theme::c(ctx).text_weak),
         );
         ui.add_space(4.0);
         if icons::menu_item(ui, Icon::PageBlank, "Blank notebook", true) {
@@ -1233,6 +1240,7 @@ impl PreviewApp {
     /// The divider can be dragged to resize the panes; the focused pane gets a
     /// subtle accent frame.
     fn workspace(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let p = theme::c(ctx);
         let (rect, _response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -1284,16 +1292,16 @@ impl PreviewApp {
                 line,
                 egui::CornerRadius::ZERO,
                 if divider_active {
-                    theme::ACCENT
+                    p.accent
                 } else {
-                    theme::TOOLBAR_BORDER
+                    p.toolbar_border
                 },
             );
             let focused_rect = if self.focused_pane == 0 { left } else { right };
             painter.rect_stroke(
                 focused_rect.shrink(1.0),
                 egui::CornerRadius::ZERO,
-                egui::Stroke::new(2.0, theme::FOCUS_BORDER),
+                egui::Stroke::new(2.0, p.focus_border),
                 egui::StrokeKind::Inside,
             );
         } else {
@@ -1308,6 +1316,7 @@ impl PreviewApp {
         pane_index: usize,
         rect: egui::Rect,
     ) {
+        let p = theme::c(ctx);
         self.panes[pane_index]
             .state
             .set_viewport_size(rect.width(), rect.height());
@@ -1346,7 +1355,7 @@ impl PreviewApp {
         self.handle_pointer(ui, pane_index, rect);
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::CANVAS_BACKGROUND);
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, p.canvas_background);
 
         let Some(tab_id) = self.panes[pane_index].tab else {
             let hint = if self.split && pane_index == 1 {
@@ -1359,7 +1368,7 @@ impl PreviewApp {
                 egui::Align2::CENTER_CENTER,
                 hint,
                 egui::FontId::proportional(if self.split { 14.0 } else { 17.0 }),
-                theme::TEXT_WEAK,
+                p.text_weak,
             );
             return;
         };
@@ -1381,8 +1390,8 @@ impl PreviewApp {
             };
             let page_rect =
                 egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(width, height));
-            painter.add(theme::page_shadow().as_shape(page_rect, egui::CornerRadius::ZERO));
-            painter.rect_filled(page_rect, egui::CornerRadius::ZERO, theme::PAGE_FILL);
+            painter.add(theme::page_shadow(ctx).as_shape(page_rect, egui::CornerRadius::ZERO));
+            painter.rect_filled(page_rect, egui::CornerRadius::ZERO, p.page_fill);
             let texture = self
                 .tab(tab_id)
                 .and_then(|tab| tab.textures.get(&page))
@@ -1415,6 +1424,7 @@ impl PreviewApp {
         canvas_rect: egui::Rect,
         painter: &egui::Painter,
     ) {
+        let p = theme::c(painter.ctx());
         if self.panes[pane_index].tab.is_none() {
             return;
         }
@@ -1447,16 +1457,16 @@ impl PreviewApp {
                 egui::pos2(handle_x, track.min.y),
                 egui::vec2(handle_width, track.height()),
             );
-            painter.rect_filled(track, egui::CornerRadius::same(4), theme::SCROLLBAR_TRACK);
+            painter.rect_filled(track, egui::CornerRadius::same(4), p.scrollbar_track);
             let response = ui.interact(
                 handle,
                 egui::Id::new(("h-scrollbar", pane_index)),
                 egui::Sense::click_and_drag(),
             );
             let colour = if response.dragged() || response.hovered() {
-                theme::SCROLLBAR_HANDLE_ACTIVE
+                p.scrollbar_handle_active
             } else {
-                theme::SCROLLBAR_HANDLE
+                p.scrollbar_handle
             };
             painter.rect_filled(handle, egui::CornerRadius::same(4), colour);
             if response.dragged() && travel > 0.0 {
@@ -1493,16 +1503,16 @@ impl PreviewApp {
                 egui::pos2(track.min.x, handle_y),
                 egui::vec2(track.width(), handle_height),
             );
-            painter.rect_filled(track, egui::CornerRadius::same(4), theme::SCROLLBAR_TRACK);
+            painter.rect_filled(track, egui::CornerRadius::same(4), p.scrollbar_track);
             let response = ui.interact(
                 handle,
                 egui::Id::new(("v-scrollbar", pane_index)),
                 egui::Sense::click_and_drag(),
             );
             let colour = if response.dragged() || response.hovered() {
-                theme::SCROLLBAR_HANDLE_ACTIVE
+                p.scrollbar_handle_active
             } else {
-                theme::SCROLLBAR_HANDLE
+                p.scrollbar_handle
             };
             painter.rect_filled(handle, egui::CornerRadius::same(4), colour);
             if response.dragged() && travel > 0.0 {
@@ -1707,6 +1717,7 @@ impl PreviewApp {
         page: usize,
         page_rect: egui::Rect,
     ) {
+        let p = theme::c(painter.ctx());
         let Some(tab) = self.tab(tab_id) else {
             return;
         };
@@ -1748,7 +1759,7 @@ impl PreviewApp {
                 painter.rect_stroke(
                     bounds,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(1.5, theme::SELECTION),
+                    egui::Stroke::new(1.5, p.selection),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -1761,7 +1772,7 @@ impl PreviewApp {
             painter.rect_filled(
                 egui::Rect::from_center_size(centre, egui::vec2(10.0, 10.0)),
                 egui::CornerRadius::same(2),
-                theme::ACCENT,
+                p.accent,
             );
             painter.rect_stroke(
                 egui::Rect::from_center_size(centre, egui::vec2(10.0, 10.0)),
@@ -1777,7 +1788,7 @@ impl PreviewApp {
             let screen_points: Vec<egui::Pos2> = points.iter().map(to_screen).collect();
             painter.add(egui::Shape::closed_line(
                 screen_points,
-                egui::Stroke::new(1.5, theme::SELECTION),
+                egui::Stroke::new(1.5, p.selection),
             ));
         }
     }
@@ -1811,7 +1822,7 @@ impl eframe::App for PreviewApp {
             let response = egui::TopBottomPanel::top("tab-bar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::TAB_BAR_FILL)
+                        .fill(theme::c(ctx).tab_bar_fill)
                         .inner_margin(egui::Margin::symmetric(10, 5)),
                 )
                 .show_separator_line(false)
@@ -1883,8 +1894,8 @@ fn paint_loading_placeholder(
         egui::pos2(page_rect.min.x, band_top),
         egui::pos2(page_rect.max.x, band_top + band_height),
     );
-    let base = theme::PAGE_FILL;
-    let shimmer = egui::Color32::from_rgb(0xF1, 0xF3, 0xF7);
+    let base = theme::c(ctx).page_fill;
+    let shimmer = theme::c(ctx).loading_shimmer;
     painter.rect_filled(page_rect, egui::CornerRadius::ZERO, base);
     let clipped_band = band.intersect(page_rect);
     if clipped_band.height() > 0.0 {
@@ -1895,7 +1906,7 @@ fn paint_loading_placeholder(
         egui::Align2::CENTER_CENTER,
         format!("Rendering page {}…", page + 1),
         egui::FontId::proportional(15.0),
-        theme::TEXT_WEAK,
+        theme::c(ctx).text_weak,
     );
     ctx.request_repaint_after(std::time::Duration::from_millis(40));
 }

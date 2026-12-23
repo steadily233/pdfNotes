@@ -55,7 +55,7 @@ apps/
   pdfnotes-desktop/            eframe/egui preview GUI (binary `pdfnotes-desktop`)
     src/app.rs                 PreviewApp: floating toolbar, canvas, input -> ViewerState
     src/icons.rs               minimal vector icons drawn with egui's painter + icon buttons
-    src/theme.rs               light GoodNotes-like theme (colors, shadows, frames)
+    src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
     src/worker.rs              background render thread (mpsc)
     src/main.rs                window setup, optional `[file.pdf]` argument
 docs/CODEBASE.md               this file
@@ -225,7 +225,12 @@ one undo step per erase gesture).
   rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
   vector icons (`icons::icon_button`): Open, NewNotebook, Pen/Marker/Eraser/Lasso, S/M/L dots,
   colour swatches (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage,
-  Settings, plus the page indicator (`n / m`, click or `G` to jump). Above the canvas, docked to the
+  Settings, plus the page indicator (`n / m`, click or `G` to jump). The app has a **dark mode**
+  (`theme::Mode::{Light, Dark}`, stored in egui context data): the Settings popover has a "Dark
+  mode" checkbox and `Cmd/Ctrl+Shift+D` toggles it. Chrome (canvas, toolbar, tab bar, popovers,
+  scrollbars, focus frame) switches between light and dark; the page *paper* stays white (it is the
+  rasterized document). All colours live in `theme::c(ctx) -> Palette`; shadows/frames take `ctx`
+  (`theme::page_shadow(ctx)`, `theme::toolbar_frame(ctx)`, …). Above the canvas, docked to the
   very top of the window, is the **tab bar** (`egui::TopBottomPanel::top("tab-bar")`,
   `theme::TAB_BAR_FILL`, bottom hairline, shown while at least one tab is open): one tab chip per
   open document (white with accent title when focused, `TAB_SECONDARY_FILL` when shown in the other

@@ -59,22 +59,23 @@ pub fn icon_button(
     enabled: bool,
     tooltip: &str,
 ) -> bool {
+    let p = theme::c(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(vec2(BUTTON_SIZE, BUTTON_SIZE), egui::Sense::click());
     let hovered = enabled && response.hovered();
     let background = if selected && enabled {
-        theme::ACCENT
+        p.accent
     } else if hovered {
-        theme::ACCENT_SOFT
+        p.accent_soft
     } else {
         Color32::TRANSPARENT
     };
     let color = if !enabled {
-        theme::ICON_DISABLED
+        p.icon_disabled
     } else if selected {
-        theme::ICON_ACTIVE
+        p.icon_active
     } else {
-        theme::TEXT
+        p.text
     };
     {
         let painter = ui.painter();
@@ -96,6 +97,7 @@ pub fn color_swatch_button(
     enabled: bool,
     tooltip: &str,
 ) -> bool {
+    let p = theme::c(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(vec2(BUTTON_SIZE - 6.0, BUTTON_SIZE), egui::Sense::click());
     let hovered = enabled && response.hovered();
@@ -104,7 +106,7 @@ pub fn color_swatch_button(
     {
         let painter = ui.painter();
         if hovered {
-            painter.circle_filled(center, radius + 5.0, theme::ACCENT_SOFT);
+            painter.circle_filled(center, radius + 5.0, p.accent_soft);
         }
         let fill = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a);
         painter.circle_filled(center, radius, fill);
@@ -114,7 +116,7 @@ pub fn color_swatch_button(
             Stroke::new(1.0, Color32::from_black_alpha(60)),
         );
         if selected {
-            painter.circle_stroke(center, radius + 3.0, Stroke::new(2.0, theme::ACCENT));
+            painter.circle_stroke(center, radius + 3.0, Stroke::new(2.0, p.accent));
         }
     }
     let response = response.on_hover_text(tooltip);
@@ -124,17 +126,14 @@ pub fn color_swatch_button(
 /// A full-width row for popover menus: icon on the left, label text next to
 /// it. Returns `true` when clicked.
 pub fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> bool {
+    let p = theme::c(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(vec2(220.0, 36.0), egui::Sense::click());
     let hovered = enabled && response.hovered();
-    let color = if enabled {
-        theme::TEXT
-    } else {
-        theme::ICON_DISABLED
-    };
+    let color = if enabled { p.text } else { p.icon_disabled };
     {
         let painter = ui.painter();
         if hovered {
-            painter.rect_filled(rect, egui::CornerRadius::same(8), theme::ACCENT_SOFT);
+            painter.rect_filled(rect, egui::CornerRadius::same(8), p.accent_soft);
         }
         let icon_rect =
             Rect::from_center_size(pos2(rect.min.x + 18.0, rect.center().y), vec2(18.0, 18.0));
