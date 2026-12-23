@@ -473,7 +473,28 @@ fn build_annotation(
     index: usize,
 ) -> ObjectId {
     let (rect, bbox) = annotation_boxes(stroke, page_height);
-    let appearance = build_appearance(stroke, bbox, page_height);
+    // Highlighters paint with multiply blending and their stored alpha, so
+    // text underneath stays visible (in PDF terms this is an ExtGState).
+    let (resources, content) = if stroke.style.kind == StrokeKind::Highlighter {
+        let state = dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+            "ca" => real(opacity(&stroke.style)),
+        };
+        let state_id = doc.add_object(state);
+        let resources = dictionary! {
+            "ExtGState" => dictionary! { "H" => Object::Reference(state_id) },
+        };
+        (
+            resources,
+            build_appearance(stroke, bbox, page_height, Some("H")),
+        )
+    } else {
+        (
+            dictionary! {},
+            build_appearance(stroke, bbox, page_height, None),
+        )
+    };
     // The form's own coordinate space starts at the origin: its /BBox is the
     // ink extent translated to (0, 0). Viewers map /BBox onto /Rect.
     let form_bbox = [0.0, 0.0, bbox[2] - bbox[0], bbox[3] - bbox[1]];
@@ -483,9 +504,9 @@ fn build_annotation(
             "Subtype" => "Form",
             "FormType" => 1,
             "BBox" => real_array(&form_bbox),
-            "Resources" => dictionary! {},
+            "Resources" => resources,
         },
-        appearance,
+        content,
     ));
 
     doc.add_object(dictionary! {
@@ -569,8 +590,16 @@ fn annotation_boxes(stroke: &Stroke, page_height: f32) -> ([f32; 4], [f32; 4]) {
 /// universally supported than a triangle mesh, and some viewers (hayro, Chrome)
 /// only paint annotation appearances reliably when at least one path is active
 /// outside the `q`/`Q` pair before `f*`.
-fn build_appearance(stroke: &Stroke, bbox: [f32; 4], page_height: f32) -> Vec<u8> {
+fn build_appearance(
+    stroke: &Stroke,
+    bbox: [f32; 4],
+    page_height: f32,
+    gstate: Option<&str>,
+) -> Vec<u8> {
     let mut out = String::new();
+    if let Some(name) = gstate {
+        out.push_str(&format!("/{name} gs\n"));
+    }
     let color = stroke.style.color;
     push_number(&mut out, channel(color.r));
     out.push(' ');

@@ -29,6 +29,16 @@ pub const MIN_HIGHLIGHTER_ALPHA: u8 = 16;
 /// translucent so text underneath remains readable).
 pub const MAX_HIGHLIGHTER_ALPHA: u8 = 200;
 
+/// How the eraser treats a touched stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EraserMode {
+    /// Remove the whole stroke (default).
+    #[default]
+    Object,
+    /// Remove only the part under the eraser, splitting the stroke into pieces.
+    Partial,
+}
+
 /// The active tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -98,6 +108,15 @@ pub mod palettes {
     }
 }
 
+/// State of an interactive (drag) scale gesture.
+#[derive(Debug, Clone, PartialEq)]
+struct ScaleGesture {
+    snapshot: Vec<Stroke>,
+    /// Ids of the scaled strokes (selection at gesture start).
+    selection: Vec<StrokeId>,
+    centre: (f32, f32),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Interaction {
     Idle,
@@ -106,6 +125,14 @@ enum Interaction {
         /// Clamped raw pointer position of the latest sample (used to end the
         /// committed stroke exactly at the pen position despite stabilizer lag).
         last_raw: InkPoint,
+        /// Real stylus pressures collected so far, aligned with `stroke.points`;
+        /// empty when the pointer has no pressure support.
+        pressures: Vec<f32>,
+        /// Whether any sample of this gesture carried a real pressure.
+        has_real_pressure: bool,
+        /// Clamped pressure of the latest sample (used when the stroke is
+        /// terminated exactly at the raw pointer position).
+        last_pressure: Option<f32>,
     },
     Erasing,
     Lasso {
@@ -129,6 +156,7 @@ pub struct InkCanvas {
     next_id: u64,
     page: usize,
     tool: Tool,
+    eraser_mode: EraserMode,
     size: StrokeSize,
     /// Colour used for new pen strokes.
     pen_color: Rgba8,
@@ -140,6 +168,9 @@ pub struct InkCanvas {
     /// Snapshot taken at the start of a mutating gesture; consumed by
     /// [`InkCanvas::record_undo`] on its first actual change.
     gesture_snapshot: Option<Vec<Stroke>>,
+    /// Snapshot + pivot of an interactive scale gesture (see
+    /// [`InkCanvas::begin_scale`]).
+    scale_gesture: Option<ScaleGesture>,
     undo: Vec<Vec<Stroke>>,
     redo: Vec<Vec<Stroke>>,
     /// Monotonic counter bumped on every change to the stroke list; lets
@@ -155,6 +186,7 @@ impl InkCanvas {
             next_id: 1,
             page,
             tool: Tool::Pen,
+            eraser_mode: EraserMode::Object,
             size: StrokeSize::Medium,
             pen_color: StrokeStyle::PEN.color,
             highlighter_color: StrokeStyle::HIGHLIGHTER.color,
@@ -162,6 +194,7 @@ impl InkCanvas {
             selection: Vec::new(),
             interaction: Interaction::Idle,
             gesture_snapshot: None,
+            scale_gesture: None,
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 0,
@@ -176,6 +209,16 @@ impl InkCanvas {
     /// The active tool.
     pub const fn tool(&self) -> Tool {
         self.tool
+    }
+
+    /// How the eraser treats touched strokes (whole object or partial split).
+    pub const fn eraser_mode(&self) -> EraserMode {
+        self.eraser_mode
+    }
+
+    /// Sets the eraser mode. Does not affect existing strokes.
+    pub fn set_eraser_mode(&mut self, mode: EraserMode) {
+        self.eraser_mode = mode;
     }
 
     /// The size preset used for new pen and highlighter strokes.
@@ -345,8 +388,26 @@ impl InkCanvas {
     /// * The lasso starts moving the selection when `point` touches a selected
     ///   stroke, otherwise it starts a new selection polygon.
     pub fn pointer_down(&mut self, point: InkPoint, page_size: PageSize) {
+        self.pointer_down_with_pressure(point, None, page_size);
+    }
+
+    /// Like [`InkCanvas::pointer_down`], but with an optional real pointer
+    /// pressure in `0..=1` (stylus / Apple Pencil / pen tablet; `None` for a
+    /// plain mouse or touch input).
+    ///
+    /// When a gesture carries real pressure samples, the committed stroke
+    /// stores them (smoothed) as [`crate::Stroke::pressures`] instead of the
+    /// speed-simulated pressures. Out-of-range values are clamped; non-finite
+    /// values are ignored.
+    pub fn pointer_down_with_pressure(
+        &mut self,
+        point: InkPoint,
+        pressure: Option<f32>,
+        page_size: PageSize,
+    ) {
         self.abort_interaction();
         let clamped = point.clamped(page_size);
+        let pressure = pressure.and_then(clamp_pressure);
 
         match self.tool {
             Tool::Pen | Tool::Highlighter => {
@@ -368,6 +429,9 @@ impl InkCanvas {
                         pressures: Vec::new(),
                     },
                     last_raw: clamped,
+                    pressures: pressure.map(|value| vec![value]).unwrap_or_default(),
+                    has_real_pressure: pressure.is_some(),
+                    last_pressure: pressure,
                 };
             }
             Tool::Eraser => {
@@ -401,18 +465,44 @@ impl InkCanvas {
 
     /// Handles pointer movement while the primary button is down.
     pub fn pointer_move(&mut self, point: InkPoint, page_size: PageSize) {
+        self.pointer_move_with_pressure(point, None, page_size);
+    }
+
+    /// Like [`InkCanvas::pointer_move`], but with an optional real pointer
+    /// pressure in `0..=1` (see [`InkCanvas::pointer_down_with_pressure`]).
+    pub fn pointer_move_with_pressure(
+        &mut self,
+        point: InkPoint,
+        pressure: Option<f32>,
+        page_size: PageSize,
+    ) {
         let clamped = point.clamped(page_size);
+        let pressure = pressure.and_then(clamp_pressure);
 
         match std::mem::replace(&mut self.interaction, Interaction::Idle) {
             Interaction::Idle => {}
             mut drawing @ Interaction::Drawing { .. } => {
                 // Stabilization only applies to drawing; other tools ignore it.
                 let stabilized = self.stabilizer.push(clamped);
-                if let Interaction::Drawing { stroke, last_raw } = &mut drawing {
+                if let Interaction::Drawing {
+                    stroke,
+                    last_raw,
+                    pressures,
+                    has_real_pressure,
+                    last_pressure,
+                } = &mut drawing
+                {
                     *last_raw = clamped;
+                    if let Some(value) = pressure {
+                        *has_real_pressure = true;
+                        *last_pressure = Some(value);
+                    }
                     let last = stroke.points.last().copied().unwrap_or(stabilized);
                     if last.distance_to(stabilized) >= MIN_POINT_DISTANCE_PT {
                         stroke.points.push(stabilized);
+                        if *has_real_pressure {
+                            pressures.push(pressure.or(*last_pressure).unwrap_or(0.5));
+                        }
                     }
                 }
                 self.interaction = drawing;
@@ -446,6 +536,9 @@ impl InkCanvas {
             Interaction::Drawing {
                 mut stroke,
                 last_raw,
+                mut pressures,
+                has_real_pressure,
+                last_pressure,
             } => {
                 self.record_undo();
                 // End the stroke at the actual pen position, not at the lagging
@@ -454,11 +547,20 @@ impl InkCanvas {
                     && last.distance_to(last_raw) >= MIN_POINT_DISTANCE_PT
                 {
                     stroke.points.push(last_raw);
+                    if has_real_pressure {
+                        pressures.push(last_pressure.unwrap_or(0.5));
+                    }
                 }
-                // Simulate ballpoint-like pressure from the sampling speed and
-                // refine points and pressures together into a smooth curve.
-                let pressures = pressures_for_stroke(&stroke.points, stroke.style.width_pt);
-                stroke.pressures = smooth_scalars(&pressures);
+                // Real stylus pressure is used when the gesture carried any,
+                // otherwise ballpoint-like pressure is simulated from the
+                // sampling speed. Points and pressures are refined together
+                // into a smooth curve.
+                let raw_pressures = if has_real_pressure && pressures.len() == stroke.points.len() {
+                    pressures
+                } else {
+                    pressures_for_stroke(&stroke.points, stroke.style.width_pt)
+                };
+                stroke.pressures = smooth_scalars(&raw_pressures);
                 stroke.points = smooth_stroke(&stroke.points);
                 self.strokes.push(stroke);
                 self.revision += 1;
@@ -476,6 +578,7 @@ impl InkCanvas {
     /// * Moving: the selected strokes return to where the gesture started.
     /// * Erasing: changes already made stay (they can be undone).
     pub fn cancel(&mut self) {
+        self.cancel_scale();
         let interaction = std::mem::replace(&mut self.interaction, Interaction::Idle);
         self.gesture_snapshot = None;
         if let Interaction::Moving {
@@ -511,6 +614,146 @@ impl InkCanvas {
     /// Deselects everything without touching the strokes.
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+    }
+
+    /// Bounding box of the selected strokes on the current page as
+    /// `(min_x, min_y, max_x, max_y)` in page points, or `None` when nothing
+    /// is selected.
+    pub fn selection_bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        let mut result: Option<(f32, f32, f32, f32)> = None;
+        for stroke in &self.strokes {
+            if stroke.page != self.page || !self.selection.contains(&stroke.id) {
+                continue;
+            }
+            if let Some((min_x, min_y, max_x, max_y)) = stroke.bounds() {
+                result = Some(match result {
+                    None => (min_x, min_y, max_x, max_y),
+                    Some((a, b, c, d)) => (a.min(min_x), b.min(min_y), c.max(max_x), d.max(max_y)),
+                });
+            }
+        }
+        result
+    }
+
+    /// Starts an interactive scale gesture: records the current strokes and
+    /// the pivot (centre of the selection bounds). Call
+    /// [`InkCanvas::scale_gesture`] while dragging, then
+    /// [`InkCanvas::end_scale`] (one undo step) or [`InkCanvas::cancel_scale`].
+    ///
+    /// Does nothing when nothing is selected.
+    pub fn begin_scale(&mut self) {
+        let Some((min_x, min_y, max_x, max_y)) = self.selection_bounds() else {
+            return;
+        };
+        let selection: Vec<StrokeId> = self
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.page == self.page && self.selection.contains(&stroke.id))
+            .map(|stroke| stroke.id)
+            .collect();
+        self.scale_gesture = Some(ScaleGesture {
+            snapshot: self.strokes.clone(),
+            selection,
+            centre: ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0),
+        });
+    }
+
+    /// Applies an absolute scale `factor` relative to the gesture's start
+    /// snapshot (live preview, no undo step yet). Does nothing without an
+    /// active gesture.
+    pub fn scale_gesture(&mut self, factor: f32, page_size: PageSize) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let Some(gesture) = self.scale_gesture.clone() else {
+            return;
+        };
+        let mut strokes = gesture.snapshot.clone();
+        for stroke in &mut strokes {
+            if !gesture.selection.contains(&stroke.id) {
+                continue;
+            }
+            let (cx, cy) = gesture.centre;
+            stroke.points = stroke
+                .points
+                .iter()
+                .map(|point| {
+                    InkPoint::new(cx + (point.x - cx) * factor, cy + (point.y - cy) * factor)
+                        .clamped(page_size)
+                })
+                .collect();
+        }
+        if strokes != self.strokes {
+            self.strokes = strokes;
+            self.revision += 1;
+        }
+    }
+
+    /// Ends the interactive scale gesture, recording one undo step if the
+    /// strokes changed. Does nothing without an active gesture.
+    pub fn end_scale(&mut self) {
+        if let Some(gesture) = self.scale_gesture.take()
+            && gesture.snapshot != self.strokes
+        {
+            self.push_undo(gesture.snapshot);
+        }
+    }
+
+    /// Cancels the interactive scale gesture and restores the strokes.
+    pub fn cancel_scale(&mut self) {
+        if let Some(gesture) = self.scale_gesture.take() {
+            self.strokes = gesture.snapshot;
+            self.revision += 1;
+        }
+    }
+
+    /// Scales the selected strokes uniformly around the centre of their
+    /// bounding box by `factor`, clamped to the page area (`page_size`). One
+    /// undo step.
+    ///
+    /// Returns `false` when nothing is selected or `factor` is not a positive
+    /// finite number.
+    pub fn scale_selection(&mut self, factor: f32, page_size: PageSize) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let Some((min_x, min_y, max_x, max_y)) = self.selection_bounds() else {
+            return false;
+        };
+        let centre_x = (min_x + max_x) / 2.0;
+        let centre_y = (min_y + max_y) / 2.0;
+        let snapshot = self.strokes.clone();
+        let selection: Vec<StrokeId> = self
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.page == self.page && self.selection.contains(&stroke.id))
+            .map(|stroke| stroke.id)
+            .collect();
+        let mut changed = false;
+        for stroke in &mut self.strokes {
+            if !selection.contains(&stroke.id) {
+                continue;
+            }
+            let scaled: Vec<InkPoint> = stroke
+                .points
+                .iter()
+                .map(|point| {
+                    let x = centre_x + (point.x - centre_x) * factor;
+                    let y = centre_y + (point.y - centre_y) * factor;
+                    InkPoint::new(x, y).clamped(page_size)
+                })
+                .collect();
+            if scaled != stroke.points {
+                stroke.points = scaled;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        self.revision += 1;
+        self.push_undo(snapshot);
+        true
     }
 
     /// Undoes the last change. Returns `false` if there is nothing to undo.
@@ -617,19 +860,83 @@ impl InkCanvas {
 
     fn erase_at(&mut self, point: InkPoint) {
         let page = self.page;
-        let mut removed = false;
-        self.strokes.retain(|stroke| {
-            let hit = stroke.page == page
-                && distance_to_polyline(point, &stroke.points)
-                    <= ERASER_RADIUS_PT + stroke.style.width_pt / 2.0;
-            removed |= hit;
-            !hit
-        });
-        if removed {
+        match self.eraser_mode {
+            EraserMode::Object => {
+                let mut removed = false;
+                self.strokes.retain(|stroke| {
+                    let hit = stroke.page == page
+                        && distance_to_polyline(point, &stroke.points)
+                            <= ERASER_RADIUS_PT + stroke.style.width_pt / 2.0;
+                    removed |= hit;
+                    !hit
+                });
+                if removed {
+                    self.revision += 1;
+                    self.record_undo();
+                    self.selection
+                        .retain(|id| self.strokes.iter().any(|stroke| stroke.id == *id));
+                }
+            }
+            EraserMode::Partial => self.erase_partial_at(point),
+        }
+    }
+
+    /// Removes the parts of the page's strokes under the eraser, splitting
+    /// touched strokes into the remaining pieces.
+    fn erase_partial_at(&mut self, point: InkPoint) {
+        let page = self.page;
+        let mut changed = false;
+        let mut next_strokes: Vec<Stroke> = Vec::with_capacity(self.strokes.len());
+        let mut new_ids: Vec<(StrokeId, StrokeId)> = Vec::new();
+        for stroke in std::mem::take(&mut self.strokes) {
+            let radius = ERASER_RADIUS_PT + stroke.style.width_pt / 2.0;
+            let hit = stroke.page == page && distance_to_polyline(point, &stroke.points) <= radius;
+            if !hit {
+                next_strokes.push(stroke);
+                continue;
+            }
+            let pieces = split_polyline(&stroke.points, &stroke.pressures, point, radius);
+            if pieces.len() == 1 && pieces[0].0 == stroke.points {
+                next_strokes.push(stroke);
+                continue;
+            }
+            changed = true;
+            let mut first = Some(stroke.id);
+            for (points, pressures) in pieces {
+                let id = if let Some(id) = first.take() {
+                    id
+                } else {
+                    let id = self.allocate_id();
+                    new_ids.push((stroke.id, id));
+                    id
+                };
+                next_strokes.push(Stroke {
+                    id,
+                    page: stroke.page,
+                    style: stroke.style,
+                    points,
+                    pressures,
+                });
+            }
+        }
+        self.strokes = next_strokes;
+        if changed {
             self.revision += 1;
             self.record_undo();
-            self.selection
-                .retain(|id| self.strokes.iter().any(|stroke| stroke.id == *id));
+            // Keep selection consistent: ids of split strokes that vanished
+            // are dropped, new piece ids inherit nothing.
+            let existing: Vec<StrokeId> = self
+                .strokes
+                .iter()
+                .filter(|stroke| stroke.page == page)
+                .map(|stroke| stroke.id)
+                .collect();
+            for (old, new) in new_ids {
+                if self.selection.contains(&old) {
+                    self.selection.push(new);
+                }
+            }
+            self.selection.retain(|id| existing.contains(id));
         }
     }
 
@@ -645,6 +952,116 @@ impl InkCanvas {
             .map(|stroke| stroke.id)
             .collect();
     }
+}
+
+/// Splits a polyline (with aligned pressures) at the circle centred at
+/// `center` with `radius`, returning the pieces outside the circle. Points and
+/// pressures are interpolated at the circle crossing.
+///
+/// A piece with a single point is kept only when the original polyline had a
+/// single point too; otherwise empty/degenerate pieces are dropped.
+fn split_polyline(
+    points: &[InkPoint],
+    pressures: &[f32],
+    center: InkPoint,
+    radius: f32,
+) -> Vec<(Vec<InkPoint>, Vec<f32>)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let pressure_at = |index: usize| pressures.get(index).copied().unwrap_or(1.0);
+    let single = points.len() == 1;
+    if single {
+        if points[0].distance_to(center) > radius {
+            return vec![(points.to_vec(), vec![pressure_at(0)])];
+        }
+        return Vec::new();
+    }
+
+    let mut pieces: Vec<Vec<(InkPoint, f32)>> = Vec::new();
+    let mut current: Vec<(InkPoint, f32)> = Vec::new();
+    let push = |piece: &mut Vec<(InkPoint, f32)>, point: InkPoint, pressure: f32| {
+        if piece
+            .last()
+            .is_some_and(|(last, _)| last.distance_to(point) < 1e-3)
+        {
+            return;
+        }
+        piece.push((point, pressure));
+    };
+    if points[0].distance_to(center) > radius {
+        push(&mut current, points[0], pressure_at(0));
+    }
+
+    for (index, pair) in points.windows(2).enumerate() {
+        let a = pair[0];
+        let b = pair[1];
+        let (pa, pb) = (pressure_at(index), pressure_at(index + 1));
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let fx = a.x - center.x;
+        let fy = a.y - center.y;
+        let qa = dx * dx + dy * dy;
+        if qa <= f32::EPSILON {
+            continue;
+        }
+        let qb = 2.0 * (fx * dx + fy * dy);
+        let qc = fx * fx + fy * fy - radius * radius;
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc <= 0.0 {
+            if qc > 0.0 {
+                // Fully outside.
+                push(&mut current, b, pb);
+            } else if !current.is_empty() {
+                // Fully inside: cut here.
+                pieces.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let root = disc.sqrt();
+        let raw_in = (-qb - root) / (2.0 * qa);
+        let raw_out = (-qb + root) / (2.0 * qa);
+        if raw_out <= 0.0 || raw_in >= 1.0 {
+            // The circle does not intersect the segment itself (both roots
+            // outside [0, 1]).
+            if qc > 0.0 {
+                push(&mut current, b, pb);
+            } else if !current.is_empty() {
+                pieces.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let t_in = raw_in.clamp(0.0, 1.0);
+        let t_out = raw_out.clamp(0.0, 1.0);
+        let point_at = |t: f32| InkPoint::new(a.x + dx * t, a.y + dy * t);
+        if t_in > 0.0 && raw_in > 0.0 {
+            push(&mut current, point_at(t_in), pa + (pb - pa) * t_in);
+        }
+        if !current.is_empty() {
+            pieces.push(std::mem::take(&mut current));
+        }
+        if t_out < 1.0 && raw_out < 1.0 {
+            push(&mut current, point_at(t_out), pa + (pb - pa) * t_out);
+            push(&mut current, b, pb);
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+
+    pieces
+        .into_iter()
+        .filter(|piece| single || piece.len() >= 2)
+        .map(|piece| {
+            let (points, pressures): (Vec<_>, Vec<_>) = piece.into_iter().unzip();
+            (points, pressures)
+        })
+        .collect()
+}
+
+/// Clamps a raw pointer pressure to `0..=1`; returns `None` for non-finite values.
+fn clamp_pressure(value: f32) -> Option<f32> {
+    value.is_finite().then(|| value.clamp(0.0, 1.0))
 }
 
 /// Whether any point of the stroke lies inside `polygon` or any segment of the

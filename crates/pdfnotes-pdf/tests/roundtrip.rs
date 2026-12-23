@@ -523,3 +523,77 @@ fn read_into_canvas_replaces_the_existing_content() {
     pdf.read_into_canvas(&mut canvas).unwrap();
     assert!(canvas.strokes().is_empty());
 }
+
+#[test]
+fn highlighter_appearance_uses_multiply_blend_and_alpha() {
+    let mut pdf = open(blank_doc());
+    pdf.write_annotations(&[highlight_stroke(2, 0)]).unwrap();
+    let saved = pdf.save_compact().unwrap();
+
+    let doc = lopdf::Document::load_mem(&saved).unwrap();
+    let annot = doc.get_page_annotations(doc.get_pages()[&1]).unwrap()[0].clone();
+    let ap = doc
+        .dereference(
+            annot
+                .get(b"AP")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"N")
+                .unwrap(),
+        )
+        .unwrap()
+        .1
+        .as_stream()
+        .unwrap()
+        .clone();
+    let resources = ap.dict.get(b"Resources").unwrap().as_dict().unwrap();
+    let ext_gstate = resources.get(b"ExtGState").unwrap().as_dict().unwrap();
+    assert_eq!(ext_gstate.len(), 1);
+    let (name, state) = ext_gstate.iter().next().unwrap();
+    let state = match state {
+        lopdf::Object::Reference(id) => doc.get_dictionary(*id).unwrap().clone(),
+        other => other.as_dict().unwrap().clone(),
+    };
+    assert_eq!(state.get(b"BM").unwrap().as_name().unwrap(), b"Multiply");
+    let alpha = state.get(b"ca").unwrap().as_float().unwrap();
+    assert!(
+        (alpha - 120.0 / 255.0).abs() < 0.02,
+        "unexpected highlighter alpha {alpha}"
+    );
+    let content = String::from_utf8(ap.get_plain_content().unwrap()).unwrap();
+    assert!(
+        content.contains(&format!("{} gs", String::from_utf8_lossy(name))),
+        "appearance must select the multiply ExtGState: {content}"
+    );
+}
+
+#[test]
+fn pen_appearance_uses_normal_blending() {
+    let mut pdf = open(blank_doc());
+    pdf.write_annotations(&[pen_stroke(1, 0)]).unwrap();
+    let saved = pdf.save_compact().unwrap();
+
+    let doc = lopdf::Document::load_mem(&saved).unwrap();
+    let annot = doc.get_page_annotations(doc.get_pages()[&1]).unwrap()[0].clone();
+    let ap = doc
+        .dereference(
+            annot
+                .get(b"AP")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"N")
+                .unwrap(),
+        )
+        .unwrap()
+        .1
+        .as_stream()
+        .unwrap()
+        .clone();
+    let content = String::from_utf8(ap.get_plain_content().unwrap()).unwrap();
+    assert!(
+        !content.contains(" gs"),
+        "pen must not use an ExtGState: {content}"
+    );
+}

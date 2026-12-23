@@ -149,7 +149,12 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Re
   `StrokeStyle::{PEN, HIGHLIGHTER}` (= medium), `StrokeStyle::pen(size)`, `StrokeStyle::highlighter(size)`,
   `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=2.2`,
   `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
-- `Tool { Pen, Highlighter, Eraser, Lasso }`; `Tool::stroke_style(size)`.
+- `Tool { Pen, Highlighter, Eraser, Lasso }`; `Tool::stroke_style(size)`, `Tool::stroke_kind()`.
+`EraserMode { Object (default), Partial }`: `InkCanvas::eraser_mode()/set_eraser_mode`; in
+`Partial` mode the eraser cuts only the part of a stroke under the eraser circle (radius
+`ERASER_RADIUS_PT + width/2`), splitting the stroke into pieces (crossing points and pressures
+are interpolated; the first piece keeps the original `StrokeId`, further pieces get fresh ids;
+one undo step per erase gesture).
 - `smoothing`: `Stabilizer::new(strength)` (0..=0.9, default 0.5; exponential input filter: `push(raw)`
   returns smoothed point, first point passes through), `smooth_stroke(&points)` and
   `smooth_scalars(&values)` (3 Chaikin passes, keep endpoints, <3 values unchanged, length doubles per
@@ -164,7 +169,16 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Re
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
   `pointer_down(point, PageSize)`, `pointer_move(point, PageSize)`, `pointer_up()`, `cancel()`,
+  `pointer_down_with_pressure(point, Option<f32>, PageSize)` /
+  `pointer_move_with_pressure(point, Option<f32>, PageSize)` (real stylus pressure 0..=1;
+  clamped, NaN ignored; if any sample of a gesture carries pressure the committed stroke stores
+  the smoothed real pressures, otherwise speed-simulated ones),
   `delete_selection()`, `clear_selection()`, `undo()`, `redo()`, `can_undo()`, `can_redo()`,
+  `selection_bounds() -> Option<(f32, f32, f32, f32)>`,
+  `scale_selection(factor, PageSize) -> bool` (uniform scale around the selection bounds centre,
+  page-clamped, one undo step) and the interactive gesture trio `begin_scale()`,
+  `scale_gesture(factor, PageSize)` (live, absolute factor relative to the gesture snapshot),
+  `end_scale()` (one undo step), `cancel_scale()`,
   `replace_strokes(Vec<Stroke>)` (load external strokes, e.g. from a PDF: aborts the active
   gesture, clears selection/undo/redo, keeps ids and avoids reusing them), `revision()` (monotonic
   counter bumped on every stroke-list mutation — committed stroke, erase, move, delete,
@@ -195,10 +209,13 @@ edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Re
 - `pdfnotes-desktop [file.pdf]`. UI: full-window light canvas (pages with soft shadows), floating
   floating rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
   vector icons (`icons::icon_button`): Open, Pen/Marker/Eraser/Lasso, S/M/L dots, Undo/Redo/Trash
-  (undo/redo = corner arrows), prev/next page, zoom −/+/FitWidth/100%; colour swatches for the
-  active tool (`icons::color_swatch_button`, palette from `pdfnotes_ink::palettes`), a compact
-  "Stabiliser" slider (0..=0.9) mapped to `InkCanvas::set_stabilizer_strength`; the file name lives in the
-  window title. No panels — the canvas owns the whole window;
+  (undo/redo = corner arrows), prev/next page, zoom −/+/FitWidth/100%, a "Split" toggle for the
+  partial eraser mode (`EraserMode`); colour swatches for the active tool
+  (`icons::color_swatch_button`, palette from `pdfnotes_ink::palettes`), a compact "Stabiliser"
+  slider (0..=0.9) mapped to `InkCanvas::set_stabilizer_strength`; the file name lives in the
+  window title. Lasso selection shows a blue scale handle at its bottom-right corner: dragging it
+  scales the selection (`begin_scale`/`scale_gesture`/`end_scale`). Touch/stylus events with
+  `force` (`egui::Event::Touch`) are forwarded as pressure (`pointer_down_with_pressure`). No panels — the canvas owns the whole window;
   the toolbar is an overlay (`Area`, `Order::Foreground`), pointer presses over it are ignored by the
   canvas (`ctx.is_pointer_over_area()`). Keys: ←/→/PgUp/PgDn page, Home/End first/last, ↑/↓ scroll,
   +/- zoom, 0 fit width, 1 actual size, Cmd+O open, Cmd+Q quit. Mouse: wheel scrolls, pinch/Ctrl+scroll
@@ -248,7 +265,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 211)
+cargo test --workspace                 # all tests (currently 240)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf
@@ -260,6 +277,9 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 ## 6. Decisions & rationale
 
 - **hayro 0.10** as rasterizer: pure Rust (CPU, via `vello_cpu`), MIT/Apache, no native lib, no GPU, builds everywhere -> the Mac-only developer can test the exact code that ships to mobile. Re-exported types (`hayro::kurbo`, `hayro::vello_cpu::peniko`) will also be reused for the ink layer, so page and strokes share one geometry stack.
+- **Highlighter appearance** uses an ExtGState with `/BM /Multiply` and `/ca <alpha>` so
+  viewers (hayro, PDFKit, Chrome, Acrobat) multiply-blend the marker over the page content;
+  the desktop preview paints highlighters with plain alpha blending (egui has no blend modes).
 - **PDF write path** uses `lopdf 0.48` (default features off, pure Rust). Appearance streams
   are real Form XObjects with a bottom-left-origin `/BBox` (starting at 0,0) and stroked
   polylines (`x y m` / `x y l` / `S`, round caps and joins) — a stroked path is smaller and

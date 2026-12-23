@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use pdfnotes_core::{PageSize, RenderedPage};
-use pdfnotes_ink::{InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes, stroke_outline};
+use pdfnotes_ink::{
+    EraserMode, InkCanvas, InkPoint, Stroke, StrokeSize, Tool, palettes, stroke_outline,
+};
 use pdfnotes_session::Session;
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
@@ -27,7 +29,33 @@ struct PageTexture {
     texture: egui::TextureHandle,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Real pointer pressure for this frame, if the platform reported one (e.g.
+/// a stylus/touchscreen `Touch` event with `force`); `None` for mouse/trackpad.
+fn pointer_pressure(ctx: &egui::Context) -> Option<f32> {
+    ctx.input(|i| {
+        let pointer = i
+            .pointer
+            .interact_pos()
+            .or_else(|| i.pointer.latest_pos())?;
+        let mut pressure = None;
+        for event in &i.events {
+            if let egui::Event::Touch {
+                phase,
+                pos,
+                force: Some(force),
+                ..
+            } = event
+                && !matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel)
+                && pos.distance(pointer) <= 4.0
+            {
+                pressure = Some(*force);
+            }
+        }
+        pressure
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 enum DragMode {
     #[default]
     None,
@@ -35,6 +63,12 @@ enum DragMode {
     Ink,
     /// The press started outside a page: dragging scrolls/pans the view.
     Pan,
+    /// The press hit the selection's scale handle: dragging scales the
+    /// selection around its centre.
+    Scale {
+        centre: InkPoint,
+        start_distance: f32,
+    },
 }
 
 /// The eframe application.
@@ -533,6 +567,26 @@ impl PreviewApp {
             }
             toolbar_separator(ui);
 
+            // Eraser mode toggle: whole object (default) or partial split.
+            let partial = self
+                .ink()
+                .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
+            if icons::text_button(
+                ui,
+                "Split",
+                partial,
+                has_document,
+                "Eraser mode: Split cuts only the part under the eraser; off removes whole strokes",
+            ) && let Some(ink) = self.ink_mut()
+            {
+                ink.set_eraser_mode(if partial {
+                    EraserMode::Object
+                } else {
+                    EraserMode::Partial
+                });
+            }
+            toolbar_separator(ui);
+
             if icons::icon_button(ui, Icon::PrevPage, false, has_document, "Previous page (←)") {
                 self.state.prev_page();
             }
@@ -558,9 +612,7 @@ impl PreviewApp {
                         self.state.goto_page(number - 1);
                     }
                     self.page_jump = None;
-                } else if escape
-                    || (field.lost_focus() && ctx.input(|i| i.pointer.any_click()))
-                {
+                } else if escape || (field.lost_focus() && ctx.input(|i| i.pointer.any_click())) {
                     self.page_jump = None;
                 }
             } else {
@@ -853,12 +905,31 @@ impl PreviewApp {
             && rect.contains(pos)
         {
             let local = pos - rect.min;
+            // Scale handle of the lasso selection (bottom-right corner).
+            if let Some((page, centre, start_distance)) =
+                self.scale_handle_hit(egui::pos2(local.x, local.y))
+            {
+                if let Some(ink) = self.ink_mut() {
+                    ink.begin_scale();
+                }
+                self.drag_mode = DragMode::Scale {
+                    centre,
+                    start_distance,
+                };
+                self.last_pointer = Some(pos);
+                let _ = page;
+                return;
+            }
             if let Some((page, (page_x, page_y))) = self.state.page_at(local.x, local.y)
                 && let Some(size) = self.state.page_size(page)
                 && let Some(ink) = self.ink_mut()
             {
                 ink.set_page(page);
-                ink.pointer_down(InkPoint::new(page_x, page_y), size);
+                ink.pointer_down_with_pressure(
+                    InkPoint::new(page_x, page_y),
+                    pointer_pressure(ui.ctx()),
+                    size,
+                );
                 self.drag_mode = DragMode::Ink;
             } else {
                 self.drag_mode = DragMode::Pan;
@@ -879,7 +950,11 @@ impl PreviewApp {
                             self.state.page_size(page),
                             self.ink_mut(),
                         ) {
-                            ink.pointer_move(InkPoint::new(page_x, page_y), size);
+                            ink.pointer_move_with_pressure(
+                                InkPoint::new(page_x, page_y),
+                                pointer_pressure(ui.ctx()),
+                                size,
+                            );
                         }
                     }
                     DragMode::Pan => {
@@ -890,14 +965,39 @@ impl PreviewApp {
                         }
                         self.last_pointer = Some(pos);
                     }
+                    DragMode::Scale {
+                        centre,
+                        start_distance,
+                    } => {
+                        let Some(page) = self.ink().map(InkCanvas::page) else {
+                            return;
+                        };
+                        let local = pos - rect.min;
+                        if let (Some((page_x, page_y)), Some(size), Some(ink)) = (
+                            self.state.screen_to_page(page, local.x, local.y),
+                            self.state.page_size(page),
+                            self.ink_mut(),
+                        ) {
+                            let distance = InkPoint::new(page_x, page_y).distance_to(centre);
+                            if start_distance > 1.0 {
+                                let factor = (distance / start_distance).clamp(0.05, 20.0);
+                                ink.scale_gesture(factor, size);
+                            }
+                        }
+                    }
                     DragMode::None => {}
                 }
             }
         } else if self.drag_mode != DragMode::None {
-            if self.drag_mode == DragMode::Ink {
-                if let Some(ink) = self.ink_mut() {
-                    ink.pointer_up();
-                }
+            let was_ink = self.drag_mode == DragMode::Ink;
+            let was_scale = matches!(self.drag_mode, DragMode::Scale { .. });
+            if was_ink && let Some(ink) = self.ink_mut() {
+                ink.pointer_up();
+            }
+            if was_scale && let Some(ink) = self.ink_mut() {
+                ink.end_scale();
+            }
+            if was_ink || was_scale {
                 // Gesture ended: let the session decide when to autosave.
                 let now = self.now_ms(ui.ctx());
                 if let Some(session) = self.session.as_mut() {
@@ -906,6 +1006,38 @@ impl PreviewApp {
             }
             self.drag_mode = DragMode::None;
             self.last_pointer = None;
+        }
+    }
+
+    /// Screen position of the selection scale handle (bottom-right corner of
+    /// the selection bounds) in page coordinates together with the selection
+    /// centre, if the lasso tool has a selection on the current page.
+    fn selection_handle(&self) -> Option<(usize, InkPoint, InkPoint, f32)> {
+        let ink = self.ink()?;
+        if ink.tool() != Tool::Lasso {
+            return None;
+        }
+        let (min_x, min_y, max_x, max_y) = ink.selection_bounds()?;
+        Some((
+            ink.page(),
+            InkPoint::new(max_x, max_y),
+            InkPoint::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0),
+            (max_x - min_x).hypot(max_y - min_y) / 2.0,
+        ))
+    }
+
+    /// Tests whether a viewport-local point hits the selection scale handle
+    /// (within 10 px). Returns the page, selection centre and the start
+    /// distance for the scale factor.
+    fn scale_handle_hit(&self, local: egui::Pos2) -> Option<(usize, InkPoint, f32)> {
+        let (page, handle, centre, radius) = self.selection_handle()?;
+        let (hx, hy) = self.state.page_to_screen(page, handle.x, handle.y)?;
+        let distance = (local.x - hx).hypot(local.y - hy);
+        let zoom = self.state.zoom();
+        if distance <= 12.0 && radius * zoom > 1.0 {
+            Some((page, centre, radius))
+        } else {
+            None
         }
     }
 
@@ -955,6 +1087,23 @@ impl PreviewApp {
                     egui::StrokeKind::Outside,
                 );
             }
+        }
+
+        if let Some((handle_page, handle, _, _)) = self.selection_handle()
+            && handle_page == page
+        {
+            let centre = to_screen(&handle);
+            painter.rect_filled(
+                egui::Rect::from_center_size(centre, egui::vec2(10.0, 10.0)),
+                egui::CornerRadius::same(2),
+                theme::ACCENT,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(centre, egui::vec2(10.0, 10.0)),
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                egui::StrokeKind::Inside,
+            );
         }
 
         if let Some(points) = ink.lasso_path()

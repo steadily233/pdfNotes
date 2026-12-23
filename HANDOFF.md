@@ -16,7 +16,7 @@ working ink tools, plus a headless PNG preview CLI. Nothing is persisted yet.
 
 - Location: `pdfnotes` (git repo, 7 commits, latest `9cc24cf`)
 - Toolchain: rustc/cargo 1.94.0 (macOS arm64). `eframe` is pinned to `0.33` (0.34+ needs rustc 1.95 / new API).
-- Verification: `cargo test --workspace` → **211 tests**; `cargo clippy --workspace --all-targets` clean;
+- Verification: `cargo test --workspace` → **240 tests**; `cargo clippy --workspace --all-targets` clean;
   `cargo fmt --all` clean.
 - Start the app: `cargo run -p pdfnotes-desktop -- path/to/file.pdf` (release: `cargo build --release -p pdfnotes-desktop`,
   binary `target/release/pdfnotes-desktop`; another multi-page PDF for testing:
@@ -76,9 +76,9 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - [x] Loading placeholder improved: shimmering band + "Rendering page N…" caption (`paint_loading_placeholder`). Empty state unchanged (caption + folder button).
 
 ### Ink quality
-- [ ] Real stylus pressure/velocity input (Apple Pencil / `MotionEvent` pressure) feeding `Stroke.pressures`; palm rejection; prediction (`coalescedTouches` / `predictedTouches`).
-- [ ] Excalidraw-like stroke refinement tweaks: optional roughness (2 passes), highlighter multiply blending, pressure taper tuning, `StrokeStyle` per-tool defaults (colour palette × size).
-- [ ] Partial-stroke eraser mode (split strokes), lasso scale/rotate handles, multi-select via freehand polygon already exists.
+- [x] Pressure API in the model: `pointer_down_with_pressure` / `pointer_move_with_pressure(point, Option<f32>, PageSize)` feeding `Stroke.pressures` (clamped, NaN ignored, smoothed; falls back to speed simulation when no real pressure). Desktop forwards `egui::Event::Touch { force }` when present. Palm rejection and prediction (`coalescedTouches`/`predictedTouches`) still open (need mobile shells).
+- [x] Highlighter multiply: PDF appearance uses ExtGState `/BM /Multiply` + `/ca alpha` (renders in hayro/PDFKit/Chrome); desktop preview still alpha-blends (egui has no blend modes). Optional roughness / taper tuning still open. `StrokeStyle` per-tool defaults exist via `palettes` + `StrokeSize`.
+- [x] Partial-stroke eraser mode (`EraserMode::Partial`, toolbar "Split" toggle) and lasso scale (selection corner handle, `begin_scale/scale_gesture/end_scale`). Rotation handles still open; multi-select via freehand polygon already exists.
 
 ### Mobile / distribution (needs toolchains)
 - [ ] `notes-ffi` crate (UniFFI) exposing `PdfDocument`, `ViewerState`, `InkCanvas`, open/save.
