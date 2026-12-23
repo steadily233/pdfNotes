@@ -55,6 +55,20 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: toolbar tidy + shape tool
+
+- **Shapes**: new `Tool::Shape` + `pdfnotes_ink::shapes` (`ShapeKind::{Rectangle, Ellipse, Line,
+  Arrow}`, `shape_points(kind, start, end)`): drag on the page, live preview while dragging, the
+  committed result is an ordinary stroke (pen style/colour, current size, no pressures, one undo
+  step, erasable/lasso-able/saved to the PDF). `InkCanvas::shape_kind()/set_shape_kind()`,
+  `active_shape()` for the preview. Shortcut `S` activates the shape tool.
+- **Toolbar tidy**: tool order is now `Pen · Marker · Eraser · Lasso · Shape` (the shape button
+  shows the current shape; clicking it while active opens the Shape popover with the four shapes),
+  size presets disabled unless pen/marker is active, popover toggling unified (`toggle_popover`),
+  page indicator next to AddPage, ThemeToggle + Settings grouped at the right.
+- Icons added: `Icon::Shape(ShapeKind)` delegating to `ShapeRectangle/Ellipse/Line/Arrow`.
+- Tests: `crates/pdfnotes-ink/tests/shapes.rs` (12 tests) — 293 total.
+
 ### Latest change: drawing engine redesign (GoodNotes feel + retained ink layer)
 
 - **GoodNotes-style ink renderer** (`pdfnotes_ink::ribbon`, replaces the Excalidraw/perfect-freehand
@@ -76,7 +90,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - Tests: 281 total (ribbon/outline rewritten, stabilizer catch-up, ink layer dirty-rect/scale
   tests, append-write test).
 
-### Latest change: eraser & save performance overhaul
+### Previous change: eraser & save performance overhaul
 
 - **Eraser**: one single-pass `erase_along(from, to)` per pointer move instead of one
   `erase_partial_at` per interpolated sample. Hit test = capsule swept between the two pointer

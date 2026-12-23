@@ -49,6 +49,7 @@ crates/
     src/ribbon.rs              GoodNotes-style ribbon geometry (Catmull-Rom centerline, pen taper, round caps)
     src/smoothing.rs           Stabilizer (adaptive EMA input filter, default 0.35), Chaikin helpers
     src/outline.rs             stroke_outline (mesh for live preview) + stroke_fill_path (polygon for raster ink)
+    src/shapes.rs              ShapeKind + shape_points (rectangle, ellipse, line, arrow)
     src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
@@ -172,7 +173,15 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
   `StrokeStyle::{PEN, HIGHLIGHTER}` (= medium), `StrokeStyle::pen(size)`, `StrokeStyle::highlighter(size)`,
   `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=2.2`,
   `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
-- `Tool { Pen, Highlighter, Eraser, Lasso }`; `Tool::stroke_style(size)`, `Tool::stroke_kind()`.
+- `Tool { Pen, Highlighter, Eraser, Lasso, Shape }`; `Tool::stroke_style(size)`, `Tool::stroke_kind()`
+  (`Shape` draws with the pen style/colour at the current size).
+- `shapes`: `ShapeKind::{Rectangle, Ellipse, Line, Arrow}` (`ALL`, `label()`), `shape_points(kind, start, end)`
+  (drag box defines the shape; rectangle/ellipse are closed polylines, ellipse has 48 segments closed
+  with the exact start point, line is `[start, end]`, arrow is shaft + two open barbs at the end;
+  drags smaller than `MIN_SHAPE_SIZE_PT` produce nothing). `InkCanvas::shape_kind()/set_shape_kind`,
+  `active_shape() -> Option<(ShapeKind, Vec<InkPoint>)>` for live preview; shape drags commit an
+  ordinary stroke (pen style, pen colour, current size, no pressures) as one undo step, and
+  `cancel`/tool switch aborts them.
 `EraserMode { Object (default), Partial }`: `InkCanvas::eraser_mode()/set_eraser_mode`; in
 `Partial` mode the eraser cuts only the part of a stroke under the eraser circle (radius
 `ERASER_RADIUS_PT + width/2`), splitting the stroke into pieces (crossing points and pressures
@@ -246,8 +255,11 @@ one undo step per erase gesture).
   rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
   vector icons (`icons::icon_button`): Open, NewNotebook, Pen/Marker/Eraser/Lasso, S/M/L dots,
   colour swatches (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage,
-  Settings and ThemeToggle (half-filled circle, accent-filled while dark mode is active), plus the
-  page indicator (`n / m`, click or `G` to jump). The app has a **dark mode**
+  the **shape** tool (button shows the current shape; clicking again while active — or pressing
+  `S` — opens the "Shape" popover with Rectangle/Ellipse/Line/Arrow), Settings and ThemeToggle
+  (half-filled circle, accent-filled while dark mode is active), plus the page indicator
+  (`n / m`, click or `G` to jump). The size presets are disabled while the eraser/lasso/shape
+  tool is active (only pen and highlighter sizes matter). The app has a **dark mode**
   (`theme::Mode::{Light, Dark}`, stored in egui context data): the toolbar ThemeToggle button, a
   "Dark mode" checkbox in the Settings popover and `Cmd/Ctrl+Shift+D` all toggle it. Chrome (canvas, toolbar, tab bar, popovers,
   scrollbars, focus frame) switches between light and dark; the page *paper* stays white (it is the
@@ -307,7 +319,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 281)
+cargo test --workspace                 # all tests (currently 293)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf

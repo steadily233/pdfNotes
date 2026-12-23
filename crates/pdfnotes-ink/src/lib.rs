@@ -10,6 +10,7 @@ pub mod canvas;
 pub mod geometry;
 pub mod outline;
 pub mod ribbon;
+pub mod shapes;
 pub mod smoothing;
 pub mod stroke;
 
@@ -19,5 +20,6 @@ pub use canvas::{
 };
 pub use geometry::InkPoint;
 pub use outline::{Outline, stroke_fill_path, stroke_outline};
+pub use shapes::{MIN_SHAPE_SIZE_PT, ShapeKind, shape_points};
 pub use smoothing::{CATCH_UP_DISTANCE_PT, DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_stroke};
 pub use stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};

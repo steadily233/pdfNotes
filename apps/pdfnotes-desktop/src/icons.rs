@@ -31,6 +31,16 @@ pub enum Icon {
     Eraser,
     /// Lasso loop.
     Lasso,
+    /// Shape picker: rectangle.
+    ShapeRectangle,
+    /// Shape picker: ellipse.
+    ShapeEllipse,
+    /// Shape picker: line.
+    ShapeLine,
+    /// Shape picker: arrow.
+    ShapeArrow,
+    /// Shape tool icon for the given shape kind.
+    Shape(pdfnotes_ink::ShapeKind),
     /// Undo arrow.
     Undo,
     /// Redo arrow (mirrored undo).
@@ -195,6 +205,46 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
                 egui::StrokeKind::Middle,
             );
+        }
+        Icon::ShapeRectangle => {
+            let box_rect = Rect::from_min_max(norm(rect, 0.16, 0.26), norm(rect, 0.84, 0.74));
+            painter.rect_stroke(
+                box_rect,
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        Icon::ShapeEllipse => {
+            let center = norm(rect, 0.50, 0.50);
+            let points: Vec<Pos2> = (0..=24)
+                .map(|step| {
+                    let angle = std::f32::consts::TAU * step as f32 / 24.0;
+                    pos2(
+                        center.x + rect.width() * 0.34 * angle.cos(),
+                        center.y + rect.height() * 0.26 * angle.sin(),
+                    )
+                })
+                .collect();
+            painter.add(Shape::line(points, stroke));
+        }
+        Icon::ShapeLine => {
+            painter.line_segment([norm(rect, 0.16, 0.78), norm(rect, 0.84, 0.22)], stroke);
+        }
+        Icon::ShapeArrow => {
+            painter.line_segment([norm(rect, 0.16, 0.78), norm(rect, 0.82, 0.22)], stroke);
+            painter.line_segment([norm(rect, 0.82, 0.22), norm(rect, 0.60, 0.24)], stroke);
+            painter.line_segment([norm(rect, 0.82, 0.22), norm(rect, 0.78, 0.46)], stroke);
+        }
+        Icon::Shape(kind) => {
+            // Delegates to the dedicated per-kind icon.
+            let icon = match kind {
+                pdfnotes_ink::ShapeKind::Rectangle => Icon::ShapeRectangle,
+                pdfnotes_ink::ShapeKind::Ellipse => Icon::ShapeEllipse,
+                pdfnotes_ink::ShapeKind::Line => Icon::ShapeLine,
+                pdfnotes_ink::ShapeKind::Arrow => Icon::ShapeArrow,
+            };
+            draw_icon(painter, rect, icon, color);
         }
         Icon::Pen => {
             painter.line_segment(

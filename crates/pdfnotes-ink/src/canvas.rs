@@ -11,6 +11,7 @@ use crate::geometry::{
     InkPoint, distance_to_polyline, point_in_polygon, polyline_bounds, polyline_hits_capsule,
     segments_intersect,
 };
+use crate::shapes::{ShapeKind, shape_points};
 use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer};
 use crate::stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};
 
@@ -53,6 +54,8 @@ pub enum Tool {
     /// Selects strokes enclosed by or crossing a drawn polygon; dragging a
     /// selected stroke moves it.
     Lasso,
+    /// Draws a geometric shape (see [`InkCanvas::shape_kind`]) by dragging.
+    Shape,
 }
 
 impl Tool {
@@ -60,7 +63,7 @@ impl Tool {
     /// `None` for non-drawing tools.
     pub fn stroke_style(self, size: StrokeSize) -> Option<StrokeStyle> {
         match self {
-            Self::Pen => Some(StrokeStyle::pen(size)),
+            Self::Pen | Self::Shape => Some(StrokeStyle::pen(size)),
             Self::Highlighter => Some(StrokeStyle::highlighter(size)),
             Self::Eraser | Self::Lasso => None,
         }
@@ -69,7 +72,7 @@ impl Tool {
     /// The stroke kind this tool draws, or `None` for non-drawing tools.
     pub const fn stroke_kind(self) -> Option<StrokeKind> {
         match self {
-            Self::Pen => Some(StrokeKind::Pen),
+            Self::Pen | Self::Shape => Some(StrokeKind::Pen),
             Self::Highlighter => Some(StrokeKind::Highlighter),
             Self::Eraser | Self::Lasso => None,
         }
@@ -103,7 +106,7 @@ pub mod palettes {
     /// The palette for a tool, or `&[]` for non-drawing tools.
     pub const fn for_tool(tool: crate::canvas::Tool) -> &'static [Rgba8] {
         match tool {
-            crate::canvas::Tool::Pen => &PEN,
+            crate::canvas::Tool::Pen | crate::canvas::Tool::Shape => &PEN,
             crate::canvas::Tool::Highlighter => &HIGHLIGHTER,
             crate::canvas::Tool::Eraser | crate::canvas::Tool::Lasso => &[],
         }
@@ -141,6 +144,12 @@ enum Interaction {
         /// between samples instead of leaving gaps.
         last: Option<InkPoint>,
     },
+    /// Dragging a geometric shape from `start` to the current pointer.
+    Shaping {
+        start: InkPoint,
+        current: InkPoint,
+        style: StrokeStyle,
+    },
     Lasso {
         points: Vec<InkPoint>,
     },
@@ -162,6 +171,7 @@ pub struct InkCanvas {
     next_id: u64,
     page: usize,
     tool: Tool,
+    shape_kind: ShapeKind,
     eraser_mode: EraserMode,
     size: StrokeSize,
     /// Colour used for new pen strokes.
@@ -192,6 +202,7 @@ impl InkCanvas {
             next_id: 1,
             page,
             tool: Tool::Pen,
+            shape_kind: ShapeKind::Rectangle,
             eraser_mode: EraserMode::Partial,
             size: StrokeSize::Medium,
             pen_color: StrokeStyle::PEN.color,
@@ -225,6 +236,21 @@ impl InkCanvas {
     /// Sets the eraser mode. Does not affect existing strokes.
     pub fn set_eraser_mode(&mut self, mode: EraserMode) {
         self.eraser_mode = mode;
+    }
+
+    /// The geometric shape drawn by [`Tool::Shape`].
+    pub const fn shape_kind(&self) -> ShapeKind {
+        self.shape_kind
+    }
+
+    /// Chooses the geometric shape drawn by [`Tool::Shape`]. Cancels a shape
+    /// currently being dragged.
+    pub fn set_shape_kind(&mut self, kind: ShapeKind) {
+        if self.shape_kind == kind {
+            return;
+        }
+        self.cancel();
+        self.shape_kind = kind;
     }
 
     /// The size preset used for new pen and highlighter strokes.
@@ -364,6 +390,18 @@ impl InkCanvas {
         }
     }
 
+    /// The shape currently being dragged (page points, for live preview), or
+    /// `None` when no shape drag is in progress.
+    pub fn active_shape(&self) -> Option<(ShapeKind, Vec<InkPoint>)> {
+        match &self.interaction {
+            Interaction::Shaping { start, current, .. } => Some((
+                self.shape_kind,
+                shape_points(self.shape_kind, *start, *current),
+            )),
+            _ => None,
+        }
+    }
+
     /// The lasso path currently being drawn, for live preview.
     pub fn lasso_path(&self) -> Option<&[InkPoint]> {
         match &self.interaction {
@@ -468,6 +506,17 @@ impl InkCanvas {
                 };
                 self.erase_along(clamped, clamped);
             }
+            Tool::Shape => {
+                let mut style = Tool::Shape
+                    .stroke_style(self.size)
+                    .unwrap_or(StrokeStyle::PEN);
+                style.color = self.pen_color;
+                self.interaction = Interaction::Shaping {
+                    start: clamped,
+                    current: clamped,
+                    style,
+                };
+            }
             Tool::Lasso => {
                 if !self.selection.is_empty() && self.hits_selection(clamped) {
                     let origin = self
@@ -559,6 +608,12 @@ impl InkCanvas {
                 }
                 self.interaction = lasso;
             }
+            mut shaping @ Interaction::Shaping { .. } => {
+                if let Interaction::Shaping { current, .. } = &mut shaping {
+                    *current = clamped;
+                }
+                self.interaction = shaping;
+            }
             mut moving @ Interaction::Moving { .. } => {
                 self.apply_move(&mut moving, clamped, page_size);
                 self.interaction = moving;
@@ -571,6 +626,26 @@ impl InkCanvas {
         match std::mem::replace(&mut self.interaction, Interaction::Idle) {
             Interaction::Idle | Interaction::Erasing { .. } | Interaction::Moving { .. } => {
                 self.gesture_snapshot = None;
+            }
+            Interaction::Shaping {
+                start,
+                current,
+                style,
+            } => {
+                let points = shape_points(self.shape_kind, start, current);
+                if points.len() >= 2 {
+                    let snapshot = self.strokes.clone();
+                    self.push_undo(snapshot);
+                    let id = self.allocate_id();
+                    self.strokes.push(Stroke {
+                        id,
+                        page: self.page,
+                        style,
+                        points,
+                        pressures: Vec::new(),
+                    });
+                    self.revision += 1;
+                }
             }
             Interaction::Drawing {
                 mut stroke,

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, StrokeSize, Tool, palettes,
-    stroke_outline,
+    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, ShapeKind, StrokeSize, Tool,
+    palettes, stroke_outline,
 };
 use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
@@ -70,6 +70,7 @@ enum Popover {
     Settings,
     AddPage,
     NewNotebook,
+    Shape,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -755,6 +756,11 @@ impl PreviewApp {
                     ink.set_tool(Tool::Lasso);
                 }
             }
+            if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                if let Some(ink) = self.ink_mut() {
+                    ink.set_tool(Tool::Shape);
+                }
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::G)) && self.focused_tab().is_some() {
                 self.page_jump = Some((self.focused_state().current_page() + 1).to_string());
                 self.page_jump_focus = true;
@@ -888,6 +894,7 @@ impl PreviewApp {
                         Popover::Settings => self.settings_popover(ui),
                         Popover::AddPage => self.add_page_popover(ctx, ui),
                         Popover::NewNotebook => self.new_notebook_popover(ctx, ui),
+                        Popover::Shape => self.shape_popover(ui),
                     });
                 });
         }
@@ -906,17 +913,16 @@ impl PreviewApp {
                 true,
                 "Create a new notebook (blank or grid pages)",
             ) {
-                self.popover = if self.popover == Popover::NewNotebook {
-                    Popover::None
-                } else {
-                    Popover::NewNotebook
-                };
+                self.popover = toggle_popover(self.popover, Popover::NewNotebook);
             }
             toolbar_separator(ui);
 
             let has_document = self.focused_tab().is_some();
             let tool = self.ink().map_or(Tool::Pen, InkCanvas::tool);
             let size = self.ink().map_or(StrokeSize::Medium, InkCanvas::size);
+            let shape_kind = self
+                .ink()
+                .map_or(ShapeKind::Rectangle, InkCanvas::shape_kind);
             let can_undo = self.ink().is_some_and(InkCanvas::can_undo);
             let can_redo = self.ink().is_some_and(InkCanvas::can_redo);
             let has_selection = self.ink().is_some_and(|ink| !ink.selection().is_empty());
@@ -933,28 +939,49 @@ impl PreviewApp {
                     ink.set_tool(candidate);
                 }
             }
-            toolbar_separator(ui);
-
-            for (candidate, hint) in [
-                (StrokeSize::Small, "Small stroke"),
-                (StrokeSize::Medium, "Medium stroke"),
-                (StrokeSize::Large, "Large stroke"),
-            ] {
-                if icons::icon_button(
-                    ui,
-                    Icon::SizeDot(candidate),
-                    size == candidate,
-                    has_document,
-                    hint,
-                ) && let Some(ink) = self.ink_mut()
-                {
-                    ink.set_size(candidate);
+            // Shape tool: the button shows the current shape. Activating it
+            // selects the shape tool; clicking again (while active) opens the
+            // picker.
+            if icons::icon_button(
+                ui,
+                Icon::Shape(shape_kind),
+                tool == Tool::Shape,
+                has_document,
+                "Shapes: rectangle, ellipse, line, arrow (S)",
+            ) {
+                if tool == Tool::Shape {
+                    self.popover = toggle_popover(self.popover, Popover::Shape);
+                } else {
+                    if let Some(ink) = self.ink_mut() {
+                        ink.set_tool(Tool::Shape);
+                    }
+                    self.popover = Popover::Shape;
                 }
             }
             toolbar_separator(ui);
 
-            // Colour swatches for the active drawing tool (the eraser and
-            // lasso show the pen palette).
+            // Size presets only matter for the drawing tools (pen/highlighter).
+            let size_relevant = matches!(tool, Tool::Pen | Tool::Highlighter);
+            ui.add_enabled_ui(size_relevant && has_document, |ui| {
+                for (candidate, hint) in [
+                    (StrokeSize::Small, "Small stroke"),
+                    (StrokeSize::Medium, "Medium stroke"),
+                    (StrokeSize::Large, "Large stroke"),
+                ] {
+                    if icons::icon_button(
+                        ui,
+                        Icon::SizeDot(candidate),
+                        size == candidate,
+                        true,
+                        hint,
+                    ) && let Some(ink) = self.ink_mut()
+                    {
+                        ink.set_size(candidate);
+                    }
+                }
+            });
+            toolbar_separator(ui);
+
             let palette = palettes::for_tool(tool);
             let current_color = self.ink().map(InkCanvas::color);
             for (index, swatch) in palette.iter().enumerate() {
@@ -997,40 +1024,11 @@ impl PreviewApp {
                 has_document,
                 "Insert a blank or grid page after this one",
             ) {
-                self.popover = if self.popover == Popover::AddPage {
-                    Popover::None
-                } else {
-                    Popover::AddPage
-                };
+                self.popover = toggle_popover(self.popover, Popover::AddPage);
             }
-            if icons::icon_button(
-                ui,
-                Icon::ThemeToggle,
-                theme::current(ctx) == theme::Mode::Dark,
-                true,
-                "Toggle dark mode (Cmd/Ctrl+Shift+D)",
-            ) {
-                theme::toggle(ctx);
-            }
-            if icons::icon_button(
-                ui,
-                Icon::Settings,
-                self.popover == Popover::Settings,
-                true,
-                "Settings: stabiliser and eraser mode",
-            ) {
-                self.popover = if self.popover == Popover::Settings {
-                    Popover::None
-                } else {
-                    Popover::Settings
-                };
-            }
-            toolbar_separator(ui);
 
             let page_count = self.focused_state().page_count();
             if let Some(input) = self.page_jump.as_mut() {
-                // Inline page-jump edit: type a page number, Enter jumps,
-                // Escape or losing focus closes the field.
                 let field = ui.add(
                     egui::TextEdit::singleline(input)
                         .desired_width(52.0)
@@ -1064,7 +1062,7 @@ impl PreviewApp {
                             egui::RichText::new(format!(
                                 "{} / {}",
                                 self.focused_state().current_page() + 1,
-                                self.focused_state().page_count()
+                                page_count
                             ))
                             .size(13.0)
                             .color(theme::c(ctx).text_weak),
@@ -1077,7 +1075,56 @@ impl PreviewApp {
                     self.page_jump_focus = true;
                 }
             }
+            toolbar_separator(ui);
+
+            if icons::icon_button(
+                ui,
+                Icon::ThemeToggle,
+                theme::current(ctx) == theme::Mode::Dark,
+                true,
+                "Toggle dark mode (Cmd/Ctrl+Shift+D)",
+            ) {
+                theme::toggle(ctx);
+            }
+            if icons::icon_button(
+                ui,
+                Icon::Settings,
+                self.popover == Popover::Settings,
+                true,
+                "Settings: stabiliser and eraser mode",
+            ) {
+                self.popover = toggle_popover(self.popover, Popover::Settings);
+            }
         });
+    }
+
+    /// Content of the shape picker popover: rectangle, ellipse, line, arrow.
+    fn shape_popover(&mut self, ui: &mut egui::Ui) {
+        let current = self
+            .ink()
+            .map_or(ShapeKind::Rectangle, InkCanvas::shape_kind);
+        ui.label(
+            egui::RichText::new("Shape")
+                .size(12.5)
+                .color(theme::c(ui.ctx()).text_weak),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for kind in ShapeKind::ALL {
+                if icons::icon_button(ui, Icon::Shape(kind), current == kind, true, kind.label())
+                    && let Some(ink) = self.ink_mut()
+                {
+                    ink.set_shape_kind(kind);
+                    ink.set_tool(Tool::Shape);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Drag on the page to draw the shape")
+                .size(11.5)
+                .color(theme::c(ui.ctx()).text_weak),
+        );
     }
 
     /// Docked tab bar at the very top of the window: one tab per open document
@@ -2015,6 +2062,27 @@ impl PreviewApp {
             }
         }
 
+        // Live preview of a shape being dragged.
+        if let Some((_kind, points)) = ink.active_shape()
+            && points.len() >= 2
+        {
+            let preview = pdfnotes_ink::Stroke {
+                id: pdfnotes_ink::StrokeId::new(0),
+                page,
+                style: pdfnotes_ink::StrokeStyle::pen(
+                    self.ink().map_or(StrokeSize::Medium, InkCanvas::size),
+                ),
+                points,
+                pressures: Vec::new(),
+            };
+            let outline = stroke_outline(&preview);
+            let mut mesh = egui::Mesh::default();
+            append_outline(&mut mesh, &outline, preview.style.color, &to_screen);
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+
         if !ink.selection().is_empty() {
             let selection = ink.selection();
             for stroke in ink.strokes_on_page(page) {
@@ -2198,6 +2266,12 @@ fn paint_loading_placeholder(
         theme::c(ctx).text_weak,
     );
     ctx.request_repaint_after(std::time::Duration::from_millis(40));
+}
+
+/// Toggles `next` in the popover state: opens it, or closes it if it is
+/// already open.
+fn toggle_popover(current: Popover, next: Popover) -> Popover {
+    if current == next { Popover::None } else { next }
 }
 
 fn toolbar_separator(ui: &mut egui::Ui) {
