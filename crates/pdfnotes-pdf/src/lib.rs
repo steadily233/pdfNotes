@@ -1,0 +1,903 @@
+//! PDF annotation writer and reader for pdfnotes.
+//!
+//! pdfnotes stores its ink annotations *inside* the PDF as native `/Ink`
+//! annotations — no sidecar files. Every stroke becomes one annotation on its
+//! page with:
+//!
+//! * `/InkList` — the stroke polyline in PDF page coordinates (bottom-left
+//!   origin; [`pdfnotes_ink::Stroke`] uses top-left, so y is flipped on the
+//!   way in and out),
+//! * `/AP /N` — a Form XObject appearance stream that paints the variable-width
+//!   ink ribbon, so viewers that do not know pdfnotes (Preview, Acrobat,
+//!   Chrome, …) still show the handwriting,
+//! * `/PieceInfo` — the private, lossless serialized stroke (id, kind, RGBA
+//!   colour, width, points, pressures), which is what pdfnotes reads back,
+//! * `/OC` — a reference to an optional content group ("pdfnotes Ink"), so
+//!   viewers can toggle the annotation layer,
+//! * `/Contents` — a short human-readable default appearance string.
+//!
+//! Two save modes are offered: [`AnnotatedPdf::save`] appends an incremental
+//! update to the original bytes (fast, keeps the original untouched), and
+//! [`AnnotatedPdf::save_compact`] rewrites the file from scratch (smaller,
+//! drops stale revisions).
+//!
+//! The crate is pure Rust on top of [`lopdf`], contains no `unsafe` and no
+//! platform-specific code.
+
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use pdfnotes_core::{Error, PageSize, Result};
+use pdfnotes_ink::{InkPoint, Rgba8, Stroke, StrokeId, StrokeKind, StrokeStyle};
+
+/// Application key used in the PDF `/PieceInfo` dictionary of ink annotations.
+pub const APP_KEY: &str = "pdfnotes";
+/// Marker key under `/PieceInfo /pdfnotes` that identifies pdfnotes ink data.
+pub const PRIVATE_KEY: &str = "InkData";
+/// Format version of the private stroke payload.
+pub const FORMAT_VERSION: u64 = 1;
+/// Name of the optional content layer the ink annotations are put on.
+pub const LAYER_NAME: &str = "pdfnotes Ink";
+
+const MIN_HIGHLIGHTER_ALPHA: f32 = 0.12;
+
+/// One ink annotation read from (or written to) a PDF page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfInk {
+    /// Zero-based page index the annotation lives on.
+    pub page: usize,
+    /// The stroke, in pdfnotes page coordinates (top-left origin, y down).
+    pub stroke: Stroke,
+    /// Stroke id if the annotation was written by pdfnotes (or explicitly
+    /// carries an id); `None` for foreign `/Ink` annotations.
+    pub id: Option<StrokeId>,
+}
+
+/// An opened PDF that can carry pdfnotes ink annotations.
+///
+/// Wraps a [`lopdf::Document`] together with the original file bytes so an
+/// incremental save can append an update to them.
+pub struct AnnotatedPdf {
+    original: Vec<u8>,
+    doc: Document,
+    /// Object ids of the annotations written by the last
+    /// [`AnnotatedPdf::write_annotations`].
+    written: Vec<ObjectId>,
+    /// Object id of the ink layer's `/OCG`, resolved lazily.
+    layer: Option<ObjectId>,
+}
+
+impl std::fmt::Debug for AnnotatedPdf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnnotatedPdf")
+            .field("original_len", &self.original.len())
+            .field("pages", &self.doc.get_pages().len())
+            .finish()
+    }
+}
+
+impl AnnotatedPdf {
+    /// Opens a PDF from its raw bytes.
+    ///
+    /// Returns [`Error::InvalidPdf`] if the bytes cannot be parsed as a PDF.
+    pub fn open(bytes: Vec<u8>) -> Result<Self> {
+        let doc = Document::load_mem(&bytes).map_err(pdf_err)?;
+        Ok(Self {
+            original: bytes,
+            doc,
+            written: Vec::new(),
+            layer: None,
+        })
+    }
+
+    /// Number of pages in the document.
+    pub fn page_count(&self) -> usize {
+        self.doc.get_pages().len()
+    }
+
+    /// Physical size of a page in PDF points (from its `/MediaBox`, inherited
+    /// through the page tree when needed), or `None` for an out-of-range index.
+    pub fn page_size(&self, page: usize) -> Option<PageSize> {
+        let page_id = self.page_object(page)?;
+        let media_box = page_media_box(&self.doc, page_id);
+        PageSize::new(media_box[2] - media_box[0], media_box[3] - media_box[1]).ok()
+    }
+
+    /// Reads all `/Ink` annotations from the document, page by page and in the
+    /// order they appear on each page.
+    ///
+    /// Annotations written by pdfnotes are decoded from their private payload;
+    /// foreign `/Ink` annotations (third-party apps) are converted best-effort
+    /// from `/InkList`, `/C` and `/BS /W`. Invalid payloads are skipped rather
+    /// than failing the whole document.
+    pub fn read_annotations(&self) -> Result<Vec<PdfInk>> {
+        let pages: Vec<(u32, ObjectId)> = self.doc.get_pages().into_iter().collect();
+        let mut result = Vec::new();
+        for (number, page_id) in pages {
+            let page = number.saturating_sub(1) as usize;
+            let Some(size) = self.page_size(page) else {
+                continue;
+            };
+            for annot in page_annots(&self.doc, page_id) {
+                let Some(dict) = resolve_dict(&self.doc, &annot) else {
+                    continue;
+                };
+                if !is_ink_dict(dict) {
+                    continue;
+                }
+                if let Some(ink) = decode_annotation(&self.doc, page, size.height_pt(), dict) {
+                    result.push(ink);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Reads all ink annotations into `canvas`, replacing its content
+    /// (see [`pdfnotes_ink::InkCanvas::replace_strokes`]).
+    pub fn read_into_canvas(&self, canvas: &mut pdfnotes_ink::InkCanvas) -> Result<()> {
+        let strokes = self
+            .read_annotations()?
+            .into_iter()
+            .map(|ink| ink.stroke)
+            .collect();
+        canvas.replace_strokes(strokes);
+        Ok(())
+    }
+
+    /// Replaces all pdfnotes ink annotations in the document with the given
+    /// strokes.
+    ///
+    /// Foreign annotations on the same pages are left untouched. Strokes whose
+    /// page is out of range are rejected with [`Error::PageOutOfRange`].
+    /// Passing an empty list removes all pdfnotes ink annotations.
+    pub fn write_annotations(&mut self, strokes: &[Stroke]) -> Result<()> {
+        let page_count = self.page_count();
+        if let Some(bad) = strokes.iter().find(|stroke| stroke.page >= page_count) {
+            return Err(Error::PageOutOfRange {
+                requested: bad.page,
+                count: page_count,
+            });
+        }
+
+        // Collect every pdfnotes-owned annotation currently attached to any
+        // page: the ones from the opened file and the ones written by an
+        // earlier `write_annotations` call in this session.
+        let mut to_remove: Vec<ObjectId> = Vec::new();
+        self.written.clear();
+        for page_id in self.doc.get_pages().into_values() {
+            for annot in page_annots(&self.doc, page_id) {
+                if let Ok(id) = annot.as_reference()
+                    && !to_remove.contains(&id)
+                    && self.doc.get_dictionary(id).is_ok_and(is_pdfnotes_dict)
+                {
+                    to_remove.push(id);
+                }
+            }
+        }
+        let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
+        for page_id in &page_ids {
+            let annotations = page_annots(&self.doc, *page_id);
+            let kept: Vec<Object> = annotations
+                .into_iter()
+                .filter(|annot| {
+                    annot
+                        .as_reference()
+                        .ok()
+                        .is_none_or(|id| !to_remove.contains(&id))
+                })
+                .collect();
+            write_page_annots(&mut self.doc, *page_id, kept)?;
+        }
+        for id in to_remove {
+            self.doc.delete_object(id);
+        }
+
+        if strokes.is_empty() {
+            return Ok(());
+        }
+
+        let layer = self.ensure_layer()?;
+        for (index, stroke) in strokes.iter().enumerate() {
+            let Some(size) = self.page_size(stroke.page) else {
+                continue;
+            };
+            let some_page = self.page_object(stroke.page).ok_or(Error::PageOutOfRange {
+                requested: stroke.page,
+                count: page_count,
+            })?;
+            let annot_id = build_annotation(&mut self.doc, stroke, size.height_pt(), layer, index);
+            let mut annots = page_annots(&self.doc, some_page);
+            annots.push(Object::Reference(annot_id));
+            write_page_annots(&mut self.doc, some_page, annots)?;
+            self.written.push(annot_id);
+        }
+        Ok(())
+    }
+
+    /// Saves the document incrementally: the current bytes are returned with the
+    /// changed objects, a new cross-reference section and `/Prev` appended.
+    ///
+    /// The original file bytes are not rewritten; the result is the original
+    /// document plus an appended update. Subsequent saves start from the new
+    /// bytes, so the `/Prev` chain stays valid.
+    pub fn save(&mut self) -> Result<Vec<u8>> {
+        let previous = Document::load_mem(&self.original).map_err(pdf_err)?;
+        let mut incremental =
+            lopdf::IncrementalDocument::create_from(self.original.clone(), previous);
+        incremental.new_document = self.doc.clone();
+        let mut out = Vec::new();
+        incremental.save_to(&mut out).map_err(pdf_err)?;
+        self.original = out.clone();
+        Ok(out)
+    }
+
+    /// Rewrites the complete document from scratch (no stale revisions).
+    pub fn save_compact(&mut self) -> Result<Vec<u8>> {
+        let mut doc = self.doc.clone();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).map_err(pdf_err)?;
+        Ok(out)
+    }
+
+    // --- internals ----------------------------------------------------------
+
+    fn page_object(&self, page: usize) -> Option<ObjectId> {
+        self.doc.get_pages().get(&(page as u32 + 1)).copied()
+    }
+
+    fn ensure_layer(&mut self) -> Result<ObjectId> {
+        if let Some(layer) = self.layer {
+            return Ok(layer);
+        }
+        if let Some(layer) = self.find_layer() {
+            self.layer = Some(layer);
+            return Ok(layer);
+        }
+
+        let layer = self.doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => text_string(LAYER_NAME),
+        });
+        let catalog_id = self
+            .doc
+            .trailer
+            .get(b"Root")
+            .map_err(pdf_err)?
+            .as_reference()
+            .map_err(pdf_err)?;
+        let mut oc_properties = self
+            .existing_dict(catalog_id, b"OCProperties")
+            .unwrap_or_default();
+        oc_properties.remove(b"Type");
+        let mut default_config = oc_properties
+            .get(b"D")
+            .ok()
+            .and_then(|d| resolve_dict(&self.doc, d))
+            .cloned()
+            .unwrap_or_default();
+        default_config.remove(b"Type");
+
+        let mut ocgs = oc_properties
+            .get(b"OCGs")
+            .ok()
+            .and_then(|ocgs| resolve_array(&self.doc, ocgs))
+            .unwrap_or_default();
+        if !ocgs
+            .iter()
+            .any(|item| item.as_reference().ok() == Some(layer))
+        {
+            ocgs.push(Object::Reference(layer));
+        }
+        oc_properties.set("OCGs", ocgs);
+        oc_properties.remove(b"Type");
+
+        let mut order = default_config
+            .get(b"Order")
+            .ok()
+            .and_then(|order| resolve_array(&self.doc, order))
+            .unwrap_or_default();
+        if !default_config.has(b"Order") {
+            order.push(Object::Reference(layer));
+            default_config.set("Order", order);
+        }
+        oc_properties.set("D", default_config);
+
+        // Build a fresh, plain dictionary: reused sub-dictionaries may carry a
+        // stray `/Type` entry that would turn them into something else.
+        let mut plain = Dictionary::new();
+        plain.set(
+            "OCGs",
+            oc_properties
+                .get(b"OCGs")
+                .cloned()
+                .unwrap_or(Object::Array(Vec::new())),
+        );
+        plain.set("D", Object::Dictionary(default_config_for(&oc_properties)));
+        self.doc
+            .get_object_mut(catalog_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(pdf_err)?
+            .set("OCProperties", plain);
+
+        self.layer = Some(layer);
+        Ok(layer)
+    }
+
+    fn existing_dict(&self, id: ObjectId, key: &[u8]) -> Option<Dictionary> {
+        let dict = self.doc.get_dictionary(id).ok()?;
+        let value = dict.get(key).ok()?;
+        resolve_dict(&self.doc, value).cloned()
+    }
+
+    fn find_layer(&self) -> Option<ObjectId> {
+        let catalog_id = self.doc.trailer.get(b"Root").ok()?.as_reference().ok()?;
+        let oc_properties = self.existing_dict(catalog_id, b"OCProperties")?;
+        let ocgs = oc_properties
+            .get(b"OCGs")
+            .ok()
+            .and_then(|ocgs| resolve_array(&self.doc, ocgs))?;
+        for item in ocgs {
+            let Ok(id) = item.as_reference() else {
+                continue;
+            };
+            if let Ok(dict) = self.doc.get_dictionary(id)
+                && dict
+                    .get(b"Name")
+                    .ok()
+                    .and_then(|name| name.as_str().ok())
+                    .is_some_and(|name| name == LAYER_NAME.as_bytes())
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
+fn default_config_for(oc_properties: &Dictionary) -> Dictionary {
+    let mut dict = oc_properties
+        .get(b"D")
+        .ok()
+        .and_then(|d| match d {
+            Object::Dictionary(dict) => Some(dict.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    dict.remove(b"Type");
+    dict
+}
+
+// --- page / annotation plumbing ---------------------------------------------
+
+fn page_annots(doc: &Document, page_id: ObjectId) -> Vec<Object> {
+    doc.get_dictionary(page_id)
+        .ok()
+        .and_then(|page| page.get(b"Annots").ok())
+        .and_then(|annots| resolve_array(doc, annots))
+        .unwrap_or_default()
+}
+
+fn write_page_annots(doc: &mut Document, page_id: ObjectId, annots: Vec<Object>) -> Result<()> {
+    let page = doc
+        .get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(pdf_err)?;
+    if annots.is_empty() {
+        page.remove(b"Annots");
+    } else {
+        page.set("Annots", annots);
+    }
+    Ok(())
+}
+
+fn resolve_dict<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
+    match object {
+        Object::Reference(id) => doc
+            .get_object(*id)
+            .ok()
+            .and_then(|object| object.as_dict().ok()),
+        Object::Dictionary(dict) => Some(dict),
+        Object::Stream(stream) => Some(&stream.dict),
+        _ => None,
+    }
+}
+
+fn resolve_array(doc: &Document, object: &Object) -> Option<Vec<Object>> {
+    match object {
+        Object::Array(array) => Some(array.clone()),
+        Object::Reference(id) => doc
+            .get_object(*id)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn page_media_box(doc: &Document, page_id: ObjectId) -> [f32; 4] {
+    let mut node = Some(page_id);
+    while let Some(id) = node {
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        let parent = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+        if let Ok(media_box) = dict.get(b"MediaBox") {
+            let numbers = resolve_array(doc, media_box)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|value| value.as_float().ok())
+                .collect::<Vec<f32>>();
+            if numbers.len() == 4 {
+                return [numbers[0], numbers[1], numbers[2], numbers[3]];
+            }
+        }
+        node = parent;
+    }
+    [0.0, 0.0, 595.0, 842.0]
+}
+
+fn is_ink_dict(dict: &Dictionary) -> bool {
+    dict.get(b"Subtype")
+        .and_then(Object::as_name)
+        .ok()
+        .is_some_and(|subtype| subtype == b"Ink")
+}
+
+fn piece_info(dict: &Dictionary) -> Option<Dictionary> {
+    let piece = dict.get(b"PieceInfo").ok()?;
+    let piece = match piece {
+        Object::Dictionary(dict) => dict.clone(),
+        _ => return None,
+    };
+    let app = piece.get(APP_KEY.as_bytes()).ok()?;
+    let app = match app {
+        Object::Dictionary(dict) => dict.clone(),
+        _ => return None,
+    };
+    Some(app)
+}
+
+fn is_pdfnotes_dict(dict: &Dictionary) -> bool {
+    is_ink_dict(dict) && piece_info(dict).is_some_and(|app| app.has(b"Private"))
+}
+
+// --- annotation construction -------------------------------------------------
+
+fn build_annotation(
+    doc: &mut Document,
+    stroke: &Stroke,
+    page_height: f32,
+    layer: ObjectId,
+    index: usize,
+) -> ObjectId {
+    let (rect, bbox) = annotation_boxes(stroke, page_height);
+    let appearance = build_appearance(stroke, bbox, page_height);
+    // The form's own coordinate space starts at the origin: its /BBox is the
+    // ink extent translated to (0, 0). Viewers map /BBox onto /Rect.
+    let form_bbox = [0.0, 0.0, bbox[2] - bbox[0], bbox[3] - bbox[1]];
+    let appearance_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => real_array(&form_bbox),
+            "Resources" => dictionary! {},
+        },
+        appearance,
+    ));
+
+    doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Ink",
+        "Rect" => real_array(&rect),
+        "Contents" => text_string(&appearance_string(stroke)),
+        "T" => text_string("pdfnotes"),
+        "NM" => text_string(&annotation_name(index, stroke)),
+        "M" => text_string("D:20250101000000Z"),
+        "F" => 4,
+        "C" => color_array(stroke.style.color),
+        "CA" => real(opacity(&stroke.style)),
+        "BS" => dictionary! { "Type" => "Border", "W" => real(stroke.style.width_pt) },
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
+        "OC" => Object::Reference(layer),
+        "PieceInfo" => dictionary! {
+            APP_KEY => dictionary! {
+                "LastModified" => text_string("D:20250101000000Z"),
+                "Private" => ink_payload(stroke),
+            },
+        },
+        "InkList" => ink_list(stroke, page_height),
+        "Subj" => text_string(match stroke.style.kind {
+            StrokeKind::Pen => "Pen",
+            StrokeKind::Highlighter => "Highlighter",
+        }),
+    })
+}
+
+fn annotation_name(index: usize, stroke: &Stroke) -> String {
+    format!("pdfnotes-{index}-{}", stroke.id.value())
+}
+
+fn ink_list(stroke: &Stroke, page_height: f32) -> Vec<Object> {
+    let line: Vec<Object> = stroke
+        .points
+        .iter()
+        .map(|point| Object::Array(vec![real(point.x), real(page_height - point.y)]))
+        .collect();
+    vec![Object::Array(line)]
+}
+
+fn color_array(color: Rgba8) -> Vec<Object> {
+    vec![
+        real(channel(color.r)),
+        real(channel(color.g)),
+        real(channel(color.b)),
+    ]
+}
+
+fn channel(value: u8) -> f32 {
+    value as f32 / 255.0
+}
+
+/// Highlighter strokes are stored with their real alpha, but many viewers paint
+/// ink annotations fully opaque; the appearance's `/CA` entry compensates a bit
+/// so a highlighter still reads as a marker.
+fn opacity(style: &StrokeStyle) -> f32 {
+    channel(style.color.a)
+}
+
+fn annotation_boxes(stroke: &Stroke, page_height: f32) -> ([f32; 4], [f32; 4]) {
+    let Some((min_x, min_y, max_x, max_y)) = stroke.bounds() else {
+        return ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]);
+    };
+    let pad = stroke.style.width_pt / 2.0 + 1.0;
+    let bbox = [
+        (min_x - pad).max(0.0),
+        (page_height - max_y - pad).max(0.0),
+        max_x + pad,
+        page_height - min_y + pad,
+    ];
+    (bbox, bbox)
+}
+
+/// Builds the Form XObject content stream: round-capped stroked paths, one
+/// `/InkList` polyline per stroke, in Form space (origin at `bbox` bottom-left).
+///
+/// Stroked paths (round join + round cap) are smaller, smoother and more
+/// universally supported than a triangle mesh, and some viewers (hayro, Chrome)
+/// only paint annotation appearances reliably when at least one path is active
+/// outside the `q`/`Q` pair before `f*`.
+fn build_appearance(stroke: &Stroke, bbox: [f32; 4], page_height: f32) -> Vec<u8> {
+    let mut out = String::new();
+    let color = stroke.style.color;
+    push_number(&mut out, channel(color.r));
+    out.push(' ');
+    push_number(&mut out, channel(color.g));
+    out.push(' ');
+    push_number(&mut out, channel(color.b));
+    out.push_str(" RG\n");
+    push_number(&mut out, stroke.style.width_pt);
+    out.push_str(" w 1 J 1 j\n");
+    let mut first = true;
+    for point in &stroke.points {
+        let (px, py) = appearance_point(point, bbox, page_height);
+        push_number(&mut out, px);
+        out.push(' ');
+        push_number(&mut out, py);
+        out.push_str(if first { " m\n" } else { " l\n" });
+        first = false;
+    }
+    if !first {
+        if stroke.points.len() == 1 {
+            // A zero-length segment paints the round cap as a dot.
+            let (px, py) = appearance_point(&stroke.points[0], bbox, page_height);
+            push_number(&mut out, px);
+            out.push(' ');
+            push_number(&mut out, py);
+            out.push_str(" l\n");
+        }
+        out.push_str("S\n");
+    }
+    out.into_bytes()
+}
+
+/// Maps a stroke point (top-left origin, y down) into form space, whose
+/// origin is the bottom-left of the form `/BBox` (`bbox` is in PDF coordinates
+/// with a bottom-left origin).
+fn appearance_point(point: &InkPoint, bbox: [f32; 4], page_height: f32) -> (f32, f32) {
+    (point.x - bbox[0], (page_height - point.y) - bbox[1])
+}
+
+/// Serializes the stroke into the private payload dictionary.
+fn ink_payload(stroke: &Stroke) -> Dictionary {
+    let kind = match stroke.style.kind {
+        StrokeKind::Pen => 0,
+        StrokeKind::Highlighter => 1,
+    };
+    let mut points = Vec::with_capacity(stroke.points.len() * 2);
+    for point in &stroke.points {
+        points.push(real(point.x));
+        points.push(real(point.y));
+    }
+    dictionary! {
+        "V" => FORMAT_VERSION as i64,
+        "Id" => stroke.id.value() as i64,
+        "K" => kind,
+        "C" => color_array(stroke.style.color),
+        "A" => stroke.style.color.a as i64,
+        "W" => real(stroke.style.width_pt),
+        "P" => Object::Array(points),
+        "R" => Object::Array(
+            stroke
+                .pressures
+                .iter()
+                .map(|pressure| real(*pressure))
+                .collect()
+        ),
+    }
+}
+
+fn text_string(text: &str) -> Object {
+    Object::String(encode_utf16be(text), lopdf::StringFormat::Hexadecimal)
+}
+
+fn encode_utf16be(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFE, 0xFF];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_be_bytes());
+    }
+    bytes
+}
+
+fn real(value: f32) -> Object {
+    Object::Real(value.to_string().parse().unwrap_or(value as f64))
+}
+
+fn real_array(values: &[f32]) -> Vec<Object> {
+    values.iter().map(|value| real(*value)).collect()
+}
+
+fn push_number(out: &mut String, value: f32) {
+    let rounded = (value * 10_000.0).round() / 10_000.0;
+    if rounded == 0.0 {
+        out.push('0');
+    } else {
+        out.push_str(&format!("{rounded}"));
+    }
+}
+
+// --- reading -----------------------------------------------------------------
+
+fn decode_annotation(
+    doc: &Document,
+    page: usize,
+    height: f32,
+    dict: &Dictionary,
+) -> Option<PdfInk> {
+    if let Some(app) = piece_info(dict)
+        && let Some(private) = private_from_app(doc, &app)
+        && let Ok(stroke) = decode_payload(&private, page)
+    {
+        let id = Some(stroke.id);
+        return Some(PdfInk { page, stroke, id });
+    }
+    decode_foreign(page, height, dict)
+}
+
+fn private_from_app(doc: &Document, app: &Dictionary) -> Option<Dictionary> {
+    let private = app.get(b"Private").ok()?;
+    let dict = resolve_dict(doc, private)?;
+    // Current layout: /Private << /V 1 /Id .. /P [..] >>; tolerate a named
+    // wrapper (/Private << /InkData << .. >> >>) from earlier drafts.
+    if !dict.has(b"P")
+        && let Some(inner) = dict.get(PRIVATE_KEY.as_bytes()).ok()
+        && let Some(inner) = resolve_dict(doc, inner)
+    {
+        return Some(inner.clone());
+    }
+    Some(dict.clone())
+}
+
+fn decode_payload(private: &Dictionary, page: usize) -> CoreResult<Stroke> {
+    let id = private
+        .get(b"Id")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .filter(|value| *value >= 0)
+        .map(|value| StrokeId::new(value as u64))
+        .ok_or_else(|| malformed("missing id"))?;
+    let kind = match private.get(b"K").ok().and_then(|value| value.as_i64().ok()) {
+        Some(0) => StrokeKind::Pen,
+        Some(1) => StrokeKind::Highlighter,
+        _ => return Err(malformed("unknown stroke kind")),
+    };
+    let color = decode_color(
+        private.get(b"C").map_err(|_| malformed("missing color"))?,
+        private.get(b"A").ok(),
+    )?;
+    let width_pt = private
+        .get(b"W")
+        .ok()
+        .and_then(|value| value.as_float().ok())
+        .ok_or_else(|| malformed("missing width"))?;
+    let points = private
+        .get(b"P")
+        .ok()
+        .and_then(|value| value.as_array().ok())
+        .ok_or_else(|| malformed("missing points"))?;
+    if points.len() % 2 != 0 {
+        return Err(malformed("odd point array"));
+    }
+    let mut decoded_points = Vec::with_capacity(points.len() / 2);
+    for pair in points.chunks_exact(2) {
+        let x = pair[0].as_float().map_err(|_| malformed("bad point"))?;
+        let y = pair[1].as_float().map_err(|_| malformed("bad point"))?;
+        decoded_points.push(InkPoint::new(x, y));
+    }
+    let pressures: Vec<f32> = private
+        .get(b"R")
+        .ok()
+        .and_then(|value| value.as_array().ok())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_float().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let pressures = if pressures.len() == decoded_points.len() {
+        pressures
+    } else {
+        Vec::new()
+    };
+    Ok(Stroke {
+        id,
+        page,
+        style: StrokeStyle {
+            kind,
+            color,
+            width_pt,
+        },
+        points: decoded_points,
+        pressures,
+    })
+}
+
+fn decode_color(color: &Object, alpha: Option<&Object>) -> CoreResult<Rgba8> {
+    let array = color.as_array().map_err(|_| malformed("bad color"))?;
+    if array.len() < 3 {
+        return Err(malformed("short color array"));
+    }
+    let channel = |index: usize| -> u8 {
+        array
+            .get(index)
+            .and_then(|value| value.as_float().ok())
+            .map_or(0, |value| (value * 255.0).clamp(0.0, 255.0).round() as u8)
+    };
+    let a = alpha
+        .and_then(|value| {
+            value
+                .as_float()
+                .ok()
+                .or_else(|| value.as_i64().ok().map(|v| v as f32))
+        })
+        .map_or(255.0, |value| value.clamp(0.0, 255.0))
+        .round() as u8;
+    Ok(Rgba8::new(channel(0), channel(1), channel(2), a))
+}
+
+fn decode_foreign(page: usize, height: f32, dict: &Dictionary) -> Option<PdfInk> {
+    let ink_list = dict.get(b"InkList").ok()?.as_array().ok()?;
+    let mut points = Vec::new();
+    // Tolerate both the spec layout (`[[[x y] ...]]`: paths -> polylines ->
+    // points) and the looser layout some writers use (`[[x y] ...]`).
+    collect_ink_points(ink_list, &mut points, height)?;
+    if points.is_empty() {
+        return None;
+    }
+    let color = dict
+        .get(b"C")
+        .ok()
+        .and_then(|value| decode_color(value, None).ok())
+        .unwrap_or(StrokeStyle::PEN.color);
+    let width_pt = dict
+        .get(b"BS")
+        .ok()
+        .and_then(|bs| resolve_dict_like(bs))
+        .and_then(|bs| bs.get(b"W").ok())
+        .and_then(|width| width.as_float().ok())
+        .unwrap_or(StrokeStyle::PEN_WIDTH_PT);
+    let kind = if dict
+        .get(b"Subj")
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case(b"Highlighter"))
+        || width_pt >= 8.0
+    {
+        StrokeKind::Highlighter
+    } else {
+        StrokeKind::Pen
+    };
+    let alpha = dict.get(b"CA").ok().and_then(|value| value.as_float().ok());
+    let color = match (kind, alpha) {
+        (StrokeKind::Highlighter, Some(alpha)) => Rgba8::new(
+            color.r,
+            color.g,
+            color.b,
+            ((alpha * 255.0).clamp(MIN_HIGHLIGHTER_ALPHA * 255.0, 255.0)).round() as u8,
+        ),
+        _ => color,
+    };
+    let id = dict
+        .get(b"NM")
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|name| name.strip_prefix("pdfnotes-"))
+        .and_then(|rest| rest.rsplit('-').next())
+        .and_then(|id| id.parse::<u64>().ok())
+        .map(StrokeId::new);
+    Some(PdfInk {
+        page,
+        id,
+        stroke: Stroke {
+            id: id.unwrap_or_else(|| StrokeId::new(0)),
+            page,
+            style: StrokeStyle {
+                kind,
+                color,
+                width_pt,
+            },
+            points,
+            pressures: Vec::new(),
+        },
+    })
+}
+
+/// Walks a nested `/InkList` array and appends every `[x y]` point (with y
+/// flipped to the top-left origin used by pdfnotes).
+fn collect_ink_points(array: &[Object], points: &mut Vec<InkPoint>, height: f32) -> Option<()> {
+    // Detect whether this array is a point list: two or more numeric entries.
+    let is_point = array.len() >= 2 && array.iter().all(|entry| entry.as_float().is_ok());
+    if is_point {
+        let x = array[0].as_float().ok()?;
+        let y = array[1].as_float().ok()?;
+        points.push(InkPoint::new(x, height - y));
+        return Some(());
+    }
+    for entry in array {
+        collect_ink_points(entry.as_array().ok()?, points, height)?;
+    }
+    Some(())
+}
+
+fn resolve_dict_like(object: &Object) -> Option<&Dictionary> {
+    match object {
+        Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    }
+}
+
+fn appearance_string(stroke: &Stroke) -> String {
+    let color = stroke.style.color;
+    let kind = match stroke.style.kind {
+        StrokeKind::Pen => "pen",
+        StrokeKind::Highlighter => "highlighter",
+    };
+    format!(
+        "pdfnotes {kind} #{:02x}{:02x}{:02x} alpha {:02x} {:.1}pt",
+        color.r, color.g, color.b, color.a, stroke.style.width_pt
+    )
+}
+
+type CoreResult<T> = std::result::Result<T, Error>;
+
+fn malformed(reason: &str) -> Error {
+    Error::InvalidPdf(format!("malformed pdfnotes ink data: {reason}"))
+}
+
+fn pdf_err(err: impl std::fmt::Display) -> Error {
+    Error::InvalidPdf(err.to_string())
+}

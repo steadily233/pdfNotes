@@ -1,0 +1,19 @@
+[package]
+name = "pdfnotes-pdf"
+description = "Pure-Rust PDF annotation writer/reader: native /Ink annotations, appearance streams, incremental save"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfnotes-core.workspace = true
+pdfnotes-ink.workspace = true
+lopdf = { version = "0.48", default-features = false }
+
+[dev-dependencies]
+pdfnotes-render.workspace = true
+pdfnotes-testkit.workspace = true
+
+[lints]
+workspace = true

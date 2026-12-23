@@ -3,7 +3,7 @@
 
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    InkCanvas, InkPoint, MAX_UNDO, Stroke, StrokeKind, StrokeSize, StrokeStyle, Tool,
+    InkCanvas, InkPoint, MAX_UNDO, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle, Tool,
 };
 
 fn p(x: f32, y: f32) -> InkPoint {
@@ -702,4 +702,55 @@ fn the_stroke_ends_at_the_last_raw_pointer_position_despite_the_stabilizer() {
         Some(p(40.0, 10.0)),
         "the committed stroke must reach the pen position"
     );
+}
+
+#[test]
+fn replace_strokes_loads_external_ink_and_keeps_ids_and_order() {
+    let mut canvas = InkCanvas::new(0);
+    let first = Stroke {
+        id: StrokeId::new(10),
+        page: 0,
+        style: StrokeStyle::PEN,
+        points: vec![p(1.0, 2.0), p(3.0, 4.0)],
+        pressures: vec![0.5, 0.9],
+    };
+    let second = Stroke {
+        id: StrokeId::new(20),
+        page: 1,
+        style: StrokeStyle::highlighter(StrokeSize::Large),
+        points: vec![p(10.0, 20.0)],
+        pressures: Vec::new(),
+    };
+
+    canvas.replace_strokes(vec![first.clone(), second.clone()]);
+
+    assert_eq!(canvas.strokes(), &[first, second]);
+    // Undo history is reset: loading a document is not an undoable gesture.
+    assert!(!canvas.can_undo());
+    assert!(!canvas.can_redo());
+    // New strokes never reuse ids from the loaded document.
+    canvas.replace_strokes(vec![]);
+    canvas.pointer_down(p(10.0, 10.0), page());
+    canvas.pointer_up();
+    assert!(canvas.strokes()[0].id.value() > 20);
+}
+
+#[test]
+fn replace_strokes_drops_the_active_gesture_and_selection() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_tool(Tool::Lasso);
+    canvas.pointer_down(p(0.0, 0.0), page());
+    canvas.pointer_move(p(50.0, 0.0), page());
+    canvas.pointer_move(p(50.0, 50.0), page());
+    canvas.pointer_move(p(0.0, 50.0), page());
+    canvas.pointer_up();
+    canvas.set_tool(Tool::Pen);
+    canvas.pointer_down(p(10.0, 10.0), page());
+    canvas.pointer_move(p(30.0, 30.0), page());
+
+    canvas.replace_strokes(vec![]);
+
+    assert!(canvas.active_stroke().is_none());
+    assert!(canvas.selection().is_empty());
+    assert!(canvas.strokes().is_empty());
 }

@@ -150,6 +150,27 @@ impl InkCanvas {
         &self.strokes
     }
 
+    /// Replaces the whole canvas content with external strokes (for example
+    /// annotations loaded from a PDF).
+    ///
+    /// Drops any active gesture, clears the selection and resets undo/redo
+    /// history: loading a document is not an undoable edit. Stroke ids are
+    /// kept, but new strokes allocated afterwards never reuse an id at or
+    /// below the largest loaded one.
+    pub fn replace_strokes(&mut self, strokes: Vec<Stroke>) {
+        self.abort_interaction();
+        self.selection.clear();
+        self.undo.clear();
+        self.redo.clear();
+        let highest = strokes
+            .iter()
+            .map(|stroke| stroke.id.value())
+            .max()
+            .unwrap_or(0);
+        self.next_id = self.next_id.max(highest + 1);
+        self.strokes = strokes;
+    }
+
     /// Strokes belonging to the given page, in creation order.
     pub fn strokes_on_page(&self, page: usize) -> impl Iterator<Item = &Stroke> + '_ {
         self.strokes

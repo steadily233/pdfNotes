@@ -17,8 +17,10 @@ A lightweight GoodNotes-style PDF annotation app (Rust, Android + iOS).
 
 Milestone **M0 (preview)** is done: a headless CLI that renders PDF pages to PNG plus a
 desktop preview GUI. **M2 (ink tools)** is partly done: pen, highlighter, object eraser and
-lasso (select/move/delete) with undo/redo work in the desktop app — in memory only for now;
-persisting strokes into the PDF (M1) is the next step.
+lasso (select/move/delete) with undo/redo work in the desktop app. **M1 (PDF write path)**
+is done in the `pdfnotes-pdf` crate: strokes are written into the PDF as native `/Ink`
+annotations (with `/AP` appearance stream, `/PieceInfo` private payload, `/OC` layer) and
+read back; desktop persistence is the next step.
 
 Workspace layout:
 
@@ -37,6 +39,8 @@ crates/
   pdfnotes-viewer/             headless view-model: continuous vertical scroll, zoom, projection, render policy
     src/state.rs               ViewerState (page stack, scroll, zoom anchor, page_at/page_rect)
     src/policy.rs              RenderKey, dpi_for_zoom, render_spec_for, needs_rerender
+  pdfnotes-pdf/                PDF annotation writer/reader (lopdf): /Ink annotations, /AP, /PieceInfo, /OC
+    src/lib.rs                 AnnotatedPdf, PdfInk
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
     src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
@@ -57,7 +61,8 @@ docs/CODEBASE.md               this file
 
 Tests live in `crates/*/tests/` (integration-style, public API only):
 `core_types.rs`, `render_document.rs`, `preview_cli.rs`, `ops.rs`, `png_encode.rs`, `pdf_builder.rs`,
-`viewer_state.rs`, `render_policy.rs`, `viewer_projection.rs`, `geometry.rs`, `tools.rs`.
+`viewer_scroll.rs`, `render_policy.rs`, `geometry.rs`, `outline.rs`, `smoothing.rs`, `tools.rs`,
+`roundtrip.rs` (pdfnotes-pdf).
 
 ## 3. Public API (what to call)
 
@@ -101,6 +106,32 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   18..600, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
   `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
 
+`pdfnotes-pdf` (pure Rust on top of `lopdf`, no `unsafe`):
+- `AnnotatedPdf::open(Vec<u8>) -> Result<Self>` — wraps a parsed `lopdf::Document` plus the
+  original bytes (`InvalidPdf` for unparsable input). `page_count()`, `page_size(i) -> Option<PageSize>`
+  (from `/MediaBox`, inheriting through the page tree).
+- `read_annotations() -> Result<Vec<PdfInk>>` — all `/Ink` annotations page by page, in order.
+  `PdfInk { page, stroke: Stroke, id: Option<StrokeId> }`. Annotations written by pdfnotes are
+  decoded from `/PieceInfo /pdfnotes /Private` (layout: `/V 1 /Id .. /K 0|1 /C [r g b] /A alpha
+  /W width /P [x y ...] /R [p ...]`); foreign `/Ink` annotations (no `/PieceInfo`) are converted
+  best-effort from `/InkList` (y flipped, `/[[[x y]..]]` or `[[x y]..]`), `/C` and `/BS /W`.
+  Malformed payloads are skipped, not fatal.
+- `read_into_canvas(&mut InkCanvas) -> Result<()>` — loads the strokes via
+  `InkCanvas::replace_strokes`.
+- `write_annotations(&[Stroke]) -> Result<()>` — replaces every pdfnotes-owned annotation with
+  one native annotation per stroke: `/Subtype /Ink`, `/Rect` (ink bbox padded by `width/2 + 1`),
+  `/InkList` (bottom-left PDF coordinates, `y = height_pt - y`), `/Contents` (`pdfnotes pen
+  #rrggbb alpha aa 2.2pt`), `/C`, `/CA`, `/BS /W`, `/NM` (`pdfnotes-<index>-<id>`), `/T`
+  (`pdfnotes`), `/AP /N` Form XObject (BBox at the origin, content in form space: colored,
+  round-capped/joined stroked polyline using PDF operators `x y m`, `x y l`, `S`), `/PieceInfo`
+  private payload, `/OC` reference to the `pdfnotes Ink` OCG (`/OCProperties` `/OCGs` + `/D
+  /Order` created once). Foreign annotations on the page are preserved; empty list removes all
+  pdfnotes ink. Unknown page -> `PageOutOfRange`.
+- `save() -> Result<Vec<u8>>` — incremental update: original bytes + appended objects + xref
+  with `/Prev` (`lopdf::IncrementalDocument`); subsequent saves chain from the new bytes.
+  `save_compact() -> Result<Vec<u8>>` — full rewrite without stale revisions (`doc.save_to`).
+- `APP_KEY = "pdfnotes"`, `PRIVATE_KEY = "InkData"`, `FORMAT_VERSION = 1`, `LAYER_NAME = "pdfnotes Ink"`.
+
 `pdfnotes-ink` (no GUI deps; page coordinates = PDF points, **origin top-left, y down**):
 - `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
   distance_to_polyline, point_in_polygon (even-odd), segments_intersect}`.
@@ -123,7 +154,9 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
   `pointer_down(point, PageSize)`, `pointer_move(point, PageSize)`, `pointer_up()`, `cancel()`,
-  `delete_selection()`, `clear_selection()`, `undo()`, `redo()`, `can_undo()`, `can_redo()`.
+  `delete_selection()`, `clear_selection()`, `undo()`, `redo()`, `can_undo()`, `can_redo()`,
+  `replace_strokes(Vec<Stroke>)` (load external strokes, e.g. from a PDF: aborts the active
+  gesture, clears selection/undo/redo, keeps ids and avoids reusing them).
 - Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (reset at pointer_down),
   kept if >= `MIN_POINT_DISTANCE_PT` from the last sample (the live preview shows these stabilized
   points); on `pointer_up` the last raw pointer position is appended (so the stroke ends at the pen
@@ -183,7 +216,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 150)
+cargo test --workspace                 # all tests (currently 177)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf
@@ -195,6 +228,13 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 ## 6. Decisions & rationale
 
 - **hayro 0.10** as rasterizer: pure Rust (CPU, via `vello_cpu`), MIT/Apache, no native lib, no GPU, builds everywhere -> the Mac-only developer can test the exact code that ships to mobile. Re-exported types (`hayro::kurbo`, `hayro::vello_cpu::peniko`) will also be reused for the ink layer, so page and strokes share one geometry stack.
+- **PDF write path** uses `lopdf 0.48` (default features off, pure Rust). Appearance streams
+  are real Form XObjects with a bottom-left-origin `/BBox` (starting at 0,0) and stroked
+  polylines (`x y m` / `x y l` / `S`, round caps and joins) — a stroked path is smaller and
+  smoother than a triangle mesh, and hayro only paints annotation appearances when the form
+  box has a non-zero origin is avoided (it mis-transforms offset BBoxes). Tested interop:
+  hayro (`pdfnotes-render`) and macOS QuickLook/PDFKit render the annotations; roundtrip
+  through pdfnotes itself is lossless via `/PieceInfo`.
 - `RenderSpec::pixel_size` **truncates** (not rounds) so it matches hayro's `(size * scale) as u16`; a test pins the contract.
 - PNG encode/decode lives in `preview`, not `core`/`render`, to keep those dependency-light.
 - `RenderedPage` uses straight (non-premultiplied) RGBA; screenshots/goldens compare directly.
@@ -219,7 +259,7 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 ## 8. Roadmap (next steps in order)
 
 1. **M0b**: verify real-world PDFs (rendered demo: `logicnotes.pdf` -> 992x1403 at 120 dpi). Possibly golden-image tests + large-file timing.
-2. **M1 PDF write path** (`pdfnotes-pdf`, `lopdf`): read/append `/Ink` annotations + `/AP` appearance streams + `/PieceInfo` private stroke data + `/OC` layer; incremental save; compacting rewrite. Roundtrip + interop tests (Preview/Acrobat/Chrome). Input: the `pdfnotes-ink::Stroke` list.
+2. ~~**M1 PDF write path** (`pdfnotes-pdf`, `lopdf`): read/append `/Ink` annotations + `/AP` appearance streams + `/PieceInfo` private stroke data + `/OC` layer; incremental save; compacting rewrite. Roundtrip + interop tests (Preview/Acrobat/Chrome). Input: the `pdfnotes-ink::Stroke` list.~~ (done)
 3. **M1b**: verify `pdfnotes-desktop` UX on real PDFs (zoom anchor at cursor, continuous scroll, page thumbnails).
 4. **M2 remaining**: persist ink into the PDF (M1), stroke smoothing/velocity width, eraser modes, colours/width presets.
 5. **M3 Shells**: `notes-ffi` (UniFFI) + SwiftUI/Compose apps (library = file list, import via Files/SAF, toolbar presets).
