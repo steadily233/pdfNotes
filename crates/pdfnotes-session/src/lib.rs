@@ -39,6 +39,9 @@ pub struct Session {
     annotated: AnnotatedPdf,
     ink: InkCanvas,
     bytes: Vec<u8>,
+    /// File size at open / after the last compacting save; once incremental
+    /// updates have grown the file well past this, the session compacts once.
+    compact_baseline_len: usize,
     /// Canvas revision at the last [`Session::sync`].
     synced_revision: u64,
     /// Whether the ink changed since the file was opened or last saved.
@@ -66,11 +69,13 @@ impl Session {
         let mut ink = InkCanvas::new(0);
         annotated.read_into_canvas(&mut ink)?;
         let synced_revision = ink.revision();
+        let compact_baseline_len = bytes.len();
         Ok(Self {
             pdf,
             annotated,
             ink,
             bytes,
+            compact_baseline_len,
             synced_revision,
             dirty: false,
             last_edit_ms: None,
@@ -163,10 +168,23 @@ impl Session {
         if !self.is_dirty() {
             return Ok(Vec::new());
         }
-        let strokes = self.ink.strokes().to_vec();
-        self.annotated.write_annotations(&strokes)?;
-        let bytes = self.annotated.save()?;
-        self.annotated = AnnotatedPdf::open(bytes.clone())?;
+        // Borrow the strokes instead of cloning them on every save, and do not
+        // re-open/re-parse the PDF afterwards: the writer keeps its own state.
+        let bytes = {
+            let strokes = self.ink.strokes();
+            self.annotated.write_annotations(strokes)?;
+            // Incremental saves only append changed objects; once they have
+            // grown the file notably, compact once to keep it small.
+            let grown_too_much = self.bytes.len()
+                > self.compact_baseline_len + self.compact_baseline_len / 2 + 64 * 1024;
+            if grown_too_much {
+                let compacted = self.annotated.save_compact()?;
+                self.compact_baseline_len = compacted.len();
+                compacted
+            } else {
+                self.annotated.save()?
+            }
+        };
         self.bytes = bytes.clone();
         self.synced_revision = self.ink.revision();
         self.dirty = false;
@@ -203,7 +221,8 @@ impl Session {
         self.ink.insert_page_at(new_index);
         self.annotated.write_annotations(self.ink.strokes())?;
         let bytes = self.annotated.save()?;
-        self.annotated = AnnotatedPdf::open(bytes.clone())?;
+        // Rebuild only the rasterizer (the page tree changed); the annotation
+        // writer keeps its internal state without re-parsing the file.
         self.pdf = Arc::new(PdfDocument::open(bytes.clone())?);
         self.bytes = bytes;
         self.synced_revision = self.ink.revision();

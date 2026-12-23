@@ -24,6 +24,7 @@
 //! The crate is pure Rust on top of [`lopdf`], contains no `unsafe` and no
 //! platform-specific code.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
@@ -78,9 +79,16 @@ pub struct PdfInk {
 pub struct AnnotatedPdf {
     original: Vec<u8>,
     doc: Document,
-    /// Object ids of the annotations written by the last
-    /// [`AnnotatedPdf::write_annotations`].
-    written: Vec<ObjectId>,
+    /// Ids of objects added or modified since the last save: they form the
+    /// next incremental update.
+    changed: BTreeSet<ObjectId>,
+    /// Minimal metadata (no objects!) of the last saved revision; used to
+    /// build the next incremental update without re-parsing the file.
+    save_state: Option<Document>,
+    /// Cached pdfnotes-owned annotations currently in `doc` (object id + the
+    /// stroke they represent), so `write_annotations` only rebuilds the
+    /// annotations whose stroke actually changed.
+    known_annotations: Option<Vec<(ObjectId, Stroke)>>,
     /// Object id of the ink layer's `/OCG`, resolved lazily.
     layer: Option<ObjectId>,
 }
@@ -103,7 +111,9 @@ impl AnnotatedPdf {
         Ok(Self {
             original: bytes,
             doc,
-            written: Vec::new(),
+            changed: BTreeSet::new(),
+            save_state: None,
+            known_annotations: None,
             layer: None,
         })
     }
@@ -178,59 +188,130 @@ impl AnnotatedPdf {
             });
         }
 
-        // Collect every pdfnotes-owned annotation currently attached to any
-        // page: the ones from the opened file and the ones written by an
-        // earlier `write_annotations` call in this session.
-        let mut to_remove: Vec<ObjectId> = Vec::new();
-        self.written.clear();
-        for page_id in self.doc.get_pages().into_values() {
-            for annot in page_annots(&self.doc, page_id) {
-                if let Ok(id) = annot.as_reference()
-                    && !to_remove.contains(&id)
-                    && self.doc.get_dictionary(id).is_ok_and(is_pdfnotes_dict)
-                {
-                    to_remove.push(id);
-                }
+        // Existing pdfnotes-owned annotations (cached after the first scan).
+        let known = match self.known_annotations.take() {
+            Some(known) => known,
+            None => self.scan_known_annotations(),
+        };
+        let old_ids: std::collections::HashSet<ObjectId> =
+            known.iter().map(|(id, _)| *id).collect();
+
+        // Match provided strokes to existing annotations by content, so an
+        // unchanged stroke keeps its annotation object: later saves only write
+        // the annotations that actually changed.
+        let mut by_hash: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, (_, existing)) in known.iter().enumerate() {
+            by_hash
+                .entry(stroke_hash(existing))
+                .or_default()
+                .push(index);
+        }
+        let mut used = vec![false; known.len()];
+        let mut annotation_for_stroke: Vec<ObjectId> = Vec::with_capacity(strokes.len());
+        let mut new_indices: Vec<usize> = Vec::new();
+        for (index, stroke) in strokes.iter().enumerate() {
+            let matched = by_hash.get(&stroke_hash(stroke)).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&candidate| !used[candidate] && known[candidate].1 == *stroke)
+            });
+            if let Some(candidate) = matched {
+                used[candidate] = true;
+                annotation_for_stroke.push(known[candidate].0);
+            } else {
+                new_indices.push(index);
+                annotation_for_stroke.push((0, 0)); // filled below
             }
         }
+
+        // Build annotations only for new or changed strokes.
+        if !new_indices.is_empty() {
+            let layer = self.ensure_layer()?;
+            let before_max = self.doc.max_id;
+            for index in new_indices {
+                let stroke = &strokes[index];
+                let size = self.page_size(stroke.page).ok_or(Error::PageOutOfRange {
+                    requested: stroke.page,
+                    count: page_count,
+                })?;
+                let id = build_annotation(&mut self.doc, stroke, size.height_pt(), layer, index);
+                annotation_for_stroke[index] = id;
+            }
+            self.mark_new_objects_since(before_max);
+        }
+
+        // Rewrite the /Annots array only on pages whose annotation list changed.
         let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
-        for page_id in &page_ids {
-            let annotations = page_annots(&self.doc, *page_id);
-            let kept: Vec<Object> = annotations
-                .into_iter()
+        for (page_index, page_id) in page_ids.iter().enumerate() {
+            let current = page_annots(&self.doc, *page_id);
+            let mut desired: Vec<Object> = current
+                .iter()
                 .filter(|annot| {
                     annot
                         .as_reference()
                         .ok()
-                        .is_none_or(|id| !to_remove.contains(&id))
+                        .is_none_or(|id| !old_ids.contains(&id))
                 })
+                .cloned()
                 .collect();
-            write_page_annots(&mut self.doc, *page_id, kept)?;
-        }
-        for id in to_remove {
-            self.doc.delete_object(id);
+            for (stroke, id) in strokes.iter().zip(&annotation_for_stroke) {
+                if stroke.page == page_index {
+                    desired.push(Object::Reference(*id));
+                }
+            }
+            if desired != current {
+                write_page_annots(&mut self.doc, *page_id, desired)?;
+                self.changed.insert(*page_id);
+            }
         }
 
-        if strokes.is_empty() {
-            return Ok(());
+        // Remove annotations whose strokes disappeared. The old objects stay
+        // in earlier revisions (unreferenced) — a later compact save drops them.
+        for (index, (id, _)) in known.iter().enumerate() {
+            if !used[index] {
+                self.doc.delete_object(*id);
+            }
         }
 
-        let layer = self.ensure_layer()?;
-        for (index, stroke) in strokes.iter().enumerate() {
-            let Some(size) = self.page_size(stroke.page) else {
+        self.known_annotations = Some(
+            strokes
+                .iter()
+                .cloned()
+                .zip(annotation_for_stroke)
+                .map(|(stroke, id)| (id, stroke))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    /// Scans the document for pdfnotes-owned annotations and decodes their
+    /// strokes (used lazily by [`AnnotatedPdf::write_annotations`]).
+    fn scan_known_annotations(&self) -> Vec<(ObjectId, Stroke)> {
+        let mut result = Vec::new();
+        let pages: Vec<(u32, ObjectId)> = self.doc.get_pages().into_iter().collect();
+        for (number, page_id) in pages {
+            let page = number.saturating_sub(1) as usize;
+            let Some(size) = self.page_size(page) else {
                 continue;
             };
-            let some_page = self.page_object(stroke.page).ok_or(Error::PageOutOfRange {
-                requested: stroke.page,
-                count: page_count,
-            })?;
-            let annot_id = build_annotation(&mut self.doc, stroke, size.height_pt(), layer, index);
-            let mut annots = page_annots(&self.doc, some_page);
-            annots.push(Object::Reference(annot_id));
-            write_page_annots(&mut self.doc, some_page, annots)?;
-            self.written.push(annot_id);
+            for annot in page_annots(&self.doc, page_id) {
+                let Ok(id) = annot.as_reference() else {
+                    continue;
+                };
+                let Some(dict) = resolve_dict(&self.doc, &annot) else {
+                    continue;
+                };
+                if !is_ink_dict(dict) || !is_pdfnotes_dict(dict) {
+                    continue;
+                }
+                if let Some(ink) = decode_annotation(&self.doc, page, size.height_pt(), dict) {
+                    result.push((id, ink.stroke));
+                }
+            }
         }
-        Ok(())
+        result
     }
 
     /// Saves the document incrementally: the current bytes are returned with the
@@ -240,12 +321,37 @@ impl AnnotatedPdf {
     /// document plus an appended update. Subsequent saves start from the new
     /// bytes, so the `/Prev` chain stays valid.
     pub fn save(&mut self) -> Result<Vec<u8>> {
-        let previous = Document::load_mem(&self.original).map_err(pdf_err)?;
+        // Previous revision: parsed once after opening, afterwards a tiny
+        // metadata-only skeleton (no objects) of the last saved revision.
+        let previous = match self.save_state.take() {
+            Some(state) => state,
+            None => Document::load_mem(&self.original).map_err(pdf_err)?,
+        };
         let mut incremental =
             lopdf::IncrementalDocument::create_from(self.original.clone(), previous);
-        incremental.new_document = self.doc.clone();
+
+        // True incremental update: only the objects added or changed since the
+        // last save are appended; everything else stays in the previous
+        // revision (no document-size growth per save).
+        let mut update = Document::new_from_prev(incremental.get_prev_documents());
+        update.max_id = self.doc.max_id.max(update.max_id);
+        let changed: Vec<ObjectId> = self.changed.iter().copied().collect();
+        self.changed.clear();
+        for id in changed {
+            if let Some(object) = self.doc.objects.get(&id) {
+                update.objects.insert(id, object.clone());
+            }
+        }
+        let mut next_state = skeleton_of(&update);
+        incremental.new_document = update;
+
         let mut out = Vec::new();
         incremental.save_to(&mut out).map_err(pdf_err)?;
+
+        if let Some(xref_start) = find_startxref(&out) {
+            next_state.xref_start = xref_start;
+        }
+        self.save_state = Some(next_state);
         self.original = out.clone();
         Ok(out)
     }
@@ -267,6 +373,7 @@ impl AnnotatedPdf {
         let reference_id = page_ids[after];
         let media_box = page_media_box(&self.doc, reference_id);
 
+        let before_max = self.doc.max_id;
         let content = match template {
             PageTemplate::Blank => Vec::new(),
             PageTemplate::Grid => grid_content(media_box),
@@ -305,6 +412,7 @@ impl AnnotatedPdf {
         let parent = self.doc.get_dictionary_mut(parent_id).map_err(pdf_err)?;
         parent.set("Kids", Object::Array(kids));
         parent.set("Count", Object::Integer(old_count + 1));
+        let mut modified_nodes = vec![parent_id];
 
         // Bump /Count on every ancestor up to the root page tree.
         let mut ancestor = self
@@ -329,18 +437,34 @@ impl AnnotatedPdf {
             };
             let node = self.doc.get_dictionary_mut(id).map_err(pdf_err)?;
             node.set("Count", Object::Integer(count + 1));
+            modified_nodes.push(id);
             ancestor = next;
+        }
+        self.mark_new_objects_since(before_max);
+        for id in modified_nodes {
+            self.changed.insert(id);
         }
 
         Ok(after + 1)
     }
 
-    /// Rewrites the complete document from scratch (no stale revisions).
+    /// Rewrites the complete document from scratch (no stale revisions), with
+    /// only the objects of the current state.
     pub fn save_compact(&mut self) -> Result<Vec<u8>> {
         let mut doc = self.doc.clone();
         let mut out = Vec::new();
         doc.save_to(&mut out).map_err(pdf_err)?;
+        self.original = out.clone();
+        self.changed.clear();
+        // The next incremental save starts from this compacted revision.
+        self.save_state = None;
         Ok(out)
+    }
+
+    fn mark_new_objects_since(&mut self, before_max: u32) {
+        for id in (before_max + 1)..=self.doc.max_id {
+            self.changed.insert((id, 0));
+        }
     }
 
     // --- internals ----------------------------------------------------------
@@ -389,6 +513,7 @@ impl AnnotatedPdf {
             return Ok(layer);
         }
 
+        let before_max = self.doc.max_id;
         let layer = self.doc.add_object(dictionary! {
             "Type" => "OCG",
             "Name" => text_string(LAYER_NAME),
@@ -454,6 +579,8 @@ impl AnnotatedPdf {
             .map_err(pdf_err)?
             .set("OCProperties", plain);
 
+        self.mark_new_objects_since(before_max);
+        self.changed.insert(catalog_id);
         self.layer = Some(layer);
         Ok(layer)
     }
@@ -817,7 +944,45 @@ fn encode_utf16be(text: &str) -> Vec<u8> {
 }
 
 fn real(value: f32) -> Object {
-    Object::Real(value.to_string().parse().unwrap_or(value as f64))
+    // Direct conversion instead of formatting and re-parsing a string for
+    // every number (that dominated `write_annotations` for large notebooks).
+    // `f64::from(f32)` is exact, so values round-trip bit-identically.
+    Object::Real(f64::from(value))
+}
+
+/// Cheap content hash of a stroke (FNV-1a over its serialized fields), used to
+/// match provided strokes against existing annotations quickly.
+fn stroke_hash(stroke: &Stroke) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut write = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    write(&stroke.id.value().to_le_bytes());
+    write(&(stroke.page as u64).to_le_bytes());
+    write(&stroke.style.width_pt.to_bits().to_le_bytes());
+    write(&[
+        stroke.style.color.r,
+        stroke.style.color.g,
+        stroke.style.color.b,
+        stroke.style.color.a,
+    ]);
+    write(&[match stroke.style.kind {
+        StrokeKind::Pen => 0,
+        StrokeKind::Highlighter => 1,
+    }]);
+    write(&(stroke.points.len() as u64).to_le_bytes());
+    for point in &stroke.points {
+        write(&point.x.to_bits().to_le_bytes());
+        write(&point.y.to_bits().to_le_bytes());
+    }
+    write(&(stroke.pressures.len() as u64).to_le_bytes());
+    for pressure in &stroke.pressures {
+        write(&pressure.to_bits().to_le_bytes());
+    }
+    hash
 }
 
 fn real_array(values: &[f32]) -> Vec<Object> {
@@ -1061,6 +1226,39 @@ type CoreResult<T> = std::result::Result<T, Error>;
 
 fn malformed(reason: &str) -> Error {
     Error::InvalidPdf(format!("malformed pdfnotes ink data: {reason}"))
+}
+
+/// Metadata-only copy of a document (trailer, version, xref settings and id
+/// ceilings) — no objects. Used as the "previous revision" skeleton for
+/// incremental saves without cloning or re-parsing the whole document.
+fn skeleton_of(source: &Document) -> Document {
+    let mut doc = Document::new();
+    doc.version = source.version.clone();
+    doc.binary_mark = source.binary_mark.clone();
+    doc.trailer = source.trailer.clone();
+    doc.reference_table = source.reference_table.clone();
+    doc.max_id = source.max_id;
+    doc.max_bookmark_id = source.max_bookmark_id;
+    doc
+}
+
+/// Offset of the last cross-reference section in a PDF file (the value written
+/// after the final `startxref`).
+fn find_startxref(bytes: &[u8]) -> Option<usize> {
+    const KEY: &[u8] = b"startxref";
+    let position = bytes.windows(KEY.len()).rposition(|window| window == KEY)?;
+    let mut digits = Vec::new();
+    for byte in &bytes[position + KEY.len()..] {
+        match byte {
+            b'0'..=b'9' => digits.push(*byte),
+            _ => {
+                if !digits.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    std::str::from_utf8(&digits).ok()?.parse().ok()
 }
 
 fn pdf_err(err: impl std::fmt::Display) -> Error {

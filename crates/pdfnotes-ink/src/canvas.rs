@@ -7,7 +7,10 @@
 
 use pdfnotes_core::PageSize;
 
-use crate::geometry::{InkPoint, distance_to_polyline, point_in_polygon, segments_intersect};
+use crate::geometry::{
+    InkPoint, distance_to_polyline, point_in_polygon, polyline_bounds, polyline_hits_capsule,
+    segments_intersect,
+};
 use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer};
 use crate::stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};
 
@@ -463,7 +466,7 @@ impl InkCanvas {
                 self.interaction = Interaction::Erasing {
                     last: Some(clamped),
                 };
-                self.erase_at(clamped);
+                self.erase_along(clamped, clamped);
             }
             Tool::Lasso => {
                 if !self.selection.is_empty() && self.hits_selection(clamped) {
@@ -533,29 +536,19 @@ impl InkCanvas {
                 }
                 self.interaction = drawing;
             }
-            erasing @ Interaction::Erasing { .. } => {
+            mut erasing @ Interaction::Erasing { .. } => {
                 let previous = match erasing {
                     Interaction::Erasing { last } => last,
                     _ => None,
                 };
-                if let Some(previous) = previous {
-                    // Erase along the path between samples so quick drags
-                    // leave no gaps (sample at most half a radius apart).
-                    let step = (ERASER_RADIUS_PT / 2.0).max(0.5);
-                    let length = previous.distance_to(clamped);
-                    let segments = ((length / step).ceil() as usize).max(1);
-                    for index in 1..segments {
-                        let t = index as f32 / segments as f32;
-                        self.erase_at(InkPoint::new(
-                            previous.x + (clamped.x - previous.x) * t,
-                            previous.y + (clamped.y - previous.y) * t,
-                        ));
-                    }
+                let from = previous.unwrap_or(clamped);
+                if let Interaction::Erasing { last } = &mut erasing {
+                    *last = Some(clamped);
                 }
-                self.erase_at(clamped);
-                self.interaction = Interaction::Erasing {
-                    last: Some(clamped),
-                };
+                self.interaction = erasing;
+                // One single-pass erase for the whole swept drag step (no gap
+                // between samples, no per-sample rescans of every stroke).
+                self.erase_along(from, clamped);
             }
             mut lasso @ Interaction::Lasso { .. } => {
                 if let Interaction::Lasso { points } = &mut lasso {
@@ -904,40 +897,60 @@ impl InkCanvas {
         }
     }
 
-    fn erase_at(&mut self, point: InkPoint) {
-        let page = self.page;
+    /// Erases everything the circular eraser touches while moving from
+    /// `from` to `to` in one pass over the strokes.
+    ///
+    /// The hit test uses the capsule swept by the eraser (so a fast drag
+    /// erases along its whole path) and a per-stroke bounding-box pre-check.
+    fn erase_along(&mut self, from: InkPoint, to: InkPoint) {
         match self.eraser_mode {
-            EraserMode::Object => {
-                let mut removed = false;
-                self.strokes.retain(|stroke| {
-                    let hit = stroke.page == page
-                        && distance_to_polyline(point, &stroke.points)
-                            <= ERASER_RADIUS_PT + stroke.style.width_pt / 2.0;
-                    removed |= hit;
-                    !hit
-                });
-                if removed {
-                    self.revision += 1;
-                    self.record_undo();
-                    self.selection
-                        .retain(|id| self.strokes.iter().any(|stroke| stroke.id == *id));
-                }
-            }
-            EraserMode::Partial => self.erase_partial_at(point),
+            EraserMode::Object => self.erase_object_along(from, to),
+            EraserMode::Partial => self.erase_partial_along(from, to),
         }
     }
 
-    /// Removes the parts of the page's strokes under the eraser, splitting
-    /// touched strokes into the remaining pieces.
-    fn erase_partial_at(&mut self, point: InkPoint) {
+    fn erase_object_along(&mut self, from: InkPoint, to: InkPoint) {
         let page = self.page;
+        let (span_min_x, span_min_y, span_max_x, span_max_y) = capsule_bounds(from, to);
+        let mut removed = false;
+        self.strokes.retain(|stroke| {
+            let hit = stroke.page == page
+                && capsule_may_touch(stroke, span_min_x, span_min_y, span_max_x, span_max_y)
+                && polyline_hits_capsule(
+                    &stroke.points,
+                    from,
+                    to,
+                    ERASER_RADIUS_PT + stroke.style.width_pt / 2.0,
+                );
+            removed |= hit;
+            !hit
+        });
+        if removed {
+            self.revision += 1;
+            self.record_undo();
+            self.selection
+                .retain(|id| self.strokes.iter().any(|stroke| stroke.id == *id));
+        }
+    }
+
+    /// Removes the parts of the page's strokes touched by the swept eraser,
+    /// splitting them at the eraser circle (see [`InkCanvas::erase_along`]).
+    fn erase_partial_along(&mut self, from: InkPoint, to: InkPoint) {
+        let page = self.page;
+        let (span_min_x, span_min_y, span_max_x, span_max_y) = capsule_bounds(from, to);
         let mut changed = false;
         let mut next_strokes: Vec<Stroke> = Vec::with_capacity(self.strokes.len());
         let mut new_ids: Vec<(StrokeId, StrokeId)> = Vec::new();
+
         for stroke in std::mem::take(&mut self.strokes) {
-            let radius = ERASER_RADIUS_PT + stroke.style.width_pt / 2.0;
-            let hit = stroke.page == page && distance_to_polyline(point, &stroke.points) <= radius;
-            if !hit {
+            if stroke.page != page
+                || !capsule_may_touch(&stroke, span_min_x, span_min_y, span_max_x, span_max_y)
+            {
+                next_strokes.push(stroke);
+                continue;
+            }
+            let reach = ERASER_RADIUS_PT + stroke.style.width_pt / 2.0;
+            if !polyline_hits_capsule(&stroke.points, from, to, reach) {
                 next_strokes.push(stroke);
                 continue;
             }
@@ -947,11 +960,79 @@ impl InkCanvas {
             // remaining pieces much thicker).
             let has_stored_pressures =
                 !stroke.pressures.is_empty() && stroke.pressures.len() == stroke.points.len();
-            let pieces = split_polyline(&stroke.points, &stroke.pressures, point, radius);
-            if pieces.len() == 1 && pieces[0].0 == stroke.points {
-                next_strokes.push(stroke);
+            let original_len = stroke.points.len();
+            let original_first = stroke.points.first().copied();
+            let original_last = stroke.points.last().copied();
+
+            // Split against overlapping eraser circles sampled along the
+            // swept segment (step <= half the radius -> no gaps). Only the
+            // circles whose centre lies in the stroke's (expanded) bounding box
+            // are considered, so a long drag step does not walk all circles for
+            // every stroke it touches.
+            let (min_x, min_y, max_x, max_y) = polyline_bounds(&stroke.points).unwrap_or_default();
+            let (pad_x0, pad_y0, pad_x1, pad_y1) =
+                (min_x - reach, min_y - reach, max_x + reach, max_y + reach);
+            let step = (reach * 0.5).max(0.5);
+            let length = from.distance_to(to);
+            let segments = if length <= f32::EPSILON {
+                0
+            } else {
+                ((length / step).ceil() as usize).max(1)
+            };
+            let (first_circle, last_circle) =
+                circle_range_along(from, to, segments, pad_x0, pad_y0, pad_x1, pad_y1);
+
+            let mut pieces: Vec<(Vec<InkPoint>, Vec<f32>)> =
+                vec![(stroke.points, stroke.pressures)];
+            for index in first_circle..=last_circle {
+                let t = if segments == 0 {
+                    0.0
+                } else {
+                    index as f32 / segments as f32
+                };
+                let center =
+                    InkPoint::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                let mut next_pieces = Vec::with_capacity(pieces.len());
+                for (points, pressures) in pieces {
+                    // Skip pieces that are far away from this circle.
+                    let near = polyline_bounds(&points).is_some_and(
+                        |(p_min_x, p_min_y, p_max_x, p_max_y)| {
+                            p_max_x >= center.x - reach
+                                && p_min_x <= center.x + reach
+                                && p_max_y >= center.y - reach
+                                && p_min_y <= center.y + reach
+                        },
+                    );
+                    if near {
+                        next_pieces.extend(split_polyline(&points, &pressures, center, reach));
+                    } else {
+                        next_pieces.push((points, pressures));
+                    }
+                }
+                pieces = next_pieces;
+                if pieces.is_empty() {
+                    break;
+                }
+            }
+
+            let unchanged = pieces.len() == 1
+                && pieces[0].0.len() == original_len
+                && pieces[0].0.first().copied() == original_first
+                && pieces[0].0.last().copied() == original_last;
+            if unchanged {
+                let (points, pressures) = pieces.remove(0);
+                next_strokes.push(Stroke {
+                    points,
+                    pressures: if has_stored_pressures {
+                        pressures
+                    } else {
+                        Vec::new()
+                    },
+                    ..stroke
+                });
                 continue;
             }
+
             changed = true;
             let mut first = Some(stroke.id);
             for (points, pressures) in pieces {
@@ -1008,6 +1089,80 @@ impl InkCanvas {
             .map(|stroke| stroke.id)
             .collect();
     }
+}
+
+/// Range of sampled circle indices along the segment `from`–`to` whose
+/// centres can fall inside the expanded box `(min_x, min_y, max_x, max_y)`.
+///
+/// Projects the box corners onto the segment direction (axis-separable, so
+/// only the four corners matter) and maps that parameter range to indices.
+fn circle_range_along(
+    from: InkPoint,
+    to: InkPoint,
+    segments: usize,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> (usize, usize) {
+    if segments == 0 {
+        return (0, 0);
+    }
+    let dir_x = to.x - from.x;
+    let dir_y = to.y - from.y;
+    let len_sq = dir_x * dir_x + dir_y * dir_y;
+    if len_sq <= f32::EPSILON {
+        return (0, 0);
+    }
+    let mut t_min = f32::INFINITY;
+    let mut t_max = f32::NEG_INFINITY;
+    for (x, y) in [
+        (min_x, min_y),
+        (min_x, max_y),
+        (max_x, min_y),
+        (max_x, max_y),
+    ] {
+        let t = ((x - from.x) * dir_x + (y - from.y) * dir_y) / len_sq;
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+    }
+    if t_max < 0.0 || t_min > 1.0 {
+        // No circle centre can lie in the box; return an empty range.
+        return (1, 0);
+    }
+    let first = (t_min.max(0.0) * segments as f32).floor() as usize;
+    let last = (t_max.min(1.0) * segments as f32).ceil() as usize;
+    (first.min(segments), last.min(segments))
+}
+
+/// Bounding box of the capsule swept by the eraser radius around `from`–`to`,
+/// expanded by the largest possible stroke half-width margin later per stroke.
+fn capsule_bounds(from: InkPoint, to: InkPoint) -> (f32, f32, f32, f32) {
+    (
+        from.x.min(to.x),
+        from.y.min(to.y),
+        from.x.max(to.x),
+        from.y.max(to.y),
+    )
+}
+
+/// Cheap bounding-box rejection: can the stroke possibly touch the eraser
+/// capsule spanning `(span_min_x..=span_max_x, span_min_y..=span_max_y)`?
+fn capsule_may_touch(
+    stroke: &Stroke,
+    span_min_x: f32,
+    span_min_y: f32,
+    span_max_x: f32,
+    span_max_y: f32,
+) -> bool {
+    let reach = ERASER_RADIUS_PT + stroke.style.width_pt / 2.0;
+    let Some((min_x, min_y, max_x, max_y)) = polyline_bounds(&stroke.points) else {
+        return false;
+    };
+    max_x >= span_min_x - reach
+        && min_x <= span_max_x + reach
+        && max_y >= span_min_y - reach
+        && min_y <= span_max_y + reach
 }
 
 /// Splits a polyline (with aligned pressures) at the circle centred at

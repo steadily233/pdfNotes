@@ -2,7 +2,9 @@
 
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::InkPoint;
-use pdfnotes_ink::geometry::{distance_to_segment, point_in_polygon, segments_intersect};
+use pdfnotes_ink::geometry::{
+    distance_to_segment, point_in_polygon, polyline_hits_capsule, segments_intersect,
+};
 
 fn p(x: f32, y: f32) -> InkPoint {
     InkPoint::new(x, y)
@@ -89,4 +91,61 @@ fn segments_intersect_detects_crossings_and_touching() {
         p(11.0, 0.0),
         p(11.0, 10.0)
     ));
+}
+
+#[test]
+fn capsule_hit_test_matches_points_and_segments() {
+    let polyline = [p(0.0, 0.0), p(100.0, 0.0)];
+
+    // Point eraser directly on the line.
+    assert!(polyline_hits_capsule(
+        &polyline,
+        p(50.0, 5.0),
+        p(50.0, 5.0),
+        8.0
+    ));
+    // Point eraser far away.
+    assert!(!polyline_hits_capsule(
+        &polyline,
+        p(50.0, 20.0),
+        p(50.0, 20.0),
+        8.0
+    ));
+    // A fast drag that jumps completely over the line still hits it: the
+    // capsule covers the whole swept segment.
+    assert!(polyline_hits_capsule(
+        &polyline,
+        p(50.0, -50.0),
+        p(50.0, 50.0),
+        8.0
+    ));
+    // A drag parallel but far away misses.
+    assert!(!polyline_hits_capsule(
+        &polyline,
+        p(0.0, -50.0),
+        p(100.0, -50.0),
+        8.0
+    ));
+    // Touching the radius boundary counts as a hit.
+    assert!(polyline_hits_capsule(
+        &polyline,
+        p(50.0, 7.9),
+        p(50.0, 7.9),
+        8.0
+    ));
+    // Single-point polyline (a dot).
+    assert!(polyline_hits_capsule(
+        &[p(10.0, 10.0)],
+        p(10.0, 30.0),
+        p(10.0, 10.0),
+        8.0
+    ));
+    assert!(!polyline_hits_capsule(
+        &[p(10.0, 10.0)],
+        p(30.0, 30.0),
+        p(30.0, 40.0),
+        8.0
+    ));
+    // Empty polyline never hits.
+    assert!(!polyline_hits_capsule(&[], p(0.0, 0.0), p(10.0, 10.0), 8.0));
 }

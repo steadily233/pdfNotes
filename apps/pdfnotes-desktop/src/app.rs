@@ -678,6 +678,11 @@ impl PreviewApp {
     }
 
     fn autosave(&mut self, ctx: &egui::Context) {
+        // Never block the UI with disk I/O in the middle of a gesture (drawing,
+        // erasing, panning, scaling): autosave resumes after the release.
+        if self.drag_mode != DragMode::None {
+            return;
+        }
         let now = self.now_ms(ctx);
         let mut autosaved = false;
         let mut error = None;
