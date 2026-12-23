@@ -111,6 +111,33 @@ impl ViewerState {
         self.pan
     }
 
+    /// Page rectangle in viewport-local logical pixels as `(x, y, width, height)`.
+    pub fn content_rect(&self) -> (f32, f32, f32, f32) {
+        let (width, height) = self.content_size();
+        (
+            (self.viewport.0 - width) / 2.0 + self.pan.0,
+            (self.viewport.1 - height) / 2.0 + self.pan.1,
+            width,
+            height,
+        )
+    }
+
+    /// Converts a viewport-local point (logical pixels) to page coordinates
+    /// (PDF points, origin at the top-left of the page, y growing downward).
+    pub fn screen_to_page(&self, x: f32, y: f32) -> (f32, f32) {
+        let (left, top, _, _) = self.content_rect();
+        let zoom = self.zoom();
+        ((x - left) / zoom, (y - top) / zoom)
+    }
+
+    /// Converts page coordinates (PDF points, top-left origin) to viewport-local
+    /// logical pixels. Inverse of [`ViewerState::screen_to_page`].
+    pub fn page_to_screen(&self, page_x: f32, page_y: f32) -> (f32, f32) {
+        let (left, top, _, _) = self.content_rect();
+        let zoom = self.zoom();
+        (left + page_x * zoom, top + page_y * zoom)
+    }
+
     /// Advances to the next page, resetting the pan. Returns the new page index
     /// or `None` if already on the last page.
     pub fn next_page(&mut self) -> Option<usize> {

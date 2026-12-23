@@ -2539,9 +2539,17 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "pdfnotes-core",
+ "pdfnotes-ink",
  "pdfnotes-render",
  "pdfnotes-viewer",
  "rfd",
+]
+
+[[package]]
+name = "pdfnotes-ink"
+version = "0.1.0"
+dependencies = [
+ "pdfnotes-core",
 ]
 
 [[package]]

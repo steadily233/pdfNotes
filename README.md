@@ -4,10 +4,11 @@ Lightweight GoodNotes-style PDF annotation app in Rust (Android + iOS), without
 the feature bloat. PDF is the only file format; annotations live in a separate
 layer inside the PDF.
 
-Current milestone: **preview** — a headless PNG renderer plus a desktop GUI
-(eframe/egui) to open a PDF, page through it, zoom and pan. Works on macOS, Linux
-and Windows; the rendering core is portable Rust and shared with the future
-mobile shells.
+Current milestone: **preview + ink tools** — a headless PNG renderer plus a desktop
+GUI (eframe/egui) to open a PDF, page through it, zoom and pan, and annotate it with
+pen, highlighter, eraser and lasso (in memory; PDF persistence is the next step).
+Works on macOS, Linux and Windows; the core crates are portable Rust shared with the
+future mobile shells.
 
 ## Quick start
 
@@ -27,9 +28,14 @@ cargo run -p pdfnotes-preview -- render path/to/file.pdf --all --dpi 96
 cargo run -p pdfnotes-desktop -- path/to/file.pdf
 ```
 
-GUI controls: `←/→`/`PgUp`/`PgDn` pages, `Home`/`End` first/last, `↑/↓` pan, `+`/`-` zoom,
-`0` fit width, `1` 100 %, `Cmd/Ctrl+O` open, `Cmd/Ctrl+Q` quit; mouse scroll pans,
-pinch/`Ctrl`+scroll zooms, dragging pans; PDFs can also be dropped onto the window.
+GUI controls: tools `P` pen, `H` marker, `E` eraser, `L` lasso; lasso selects strokes,
+drag a selected stroke to move it, `Del`/`Backspace` deletes the selection, `Esc`
+cancels/deselects, `Cmd/Ctrl+Z` undo, `Shift+Cmd/Ctrl+Z` redo. Navigation:
+`←/→`/`PgUp`/`PgDn` pages, `Home`/`End` first/last, `↑/↓` pan, `+`/`-` zoom, `0` fit
+width, `1` 100 %, `Cmd/Ctrl+O` open, `Cmd/Ctrl+Q` quit. Mouse: scroll pans,
+pinch/`Ctrl`+scroll zooms, dragging on the page draws/erases/selects, dragging on the
+grey margin pans; PDFs can also be dropped onto the window. Annotations are currently
+kept in memory only.
 
 ## Layout
 
@@ -38,7 +44,8 @@ pinch/`Ctrl`+scroll zooms, dragging pans; PDFs can also be dropped onto the wind
 | `pdfnotes-core` | domain value types (`PageSize`, `RenderSpec`, `RenderedPage`, `Error`) |
 | `pdfnotes-render` | pure-Rust PDF rasterizer (`hayro`) behind a small `PdfDocument` API |
 | `pdfnotes-preview` | preview CLI + PNG encoding |
-| `pdfnotes-viewer` | headless viewer view-model (navigation, zoom, pan, render policy) |
+| `pdfnotes-viewer` | headless viewer view-model (navigation, zoom, pan, projection, render policy) |
+| `pdfnotes-ink` | ink model + tool state machine (pen, highlighter, eraser, lasso, undo) |
 | `pdfnotes-testkit` | test-only PDF fixture builder |
 | `apps/pdfnotes-desktop` | desktop preview GUI (`eframe`/`egui`) |
 

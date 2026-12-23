@@ -1,0 +1,13 @@
+[package]
+name = "pdfnotes-ink"
+description = "Handwriting annotation model and tool state machine (pen, highlighter, eraser, lasso)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfnotes-core.workspace = true
+
+[lints]
+workspace = true

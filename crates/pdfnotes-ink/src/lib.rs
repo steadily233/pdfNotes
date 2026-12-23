@@ -1,0 +1,18 @@
+//! Handwriting annotation model and tool state machine.
+//!
+//! Contains the GUI-independent logic of the drawing tools: pen, highlighter,
+//! object eraser and lasso (select / move / delete), undo/redo and hit
+//! testing. Geometry is expressed in page coordinates (PDF points, origin at
+//! the top-left of the page). The desktop shell feeds pointer events into
+//! [`InkCanvas`] and paints the resulting [`Stroke`]s.
+
+pub mod canvas;
+pub mod geometry;
+pub mod stroke;
+
+pub use canvas::{
+    ERASER_RADIUS_PT, InkCanvas, LASSO_MIN_STEP_PT, MAX_UNDO, MIN_POINT_DISTANCE_PT,
+    SELECTION_HIT_TOLERANCE_PT, Tool,
+};
+pub use geometry::InkPoint;
+pub use stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeStyle};

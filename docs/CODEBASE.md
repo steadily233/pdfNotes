@@ -16,7 +16,9 @@ A lightweight GoodNotes-style PDF annotation app (Rust, Android + iOS).
 ## 2. Current state
 
 Milestone **M0 (preview)** is done: a headless CLI that renders PDF pages to PNG plus a
-desktop preview GUI, so the rendering core can be verified before any mobile UI exists.
+desktop preview GUI. **M2 (ink tools)** is partly done: pen, highlighter, object eraser and
+lasso (select/move/delete) with undo/redo work in the desktop app — in memory only for now;
+persisting strokes into the PDF (M1) is the next step.
 
 Workspace layout:
 
@@ -32,9 +34,13 @@ crates/
     src/ops.rs                 file-level ops, 1-based page numbers
     src/png_encode.rs          encode/decode/write PNG (png crate)
     src/lib.rs, main.rs        run(Cli) + thin binary
-  pdfnotes-viewer/             headless view-model: navigation, zoom, pan, render policy
-    src/state.rs               ViewerState
+  pdfnotes-viewer/             headless view-model: navigation, zoom, pan, projection, render policy
+    src/state.rs               ViewerState (incl. screen<->page mapping)
     src/policy.rs              RenderKey, dpi_for_zoom, render_spec_for, needs_rerender
+  pdfnotes-ink/                ink model + tool state machine (no GUI deps)
+    src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
+    src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, Rgba8
+    src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
 apps/
@@ -46,7 +52,8 @@ docs/CODEBASE.md               this file
 ```
 
 Tests live in `crates/*/tests/` (integration-style, public API only):
-`core_types.rs`, `render_document.rs`, `preview_cli.rs`, `ops.rs`, `png_encode.rs`, `pdf_builder.rs`.
+`core_types.rs`, `render_document.rs`, `preview_cli.rs`, `ops.rs`, `png_encode.rs`, `pdf_builder.rs`,
+`viewer_state.rs`, `render_policy.rs`, `viewer_projection.rs`, `geometry.rs`, `tools.rs`.
 
 ## 3. Public API (what to call)
 
@@ -74,19 +81,46 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `zoom_out()`, `zoom_by(factor)`, `set_zoom(zoom)` (clamped to `MIN_ZOOM=0.1..=MAX_ZOOM=8`),
   `fit_width()`, `pan_by(dx, dy)`. Pan = offset of page centre from viewport centre, clamped.
   Changing pages resets pan; manual zoom survives viewport resizes.
+- Projection (viewport-local logical px <-> page pt, top-left origin): `content_rect() -> (x, y, w, h)`,
+  `screen_to_page(x, y)`, `page_to_screen(page_x, page_y)`. The page is centered in the viewport plus pan.
 - `RenderKey { page, spec }`, `dpi_for_zoom(zoom, pixels_per_point)` (=`zoom*ppp*72`, clamped to
   18..600, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
   `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
+
+`pdfnotes-ink` (no GUI deps; page coordinates = PDF points, **origin top-left, y down**):
+- `InkPoint { x, y }` (`new`, `distance_to`, `clamped(PageSize)`); `geometry::{distance_to_segment,
+  distance_to_polyline, point_in_polygon (even-odd), segments_intersect}`.
+- `Stroke { id: StrokeId, page, style: StrokeStyle, points }` (`bounds() -> Option<(min_x,min_y,max_x,max_y)>`);
+  `StrokeStyle::{PEN (near-black, 2.2 pt), HIGHLIGHTER (yellow, alpha 120, 12 pt)}`; `StrokeKind`.
+- `Tool { Pen, Highlighter, Eraser, Lasso }`; `Tool::stroke_style()`.
+- `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `strokes()`,
+  `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
+  `pointer_down(point, PageSize)`, `pointer_move(point, PageSize)`, `pointer_up()`, `cancel()`,
+  `delete_selection()`, `clear_selection()`, `undo()`, `redo()`, `can_undo()`, `can_redo()`.
+- Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
+  apart; all points clamp to the page. **Eraser is object-based**: removes whole strokes whose
+  polyline is within `ERASER_RADIUS_PT` (8) + `width_pt/2`; one gesture = one undo step.
+  **Lasso**: polygon (>= 3 points) selects current-page strokes with a point inside or a segment
+  crossing the polygon; dragging a selected stroke (within `SELECTION_HIT_TOLERANCE_PT` 6 + width/2)
+  moves the whole selection (clamped, one undo step); `delete_selection` removes it.
+  `cancel` drops drawings/lasso, restores a move, leaves erasing as is. `set_tool`/`set_page`
+  cancel gestures; leaving lasso or changing page clears the selection. Undo/redo are whole-canvas
+  snapshots, capped at `MAX_UNDO` (100).
 
 `pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`):
 - `pdfnotes-desktop [file.pdf]`. Open: toolbar / Cmd+O / drag-and-drop. Keys: ←/→/PgUp/PgDn page,
   Home/End first/last, ↑/↓ pan, +/- zoom, 0 fit width, 1 actual size, Cmd+Q quit.
   Mouse: scroll pan, pinch/Ctrl+scroll zoom, drag pan.
-- `PreviewApp` owns `ViewerState`, `Arc<PdfDocument>`, one `TextureHandle` (`shown: RenderKey`),
-  `pending: Option<RenderKey>` and `last_request_id`. Flow per frame: poll worker results →
-  upload texture if id is current → in canvas compute `RenderKey{page, render_spec_for(zoom, ppp)}`
-  → if `needs_rerender(shown, wanted)` and not already pending, submit to `RenderWorker`.
-  Worker skips stale queued jobs and calls `ctx.request_repaint()` when done.
+- `PreviewApp` owns `ViewerState`, `InkCanvas`, `Arc<PdfDocument>`, one `TextureHandle`
+  (`shown: RenderKey`), `pending: Option<RenderKey>`, `last_request_id`, `drag_mode`, `last_pointer`.
+  Flow per frame: poll worker results → upload texture if id is current → in canvas compute
+  `RenderKey{page, render_spec_for(zoom, ppp)}` → if `needs_rerender(shown, wanted)` and not already
+  pending, submit to `RenderWorker`. Worker skips stale queued jobs and calls `ctx.request_repaint()`.
+- Pointer handling in `canvas`: `primary_pressed` inside the canvas → if on the page, `DragMode::Ink`
+  (`ink.pointer_down/move/up` with points from `state.screen_to_page`); outside the page,
+  `DragMode::Pan` (`state.pan_by`). Zoom: pinch/ctrl+scroll; wheel scroll pans. Ink is painted by
+  `paint_ink` in page coordinates (mapped via `image_rect`), selection as bounding boxes, lasso as
+  closed line. Ink is **in-memory only** (reset on open) until the PDF write path lands.
 
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
@@ -104,7 +138,7 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 85)
+cargo test --workspace                 # all tests (currently 127)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf
@@ -119,6 +153,9 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 - `RenderSpec::pixel_size` **truncates** (not rounds) so it matches hayro's `(size * scale) as u16`; a test pins the contract.
 - PNG encode/decode lives in `preview`, not `core`/`render`, to keep those dependency-light.
 - `RenderedPage` uses straight (non-premultiplied) RGBA; screenshots/goldens compare directly.
+- **Ink model**: own crate (`pdfnotes-ink`) instead of putting strokes in the viewer, because the
+  future PDF writer (`/Ink` annotations) consumes the same `Stroke` list. Coordinates are top-left
+  y-down; PDF serialization must flip y (`y_pdf = height_pt - y`).
 - **Desktop GUI**: `eframe = "0.33"` (classic `App::update` + panel API). Newer eframe (0.34+) requires
   rustc 1.95 and changed the App/panel API; the toolchain here is 1.94. `rfd` for the native file dialog.
 - The egui app is a thin shell: all viewer logic is unit-tested in `pdfnotes-viewer`, so GUI code
@@ -129,14 +166,16 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 
 - Sub-pixel pages (e.g. 0.5 pt at 18 dpi) rasterize to 0 px in hayro and are rejected with `InvalidSpec`.
 - Encrypted PDFs: `InvalidPdf` (no password API yet).
+- Desktop ink is not persisted: closing the app loses annotations. Highlighter is drawn with plain
+  alpha blending (no multiply), strokes have no pressure/smoothing, no eraser partial-stroke mode.
 - `render_page` rebuilds its `RenderCache` each call (fine for CLI; add a cache handle when the mobile canvas needs repeated renders).
 - No font fallback assets beyond hayro's built-in standard fonts (`InterpreterSettings::default()`).
 
 ## 8. Roadmap (next steps in order)
 
 1. **M0b**: verify real-world PDFs (rendered demo: `logicnotes.pdf` -> 992x1403 at 120 dpi). Possibly golden-image tests + large-file timing.
-2. **M1 PDF write path** (`pdfnotes-pdf`, `lopdf`): read/append `/Ink` annotations + `/AP` appearance streams + `/PieceInfo` private stroke data + `/OC` layer; incremental save; compacting rewrite. Roundtrip + interop tests (Preview/Acrobat/Chrome).
+2. **M1 PDF write path** (`pdfnotes-pdf`, `lopdf`): read/append `/Ink` annotations + `/AP` appearance streams + `/PieceInfo` private stroke data + `/OC` layer; incremental save; compacting rewrite. Roundtrip + interop tests (Preview/Acrobat/Chrome). Input: the `pdfnotes-ink::Stroke` list.
 3. **M1b**: verify `pdfnotes-desktop` UX on real PDFs (zoom anchor at cursor, continuous scroll, page thumbnails).
-4. **M2 Canvas/Ink**: stroke model, wgpu/vello overlay, input pipeline, undo/redo (reuse `ViewerState` + `hayro::kurbo`).
+4. **M2 remaining**: persist ink into the PDF (M1), stroke smoothing/velocity width, eraser modes, colours/width presets.
 5. **M3 Shells**: `notes-ffi` (UniFFI) + SwiftUI/Compose apps (library = file list, import via Files/SAF, toolbar presets).
 6. **M4 Hardening / release**.

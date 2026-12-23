@@ -15,6 +15,7 @@ path = "src/main.rs"
 pdfnotes-core.workspace = true
 pdfnotes-render.workspace = true
 pdfnotes-viewer.workspace = true
+pdfnotes-ink.workspace = true
 eframe = "0.33"
 rfd = "0.18"
 
