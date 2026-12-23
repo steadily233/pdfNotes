@@ -182,8 +182,10 @@ one undo step per erase gesture).
   outline and triangulates it as a **ribbon strip** (paired left/right rails + rounded cap fans) —
   linear in the point count and correct even when a stroke crosses itself (no ear clipping, which
   fills "holes" in self-intersecting outlines). Single taps become a disc. The desktop app paints
-  the mesh via `egui::Mesh`; committed-stroke outlines are cached per tab by ink `revision()`, so a
-  stroke is only re-outlined when it changes (the active stroke is outlined live).
+  the mesh via `egui::Mesh`. Committed-stroke outlines are cached per tab, keyed by stroke id and a
+  cheap geometry signature (`CachedOutline`/`StrokeSignature`: point/pressure counts, first/last
+  point, width, kind): a stroke is only re-outlined when it actually changed; visible strokes are
+  merged into one `egui::Mesh` per page and frame (the active stroke is outlined live).
 - `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `size()`, `set_size`,
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,
@@ -235,9 +237,10 @@ one undo step per erase gesture).
   rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
   vector icons (`icons::icon_button`): Open, NewNotebook, Pen/Marker/Eraser/Lasso, S/M/L dots,
   colour swatches (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage,
-  Settings, plus the page indicator (`n / m`, click or `G` to jump). The app has a **dark mode**
-  (`theme::Mode::{Light, Dark}`, stored in egui context data): the Settings popover has a "Dark
-  mode" checkbox and `Cmd/Ctrl+Shift+D` toggles it. Chrome (canvas, toolbar, tab bar, popovers,
+  Settings and ThemeToggle (half-filled circle, accent-filled while dark mode is active), plus the
+  page indicator (`n / m`, click or `G` to jump). The app has a **dark mode**
+  (`theme::Mode::{Light, Dark}`, stored in egui context data): the toolbar ThemeToggle button, a
+  "Dark mode" checkbox in the Settings popover and `Cmd/Ctrl+Shift+D` all toggle it. Chrome (canvas, toolbar, tab bar, popovers,
   scrollbars, focus frame) switches between light and dark; the page *paper* stays white (it is the
   rasterized document). All colours live in `theme::c(ctx) -> Palette`; shadows/frames take `ctx`
   (`theme::page_shadow(ctx)`, `theme::toolbar_frame(ctx)`, …). Above the canvas, docked to the
