@@ -46,9 +46,9 @@ crates/
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
     src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
-    src/freehand.rs            perfect-freehand port (getStrokePoints/getStrokeOutlinePoints, pressure sim)
-    src/smoothing.rs           Stabilizer (input filter), smooth_stroke/smooth_scalars (Chaikin, optional)
-    src/outline.rs             stroke_outline (perfect-freehand polygon -> triangulated mesh)
+    src/ribbon.rs              GoodNotes-style ribbon geometry (Catmull-Rom centerline, pen taper, round caps)
+    src/smoothing.rs           Stabilizer (adaptive EMA input filter, default 0.35), Chaikin helpers
+    src/outline.rs             stroke_outline (mesh for live preview) + stroke_fill_path (polygon for raster ink)
     src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
@@ -217,15 +217,15 @@ one undo step per erase gesture).
   alpha 255 -> default 120, otherwise clamped to `MIN_HIGHLIGHTER_ALPHA=16..=MAX_HIGHLIGHTER_ALPHA=200`).
   `palettes::{PEN, HIGHLIGHTER, for_tool(Tool)}`: 5 presets each (pen: black, blue, red, green,
   purple; highlighter: yellow, green, pink, blue, orange), first entry = default.
-- Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (off by default), kept if
-  >= `MIN_POINT_DISTANCE_PT` from the last sample; on `pointer_up` the last raw pointer position is
-  appended (stroke ends at the pen). The centerline is stored **raw** — smoothing (streamline) and
-  variable width happen in `stroke_outline` via `freehand`. `Stroke.pressures` is empty unless the
-  gesture carried real stylus pressure (aligned to `points`); otherwise pressure is simulated from
-  speed at render time. New strokes use `Tool::stroke_style(canvas.size())`; existing strokes keep
-  their width.
+- Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (default 0.35, adaptive
+  catch-up above 14 pt), kept if >= `MIN_POINT_DISTANCE_PT` from the last sample; on `pointer_up`
+  the last raw pointer position is appended (stroke ends at the pen). The centerline is stored
+  **raw**; smoothing (Catmull-Rom), the ballpoint width profile and the end tapers happen at render
+  time in `ribbon`. `Stroke.pressures` is empty unless the gesture carried real stylus pressure
+  (aligned to `points`); otherwise the width is constant (with taper). New strokes use
+  `Tool::stroke_style(canvas.size())`; existing strokes keep their width.
 - Semantics: pen/marker start a stroke on down and sample points >= `MIN_POINT_DISTANCE_PT` (0.75 pt)
-  apart; all points clamp to the page. **Eraser default is partial** (Excalidraw behaviour): it
+  apart; all points clamp to the page. **Eraser default is partial**: it
   erases only the touched part, splitting strokes at the eraser circle (`ERASER_RADIUS_PT` 8 +
   `width_pt/2`, interpolated crossing points). `pointer_move` calls `erase_along(from, to)` once
   per drag step: hit test = capsule swept between the two pointer samples

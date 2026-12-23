@@ -36,10 +36,11 @@ indicator). Settings (stabiliser strength, split eraser) and "add page" (blank o
 live in small popovers under the toolbar; zooming works with pinch/Ctrl+scroll at the cursor.
 Every document opens in a **tab** (tab strip under the toolbar), and the **split-screen**
 toggle shows two documents side by side. The notebook button creates a new blank or
-squared A4 PDF via a save dialog — no existing PDF needed. Strokes are rendered
-like natural ballpoint ink: stabilized while drawing, smoothed on commit and drawn as
-variable-width ribbons with round caps (Excalidraw-style; real stylus pressure is used
-when the platform reports it, otherwise pressure is simulated from speed).
+squared A4 PDF via a save dialog — no existing PDF needed. Strokes are rendered with a
+GoodNotes-style ink engine: Catmull-Rom smoothed centerlines, near-constant ballpoint width
+with gentle touch-down/lift-off taper, real stylus pressure when available, constant-width
+highlighter, round caps. Committed ink is rasterized into a per-page texture (vello_cpu)
+with incremental dirty-region updates so drawing stays smooth regardless of stroke count.
 
 GUI controls: the document scrolls continuously through all pages. Tools `P` pen,
 `H` marker, `E` eraser, `L` lasso; pen/marker have three sizes (toolbar S/M/L dots);
