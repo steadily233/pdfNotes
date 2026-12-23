@@ -3,7 +3,7 @@
 
 use pdfnotes_core::{PageSize, RenderSpec};
 use pdfnotes_ink::{InkPoint, Stroke, StrokeStyle, Tool};
-use pdfnotes_session::Session;
+use pdfnotes_session::{AUTOSAVE_DEBOUNCE_MS, Session};
 use pdfnotes_testkit::{PageSpec, PdfBuilder};
 
 fn blank_doc() -> Vec<u8> {
@@ -194,14 +194,17 @@ fn autosave_writes_only_when_the_debounce_elapsed_after_the_last_edit() {
     let mut session = Session::open_file(&path).unwrap();
     draw(session.ink_mut());
     session.sync(1_000);
-    // Edit happened at t = 1000 ms: not yet due at +200 ms, due at +400 ms.
+    // Edit happened at t = 1000 ms: autosave only falls due after the 15 s
+    // interval, not on the previous short debounce.
     assert!(!session.autosave_due(1_200));
-    assert!(session.autosave_due(1_400));
+    assert!(!session.autosave_due(1_400));
+    assert!(!session.autosave_due(15_000));
+    assert!(session.autosave_due(16_000));
 
-    let did_save = session.autosave_at(&path, 1_400).unwrap();
+    let did_save = session.autosave_at(&path, 16_000).unwrap();
     assert!(did_save);
     assert!(!session.is_dirty());
-    assert!(!session.autosave_due(2_000));
+    assert!(!session.autosave_due(40_000));
 
     // The file on disk now carries the ink.
     let on_disk = std::fs::read(&path).unwrap();
@@ -558,4 +561,9 @@ fn incremental_saves_append_to_the_existing_file_in_place() {
 
     let reopened = Session::open_file(&path).unwrap();
     assert_eq!(reopened.ink().strokes().len(), 2);
+}
+
+#[test]
+fn autosave_interval_is_fifteen_seconds() {
+    assert_eq!(AUTOSAVE_DEBOUNCE_MS, 15_000);
 }

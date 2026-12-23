@@ -152,7 +152,7 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 (loads the PDF's ink into the canvas), `page_count()`, `pdf() -> &PdfDocument`,
 `pdf_arc() -> Arc<PdfDocument>` (for the render worker), `ink()/ink_mut()`, `current_bytes()`,
 `is_dirty()`, `sync(now_ms) -> bool` (detects edits via `InkCanvas::revision()`, records the
-edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 300`), `save() -> Result<Vec<u8>>`
+edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 15_000`, i.e. autosave 15 s after the last edit), `save() -> Result<Vec<u8>>`
 (empty `Vec` when clean; writes the ink into the PDF incrementally), `save_to_file(&Path)`
 (atomic temp-file + rename, no sidecar; incremental saves **append the suffix to the existing file
 in place** when the file on disk is still the previous revision, avoiding full rewrites of large
@@ -286,7 +286,7 @@ one undo step per erase gesture).
 - Pointer handling per pane: press → focus pane, close popover; lasso scale handle → `DragMode::Scale`;
   page hit (`state.page_at`) → `ink.set_page` + `pointer_down_with_pressure` (`DragMode::Ink`); else
   `DragMode::Pan`. Gestures track `drag_pane`; one pane owns a drag at a time. Ink is committed and
-  `session.sync` runs on release; the session debounces autosave (300 ms).
+  `session.sync` runs on release; the session debounces autosave (15 s after the last edit).
 - Persistence: each tab's `Session` writes its own PDF (incremental, atomic temp+rename, no sidecar
   files) — Cmd/Ctrl+S, autosave, on quit and on window close (`close_requested` / `on_exit`).
   Short-lived status pill "Saved"/"Autosaved"/"Page added"/"Notebook created".

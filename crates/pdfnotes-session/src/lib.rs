@@ -28,8 +28,9 @@ use pdfnotes_render::PdfDocument;
 
 pub use pdfnotes_pdf::PageTemplate;
 
-/// Milliseconds the session waits after the last edit before autosave is due.
-pub const AUTOSAVE_DEBOUNCE_MS: u64 = 300;
+/// Milliseconds the session waits after the last edit before autosave is due
+/// (15 seconds: autosave is a background safety net, not every keystroke).
+pub const AUTOSAVE_DEBOUNCE_MS: u64 = 15_000;
 
 /// One open document: renderer, editable ink and PDF writer.
 ///
