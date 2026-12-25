@@ -275,7 +275,7 @@ one undo step per erase gesture).
   (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage, the page
   indicator (`n / m`, click or `G` to jump) and **Settings** (gear). Rarely used actions live in the
   settings screen: Theme (segmented Dark / Offwhite / Light), New notebook, Open PDF…, Export
-  pages…, Insert page; Drawing (Stabiliser slider, Eraser mode Whole stroke / Split); About. The
+  pages…, Insert page; Drawing (Stabiliser slider with a numeric value + hint, Eraser mode Whole / Split). The
   size presets are disabled while a non-drawing tool is active.
 - **Themes** (`theme::Mode::{Light, Offwhite, Dark}`, stored in egui context data; **Dark is the
   default**; the toggle cycles Light → Offwhite → Dark; `Cmd/Ctrl+Shift+D`): Dark follows the Tokyo

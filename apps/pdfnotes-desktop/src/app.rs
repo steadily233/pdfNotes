@@ -1344,13 +1344,13 @@ impl PreviewApp {
         settings_section(ui, "Theme", p);
         let mode = theme::current(ctx);
         ui.horizontal(|ui| {
-            if settings_choice(ui, "Dark", mode == theme::Mode::Dark, p) {
+            if settings_choice(ui, "Dark", mode == theme::Mode::Dark, p).clicked() {
                 theme::set(ctx, theme::Mode::Dark);
             }
-            if settings_choice(ui, "Offwhite", mode == theme::Mode::Offwhite, p) {
+            if settings_choice(ui, "Offwhite", mode == theme::Mode::Offwhite, p).clicked() {
                 theme::set(ctx, theme::Mode::Offwhite);
             }
-            if settings_choice(ui, "Light", mode == theme::Mode::Light, p) {
+            if settings_choice(ui, "Light", mode == theme::Mode::Light, p).clicked() {
                 theme::set(ctx, theme::Mode::Light);
             }
         });
@@ -1409,55 +1409,60 @@ impl PreviewApp {
         // --- Drawing --------------------------------------------------------
         ui.add_space(6.0);
         settings_section(ui, "Drawing", p);
+        ui.label(egui::RichText::new("Stabiliser").color(p.text));
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Stabiliser").color(p.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut strength = self.ink().map_or(
-                    pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
-                    InkCanvas::stabilizer_strength,
-                );
-                let slider = ui.add_enabled(
-                    has_document,
-                    egui::Slider::new(&mut strength, 0.0..=0.9)
-                        .show_value(true)
-                        .fixed_decimals(2),
-                );
-                if slider.changed()
-                    && let Some(ink) = self.ink_mut()
-                {
-                    ink.set_stabilizer_strength(strength);
-                }
-            });
+            let mut strength = self.ink().map_or(
+                pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
+                InkCanvas::stabilizer_strength,
+            );
+            let slider = ui.add_enabled(
+                has_document,
+                egui::Slider::new(&mut strength, 0.0..=0.9)
+                    .show_value(false)
+                    .custom_formatter(|value, _| format!("{value:.2}")),
+            );
+            ui.label(
+                egui::RichText::new(format!("{strength:.2}"))
+                    .size(11.5)
+                    .color(p.text_weak),
+            );
+            if slider.changed()
+                && let Some(ink) = self.ink_mut()
+            {
+                ink.set_stabilizer_strength(strength);
+            }
         });
+        ui.label(
+            egui::RichText::new("Higher values steady the pen more; fast flicks catch up.")
+                .size(11.0)
+                .color(p.text_weak),
+        );
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Eraser mode").color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let partial = self
                     .ink()
                     .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
-                if settings_choice(ui, "Split", partial, p) && has_document {
-                    if let Some(ink) = self.ink_mut() {
-                        ink.set_eraser_mode(EraserMode::Partial);
-                    }
-                } else if settings_choice(ui, "Whole stroke", !partial, p) && has_document {
-                    if let Some(ink) = self.ink_mut() {
-                        ink.set_eraser_mode(EraserMode::Object);
-                    }
+                // "Whole" / "Split" are short enough for the fixed-width
+                // segmented buttons (no overflow); hover explains.
+                if settings_choice(ui, "Split", partial, p)
+                    .on_hover_text("Erases only the part under the eraser")
+                    .clicked()
+                    && has_document
+                    && let Some(ink) = self.ink_mut()
+                {
+                    ink.set_eraser_mode(EraserMode::Partial);
+                } else if settings_choice(ui, "Whole", !partial, p)
+                    .on_hover_text("Removes the whole stroke")
+                    .clicked()
+                    && has_document
+                    && let Some(ink) = self.ink_mut()
+                {
+                    ink.set_eraser_mode(EraserMode::Object);
                 }
             });
         });
-
-        // --- About -----------------------------------------------------------
-        ui.add_space(6.0);
-        settings_section(ui, "About", p);
-        ui.label(
-            egui::RichText::new(format!(
-                "pdfnotes {} — PDF is the only format. Cmd/Ctrl+S saves.",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .size(11.0)
-            .color(p.text_weak),
-        );
     }
 
     /// Content of the add-page popover: blank or squared grid page.
@@ -2841,7 +2846,12 @@ fn settings_action(
 
 /// A compact segmented choice button (e.g. "Dark" / "Light"). Returns `true`
 /// when clicked.
-fn settings_choice(ui: &mut egui::Ui, label: &str, selected: bool, p: theme::Palette) -> bool {
+fn settings_choice(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    p: theme::Palette,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(64.0, 26.0), egui::Sense::click());
     let hovered = response.hovered();
     let fill = if selected {
@@ -2870,7 +2880,7 @@ fn settings_choice(ui: &mut egui::Ui, label: &str, selected: bool, p: theme::Pal
             color,
         );
     }
-    response.clicked()
+    response
 }
 
 /// Toggles `next` in the popover state: opens it, or closes it if it is
