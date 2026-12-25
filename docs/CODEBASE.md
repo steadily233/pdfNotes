@@ -267,36 +267,36 @@ one undo step per erase gesture).
   snapshots, capped at `MAX_UNDO` (100).
 
 `pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`/`ink`/`session`/`pdf`):
-- `pdfnotes-desktop [file.pdf]`. UI: full-window light canvas (pages with soft shadows), floating
-  rounded toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted
-  vector icons (`icons::icon_button`): Open, NewNotebook, Pen/Marker/Eraser/Lasso, S/M/L dots,
-  colour swatches (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage,
-  the **shape** tool (button shows the current shape; clicking again while active — or pressing
-  `S` — opens the "Shape" popover with Rectangle/Ellipse/Line/Arrow), Settings and ThemeToggle
-  (half-filled circle, accent-filled while dark mode is active), plus the page indicator
-  (`n / m`, click or `G` to jump). The size presets are disabled while the eraser/lasso/shape
-  tool is active (only pen and highlighter sizes matter). The app has a **dark mode**
-  (`theme::Mode::{Light, Offwhite, Dark}`, stored in egui context data; **Dark is the default**;
-`Offwhite` is a warm cream-paper theme with tinted pages; `Light` is the neutral cool theme;
-the toggle cycles Light → Offwhite → Dark. Dark is styled after the Tokyo Night palette: canvas #1A1B26, tab bar #16161E, toolbar #1F2335, border #292E42, text #C0CAF5, accent blue #7AA2F7, selection cyan #7DCFFF, error #F7768E, dark page background #16161E): the toolbar
-  ThemeToggle button, a "Dark mode" checkbox in the Settings popover and `Cmd/Ctrl+Shift+D` all
-  toggle it. `theme::page_look(ctx)` gives the page appearance: in dark mode pages are **inverted**
-  (black paper #121315 with light text, transparent pixels take the dark page background) and
-  near-neutral (grey-scale, channel spread <= 36) ink is inverted to light via
-  `ink_layer::dark_ink_color` (black pen -> white; coloured strokes stay unchanged); page textures
-  and ink layers are re-rendered when the theme changes. Chrome (canvas, toolbar, tab bar, popovers,
-  scrollbars, focus frame) switches between light and dark; the page *paper* stays white (it is the
-  rasterized document). All colours live in `theme::c(ctx) -> Palette`; shadows/frames take `ctx`
-  (`theme::page_shadow(ctx)`, `theme::toolbar_frame(ctx)`, …). Above the canvas, docked to the
-  very top of the window, is the **tab bar** (`egui::TopBottomPanel::top("tab-bar")`,
-  `theme::TAB_BAR_FILL`, bottom hairline, shown while at least one tab is open): one tab chip per
-  open document (white with accent title when focused, `TAB_SECONDARY_FILL` when shown in the other
-  split pane, `×` closes / Cmd/Ctrl+W) and the **split-screen** toggle pinned to the right end. The
-  floating toolbar and popovers are offset below the tab bar (`canvas_top`). Popovers (`Popover { None, Settings, AddPage, NewNotebook }`, `theme::popup_frame` below the tab
-  strip): **Settings** = Stabiliser slider + "Split eraser" checkbox; **AddPage** = "Blank page" /
-  "Grid page" (`Session::insert_page_after`); **NewNotebook** = "Blank notebook" / "Grid notebook"
-  → save dialog → `Session::create_notebook_at` → opens in a tab. Popovers close on canvas press,
-  Escape or toggling the button. The file name lives in the window title (focused tab).
+- `pdfnotes-desktop [file.pdf]`. UI: full-window canvas (pages with soft shadows), floating rounded
+  toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted vector icons
+  (`icons::icon_button`): Pen/Marker/Eraser/Lasso, the **shape** tool (button shows the current
+  shape; clicking again while active — or pressing `S` — opens the "Shape" popover with
+  Rectangle/Ellipse/Line/Arrow), S/M/L size dots, colour swatches
+  (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage, the page
+  indicator (`n / m`, click or `G` to jump) and **Settings** (gear). Rarely used actions live in the
+  settings screen: Theme (segmented Dark / Offwhite / Light), New notebook, Open PDF…, Export
+  pages…, Insert page; Drawing (Stabiliser slider, Eraser mode Whole stroke / Split); About. The
+  size presets are disabled while a non-drawing tool is active.
+- **Themes** (`theme::Mode::{Light, Offwhite, Dark}`, stored in egui context data; **Dark is the
+  default**; the toggle cycles Light → Offwhite → Dark; `Cmd/Ctrl+Shift+D`): Dark follows the Tokyo
+  Night palette (canvas #1A1B26, tab bar #16161E, toolbar #1F2335, border #292E42, text #C0CAF5,
+  accent #7AA2F7, selection #7DCFFF, error #F7768E, dark paper #16161E). Offwhite is a warm
+  cream-paper theme (canvas #ECE7DB, toolbar #F6F1E5, border #D8CFBC, text #4A4236, accent #B06A3A,
+  tab bar #E6DFD0) with warm-tinted pages. Light is the neutral cool theme. `theme::page_look(ctx)`
+  gives the page appearance: Dark inverts pages (black paper, light text) and `ink_layer::dark_ink_color`
+  renders near-neutral ink light; Offwhite multiplies the white raster by #FAF6EC and uses the warm
+  page fill for transparent pixels; Light keeps plain white. Page textures and thumbnails track the
+  full `Mode` and re-render on theme changes. All colours live in `theme::c(ctx) -> Palette`;
+  shadows/frames take `ctx`.
+- Above the canvas, docked to the very top of the window, is the **tab bar**
+  (`egui::TopBottomPanel::top("tab-bar")`, `theme::c(ctx).tab_bar_fill`): sidebar toggle at the left
+  end, one tab chip per open document (`×` closes / Cmd/Ctrl+W), **split-screen** toggle pinned to the
+  right end.
+- Popovers (`Popover { None, Settings, AddPage, NewNotebook, Shape, Export }`, `theme::popup_frame`):
+  **AddPage** = Blank/Grid page (`Session::insert_page_after`); **NewNotebook** = Blank/Grid notebook
+  → save dialog → `Session::create_notebook_at`; **Shape** = shape picker; **Export** = page range
+  text + PDF/PNG + Export…. Popovers close on canvas press, Escape or toggling the button. The file
+  name lives in the window title (focused tab).
 - **Page sidebar**: collapsible left `SidePanel` (toggle button with the sidebar icon in the tab
   bar; state persisted in `WorkspacePrefs::sidebar_open`), listing every page of the focused tab as
   a vertical, scrollable list of thumbnails (cell size `thumbnails::thumbnail_cell_size(width_pt, height_pt)`:
