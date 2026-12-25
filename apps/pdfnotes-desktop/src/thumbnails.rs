@@ -18,6 +18,20 @@ use pdfnotes_render::PdfDocument;
 
 /// Width of a thumbnail in logical pixels (height follows the page aspect).
 pub const THUMB_WIDTH_PX: f32 = 96.0;
+/// Minimum / maximum thumbnail cell height in logical pixels.
+const THUMB_MIN_HEIGHT_PX: f32 = 24.0;
+const THUMB_MAX_HEIGHT_PX: f32 = 320.0;
+
+/// Logical size of a thumbnail cell for a page of the given size: width
+/// `THUMB_WIDTH_PX`, height following the page's own aspect ratio (landscape
+/// pages get a wide, short cell; portrait pages a tall one).
+pub fn thumbnail_cell_size(width_pt: f32, height_pt: f32) -> egui::Vec2 {
+    let height = THUMB_WIDTH_PX * height_pt / width_pt.max(1.0);
+    egui::vec2(
+        THUMB_WIDTH_PX,
+        height.clamp(THUMB_MIN_HEIGHT_PX, THUMB_MAX_HEIGHT_PX),
+    )
+}
 
 /// Result of a completed thumbnail render.
 pub struct ThumbDone {
@@ -220,5 +234,33 @@ mod tests {
         assert_eq!(queue.pop(), Some(1));
         assert_eq!(queue.pop(), None);
         assert!(queue.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cell_size_tests {
+    use super::*;
+
+    #[test]
+    fn portrait_page_cell_is_tall() {
+        let cell = thumbnail_cell_size(595.0, 842.0);
+        assert_eq!(cell.x, THUMB_WIDTH_PX);
+        assert!((cell.y - 96.0 * 842.0 / 595.0).abs() < 0.1);
+        assert!(cell.y > cell.x);
+    }
+
+    #[test]
+    fn landscape_page_cell_is_wide_and_short() {
+        let cell = thumbnail_cell_size(842.0, 595.0);
+        assert_eq!(cell.x, THUMB_WIDTH_PX);
+        assert!((cell.y - 96.0 * 595.0 / 842.0).abs() < 0.1);
+        assert!(cell.y < cell.x);
+    }
+
+    #[test]
+    fn extremely_flat_or_tiny_pages_are_clamped() {
+        assert!(thumbnail_cell_size(5000.0, 10.0).y >= THUMB_MIN_HEIGHT_PX);
+        assert!(thumbnail_cell_size(1.0, 5000.0).y <= THUMB_MAX_HEIGHT_PX);
+        assert!(thumbnail_cell_size(0.0, 0.0).x == THUMB_WIDTH_PX);
     }
 }

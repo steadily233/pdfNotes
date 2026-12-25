@@ -1797,13 +1797,22 @@ impl PreviewApp {
                     let mut rect = egui::Rect::NOTHING;
                     ui.push_id(row_id, |ui| {
                         ui.vertical_centered(|ui| {
-                            let (thumb_rect, response) = ui.allocate_exact_size(
-                                egui::vec2(
+                            // The thumbnail cell uses the page's own aspect
+                            // ratio, so landscape pages are wide boxes and
+                            // portrait pages are tall ones.
+                            let page_size = self.panes[self.focused_pane].state.page_size(page);
+                            let cell = match page_size {
+                                Some(size) => thumbnails::thumbnail_cell_size(
+                                    size.width_pt(),
+                                    size.height_pt(),
+                                ),
+                                None => egui::vec2(
                                     thumbnails::THUMB_WIDTH_PX,
                                     thumbnails::THUMB_WIDTH_PX * 1.414,
                                 ),
-                                egui::Sense::click(),
-                            );
+                            };
+                            let (thumb_rect, response) =
+                                ui.allocate_exact_size(cell, egui::Sense::click());
                             rect = thumb_rect;
                             let texture = self
                                 .tab(tab_id)

@@ -297,7 +297,9 @@ one undo step per erase gesture).
   Escape or toggling the button. The file name lives in the window title (focused tab).
 - **Page sidebar**: collapsible left `SidePanel` (toggle button with the sidebar icon in the tab
   bar; state persisted in `WorkspacePrefs::sidebar_open`), listing every page of the focused tab as
-  a vertical, scrollable list of thumbnails (`THUMB_WIDTH_PX` 96, numbered, current page outlined
+  a vertical, scrollable list of thumbnails (cell size `thumbnails::thumbnail_cell_size(width_pt, height_pt)`:
+  96 px wide, height follows the page aspect ratio → landscape pages are wide and short, portrait
+  pages tall; numbered, current page outlined
   in the accent colour). Clicking a thumbnail (or its label) scrolls the focused pane to that
   page; the sidebar auto-scrolls to follow the current page. Thumbnails are rendered lazily in a
   background `ThumbnailWorker` (own thread, `render_page_content`, `thumbnail_spec` = resolution
