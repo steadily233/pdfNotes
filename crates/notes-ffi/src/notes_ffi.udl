@@ -27,6 +27,22 @@ dictionary CommitResult {
     boolean can_redo;
 };
 
+/// A stroke of the live preview: the active stroke (or the snapped highlight
+/// strokes a highlighter over text will commit once released).
+dictionary PreviewStroke {
+    /// Flattened `[x0, y0, x1, y1, ...]` points in page coordinates.
+    sequence<f32> points;
+    /// Stroke width in PDF points.
+    f32 width_pt;
+    /// "#rrggbb" colour of the stroke.
+    string color;
+    /// Stroke alpha 0..=255.
+    u8 alpha;
+    /// Whether the stroke has constant width / butt caps (shapes, snapped
+    /// highlights).
+    boolean sharp;
+};
+
 dictionary PageHit {
     u32 page;
     f32 x;
@@ -103,6 +119,34 @@ interface Session {
     boolean scale_selection(f32 factor, f32 page_width_pt, f32 page_height_pt);
     [Throws=NotesError]
     boolean rotate_selection(f32 angle, f32 page_width_pt, f32 page_height_pt);
+
+    /// Starts an interactive scale gesture (drag the selection corner handle):
+    /// call `scale_gesture` while dragging, then `end_scale` or `cancel_scale`.
+    void begin_scale();
+    [Throws=NotesError]
+    void scale_gesture(f32 factor, f32 page_width_pt, f32 page_height_pt);
+    void end_scale();
+    void cancel_scale();
+    /// Starts an interactive rotate gesture (drag the rotation handle): call
+    /// `rotate_gesture` while dragging, then `end_rotate` or `cancel_rotate`.
+    void begin_rotate();
+    [Throws=NotesError]
+    void rotate_gesture(f32 angle, f32 page_width_pt, f32 page_height_pt);
+    void end_rotate();
+    void cancel_rotate();
+
+    /// The live preview strokes: the active stroke while drawing, or for a
+    /// highlighter over text the snapped highlight(s) that releasing commits.
+    sequence<PreviewStroke> active_preview();
+    /// The lasso selection handles: `[handle_x, handle_y, centre_x, centre_y]`
+    /// (scale handle at the bottom-right of the bounds, rotation handle 26 pt
+    /// above the top edge), or none without a selection.
+    sequence<f32>? selection_handles();
+
+    /// Places a PNG/JPEG image (encoded bytes) on the current page, centred
+    /// at 60 % of the page width (aspect kept), as a selectable object.
+    [Throws=NotesError]
+    void insert_image(bytes data, f32 page_width_pt, f32 page_height_pt);
 
     u32 stroke_count();
     [Throws=NotesError]

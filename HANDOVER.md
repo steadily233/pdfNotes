@@ -229,8 +229,9 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
 - Ink layer texture is capped (2048 px side, 6M px) → deep zoom uses vector meshes for ink and
   viewport tiles for page content; the tile is requested after a 150 ms zoom settle (coarse raster is
   shown meanwhile).
-- Pages on `/Rotate 90/180/270` use the unrotated MediaBox for y-flip of annotations (not fully
-  special-cased); text line extraction uses displayed rotation.
+- Pages on `/Rotate 90/180/270`: annotation coordinates are mapped through the page rotation
+  (`PageSpace`: ink is displayed space, PDF user space is the unrotated MediaBox); text line
+  extraction uses displayed rotation.
 - Page insertion is only after the current page; no text tool; no colours beyond the palette; no
   stabilizer per-document persistence; no multi-window (one window, tabs + split). Page
   deletion/reordering rebuilds the viewer and render workers (a jump of the scroll position).

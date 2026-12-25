@@ -183,12 +183,30 @@ impl AnnotatedPdf {
         self.doc.get_pages().len()
     }
 
-    /// Physical size of a page in PDF points (from its `/MediaBox`, inherited
-    /// through the page tree when needed), or `None` for an out-of-range index.
+    /// Physical size of a page in PDF points, **rotated as displayed** (like
+    /// `pdfnotes_render::PdfDocument::page_size`), or `None` for an
+    /// out-of-range index.
+    ///
+    /// Ink coordinates are in displayed space, so this is the page size the
+    /// writer/reader use for the y-flip; the unrotated `/MediaBox` is used
+    /// internally together with [`AnnotatedPdf::page_rotation`].
     pub fn page_size(&self, page: usize) -> Option<PageSize> {
         let page_id = self.page_object(page)?;
         let media_box = page_media_box(&self.doc, page_id);
-        PageSize::new(media_box[2] - media_box[0], media_box[3] - media_box[1]).ok()
+        let (w, h) = (media_box[2] - media_box[0], media_box[3] - media_box[1]);
+        let (w, h) = match page_rotation(&self.doc, page_id) {
+            90 | 270 => (h, w),
+            _ => (w, h),
+        };
+        PageSize::new(w, h).ok()
+    }
+
+    /// Clockwise `/Rotate` of a page in degrees (0, 90, 180 or 270), inherited
+    /// through the page tree and normalised to a quarter turn.
+    pub fn page_rotation(&self, page: usize) -> u16 {
+        self.page_object(page)
+            .map(|page_id| page_rotation(&self.doc, page_id))
+            .unwrap_or(0)
     }
 
     /// Reads all `/Ink` annotations from the document, page by page and in the
@@ -203,9 +221,7 @@ impl AnnotatedPdf {
         let mut result = Vec::new();
         for (number, page_id) in pages {
             let page = number.saturating_sub(1) as usize;
-            let Some(size) = self.page_size(page) else {
-                continue;
-            };
+            let space = PageSpace::for_page(&self.doc, page_id);
             for annot in page_annots(&self.doc, page_id) {
                 let Some(dict) = resolve_dict(&self.doc, &annot) else {
                     continue;
@@ -213,7 +229,7 @@ impl AnnotatedPdf {
                 if !is_ink_dict(dict) {
                     continue;
                 }
-                if let Some(ink) = decode_annotation(&self.doc, page, size.height_pt(), dict) {
+                if let Some(ink) = decode_annotation(&self.doc, page, space, dict) {
                     result.push(ink);
                 }
             }
@@ -288,24 +304,31 @@ impl AnnotatedPdf {
             }
         }
 
+        // Page object ids in document order (needed for the per-page
+        // coordinate mapping and the /Annots rewrite below).
+        let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
+
         // Build annotations only for new or changed strokes.
         if !new_indices.is_empty() {
             let layer = self.ensure_layer()?;
             let before_max = self.doc.max_id;
             for index in new_indices {
                 let stroke = &strokes[index];
-                let size = self.page_size(stroke.page).ok_or(Error::PageOutOfRange {
-                    requested: stroke.page,
-                    count: page_count,
-                })?;
-                let id = build_annotation(&mut self.doc, stroke, size.height_pt(), layer, index);
+                if stroke.page >= page_count {
+                    return Err(Error::PageOutOfRange {
+                        requested: stroke.page,
+                        count: page_count,
+                    });
+                }
+                let page_id = page_ids[stroke.page];
+                let space = PageSpace::for_page(&self.doc, page_id);
+                let id = build_annotation(&mut self.doc, stroke, space, layer, index);
                 annotation_for_stroke[index] = id;
             }
             self.mark_new_objects_since(before_max);
         }
 
         // Rewrite the /Annots array only on pages whose annotation list changed.
-        let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
         for (page_index, page_id) in page_ids.iter().enumerate() {
             let current = page_annots(&self.doc, *page_id);
             let mut desired: Vec<Object> = current
@@ -355,9 +378,7 @@ impl AnnotatedPdf {
         let pages: Vec<(u32, ObjectId)> = self.doc.get_pages().into_iter().collect();
         for (number, page_id) in pages {
             let page = number.saturating_sub(1) as usize;
-            let Some(size) = self.page_size(page) else {
-                continue;
-            };
+            let space = PageSpace::for_page(&self.doc, page_id);
             for annot in page_annots(&self.doc, page_id) {
                 let Ok(id) = annot.as_reference() else {
                     continue;
@@ -368,7 +389,7 @@ impl AnnotatedPdf {
                 if !is_ink_dict(dict) || !is_pdfnotes_dict(dict) {
                     continue;
                 }
-                if let Some(ink) = decode_annotation(&self.doc, page, size.height_pt(), dict) {
+                if let Some(ink) = decode_annotation(&self.doc, page, space, dict) {
                     result.push((id, ink.stroke));
                 }
             }
@@ -438,24 +459,28 @@ impl AnnotatedPdf {
                 new_indices.push(index);
             }
         }
+        // Page object ids in document order (per-page coordinate mapping).
+        let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
         if !new_indices.is_empty() {
             let layer = self.ensure_layer()?;
             let before_max = self.doc.max_id;
             for index in new_indices {
                 let image = &images[index];
-                let size = self.page_size(image.page).ok_or(Error::PageOutOfRange {
-                    requested: image.page,
-                    count: page_count,
-                })?;
-                let id =
-                    build_image_annotation(&mut self.doc, image, size.height_pt(), layer, index);
+                if image.page >= page_count {
+                    return Err(Error::PageOutOfRange {
+                        requested: image.page,
+                        count: page_count,
+                    });
+                }
+                let page_id = page_ids[image.page];
+                let space = PageSpace::for_page(&self.doc, page_id);
+                let id = build_image_annotation(&mut self.doc, image, space, layer, index);
                 annotation_for_image[index] = id;
             }
             self.mark_new_objects_since(before_max);
         }
 
         // Rewrite /Annots only on pages whose annotation list changed.
-        let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
         for (page_index, page_id) in page_ids.iter().enumerate() {
             let current = page_annots(&self.doc, *page_id);
             let mut desired: Vec<Object> = current
@@ -1228,6 +1253,32 @@ fn page_media_box(doc: &Document, page_id: ObjectId) -> [f32; 4] {
     [0.0, 0.0, 595.0, 842.0]
 }
 
+/// Clockwise `/Rotate` of a page (0, 90, 180 or 270), inherited through the
+/// page tree and normalised (negative values wrap, non-multiples of 90 round).
+fn page_rotation(doc: &Document, page_id: ObjectId) -> u16 {
+    let mut node = Some(page_id);
+    while let Some(id) = node {
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        let parent = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+        if let Ok(rotate) = dict.get(b"Rotate") {
+            let degrees = rotate.as_i64().unwrap_or_else(|_| {
+                resolve_array(doc, rotate)
+                    .and_then(|values| values.first().and_then(|value| value.as_i64().ok()))
+                    .unwrap_or(0)
+            });
+            let quarter = degrees.rem_euclid(360) / 90;
+            return (quarter * 90) as u16;
+        }
+        node = parent;
+    }
+    0
+}
+
 fn is_ink_dict(dict: &Dictionary) -> bool {
     dict.get(b"Subtype")
         .and_then(Object::as_name)
@@ -1264,16 +1315,75 @@ fn is_image_subtype(dict: &Dictionary) -> bool {
         .is_some_and(|subtype| subtype == b"Image")
 }
 
+/// Coordinate mapping for one page: pdfnotes ink coordinates are **displayed**
+/// page space (top-left origin, y down, rotated as shown), while PDF user
+/// space is the unrotated `/MediaBox` (bottom-left origin, y up). The mapping
+/// depends on the page's `/Rotate`:
+///
+/// | `/Rotate` | displayed size | ink (x, y) -> PDF user space |
+/// |-----------|----------------|-------------------------------|
+/// | 0         | W x H          | (x, H - y)                    |
+/// | 90        | H x W          | (y, x)                        |
+/// | 180       | W x H          | (W - x, y)                    |
+/// | 270       | H x W          | (W - y, H - x)                |
+///
+/// (`W`, `H` = the unrotated `/MediaBox` width and height in points.)
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageSpace {
+    /// Unrotated `/MediaBox` width (W).
+    width: f32,
+    /// Unrotated `/MediaBox` height (H).
+    height: f32,
+    /// `/Rotate` in degrees: 0, 90, 180 or 270.
+    rotation: u16,
+}
+
+impl PageSpace {
+    /// Builds the page space of `page` from its `/MediaBox` and `/Rotate`.
+    fn for_page(doc: &Document, page_id: ObjectId) -> Self {
+        let media_box = page_media_box(doc, page_id);
+        Self {
+            width: media_box[2] - media_box[0],
+            height: media_box[3] - media_box[1],
+            rotation: page_rotation(doc, page_id),
+        }
+    }
+
+    /// Displayed ink point (top-left origin, y down) -> PDF user space
+    /// (bottom-left origin, y up, unrotated MediaBox).
+    fn to_pdf(self, point: InkPoint) -> (f32, f32) {
+        let (x, y) = (point.x, point.y);
+        let (w, h) = (self.width, self.height);
+        match self.rotation {
+            90 => (y, x),
+            180 => (w - x, y),
+            270 => (w - y, h - x),
+            _ => (x, h - y),
+        }
+    }
+
+    /// PDF user space point -> displayed ink point (inverse of [`Self::to_pdf`]).
+    fn to_ink(self, x: f32, y: f32) -> InkPoint {
+        let (w, h) = (self.width, self.height);
+        match self.rotation {
+            90 => InkPoint::new(y, x),
+            180 => InkPoint::new(w - x, y),
+            270 => InkPoint::new(h - y, w - x),
+            _ => InkPoint::new(x, h - y),
+        }
+    }
+}
+
 // --- annotation construction -------------------------------------------------
 
 fn build_annotation(
     doc: &mut Document,
     stroke: &Stroke,
-    page_height: f32,
+    space: PageSpace,
     layer: ObjectId,
     index: usize,
 ) -> ObjectId {
-    let (rect, bbox) = annotation_boxes(stroke, page_height);
+    let (rect, bbox) = annotation_boxes(stroke, space);
     // Highlighters paint with multiply blending and their stored alpha, so
     // text underneath stays visible (in PDF terms this is an ExtGState).
     let (resources, content) = if stroke.style.kind == StrokeKind::Highlighter {
@@ -1286,15 +1396,9 @@ fn build_annotation(
         let resources = dictionary! {
             "ExtGState" => dictionary! { "H" => Object::Reference(state_id) },
         };
-        (
-            resources,
-            build_appearance(stroke, bbox, page_height, Some("H")),
-        )
+        (resources, build_appearance(stroke, bbox, space, Some("H")))
     } else {
-        (
-            dictionary! {},
-            build_appearance(stroke, bbox, page_height, None),
-        )
+        (dictionary! {}, build_appearance(stroke, bbox, space, None))
     };
     // The form's own coordinate space starts at the origin: its /BBox is the
     // ink extent translated to (0, 0). Viewers map /BBox onto /Rect.
@@ -1330,7 +1434,7 @@ fn build_annotation(
                 "Private" => ink_payload(stroke),
             },
         },
-        "InkList" => ink_list(stroke, page_height),
+        "InkList" => ink_list(stroke, space),
         "Subj" => text_string(match stroke.style.kind {
             StrokeKind::Pen => "Pen",
             StrokeKind::Highlighter => "Highlighter",
@@ -1343,11 +1447,14 @@ fn annotation_name(index: usize, stroke: &Stroke) -> String {
     format!("pdfnotes-{index}-{}", stroke.id.value())
 }
 
-fn ink_list(stroke: &Stroke, page_height: f32) -> Vec<Object> {
+fn ink_list(stroke: &Stroke, space: PageSpace) -> Vec<Object> {
     let line: Vec<Object> = stroke
         .points
         .iter()
-        .map(|point| Object::Array(vec![real(point.x), real(page_height - point.y)]))
+        .map(|point| {
+            let (x, y) = space.to_pdf(*point);
+            Object::Array(vec![real(x), real(y)])
+        })
         .collect();
     vec![Object::Array(line)]
 }
@@ -1371,17 +1478,36 @@ fn opacity(style: &StrokeStyle) -> f32 {
     channel(style.color.a)
 }
 
-fn annotation_boxes(stroke: &Stroke, page_height: f32) -> ([f32; 4], [f32; 4]) {
+fn annotation_boxes(stroke: &Stroke, space: PageSpace) -> ([f32; 4], [f32; 4]) {
     let Some((min_x, min_y, max_x, max_y)) = stroke.bounds() else {
         return ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]);
     };
     let pad = stroke.style.width_pt / 2.0 + 1.0;
-    let bbox = [
-        (min_x - pad).max(0.0),
-        (page_height - max_y - pad).max(0.0),
-        max_x + pad,
-        page_height - min_y + pad,
+    // The bounding box in PDF user space: map the ink corners through the
+    // page mapping (a 90/270 rotation swaps the extents).
+    let corners = [
+        InkPoint::new(min_x, min_y),
+        InkPoint::new(max_x, min_y),
+        InkPoint::new(max_x, max_y),
+        InkPoint::new(min_x, max_y),
     ];
+    let mut bbox = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for corner in corners {
+        let (x, y) = space.to_pdf(corner);
+        bbox[0] = bbox[0].min(x);
+        bbox[1] = bbox[1].min(y);
+        bbox[2] = bbox[2].max(x);
+        bbox[3] = bbox[3].max(y);
+    }
+    bbox[0] = (bbox[0] - pad).max(0.0);
+    bbox[1] = (bbox[1] - pad).max(0.0);
+    bbox[2] += pad;
+    bbox[3] += pad;
     (bbox, bbox)
 }
 
@@ -1395,7 +1521,7 @@ fn annotation_boxes(stroke: &Stroke, page_height: f32) -> ([f32; 4], [f32; 4]) {
 fn build_appearance(
     stroke: &Stroke,
     bbox: [f32; 4],
-    page_height: f32,
+    space: PageSpace,
     gstate: Option<&str>,
 ) -> Vec<u8> {
     let mut out = String::new();
@@ -1413,7 +1539,7 @@ fn build_appearance(
     out.push_str(" w 1 J 1 j\n");
     let mut first = true;
     for point in &stroke.points {
-        let (px, py) = appearance_point(point, bbox, page_height);
+        let (px, py) = appearance_point(point, bbox, space);
         push_number(&mut out, px);
         out.push(' ');
         push_number(&mut out, py);
@@ -1423,7 +1549,7 @@ fn build_appearance(
     if !first {
         if stroke.points.len() == 1 {
             // A zero-length segment paints the round cap as a dot.
-            let (px, py) = appearance_point(&stroke.points[0], bbox, page_height);
+            let (px, py) = appearance_point(&stroke.points[0], bbox, space);
             push_number(&mut out, px);
             out.push(' ');
             push_number(&mut out, py);
@@ -1434,11 +1560,12 @@ fn build_appearance(
     out.into_bytes()
 }
 
-/// Maps a stroke point (top-left origin, y down) into form space, whose
-/// origin is the bottom-left of the form `/BBox` (`bbox` is in PDF coordinates
-/// with a bottom-left origin).
-fn appearance_point(point: &InkPoint, bbox: [f32; 4], page_height: f32) -> (f32, f32) {
-    (point.x - bbox[0], (page_height - point.y) - bbox[1])
+/// Maps a stroke point (displayed space, top-left origin, y down) into form
+/// space, whose origin is the bottom-left of the form `/BBox` (`bbox` is in
+/// PDF user space, bottom-left origin).
+fn appearance_point(point: &InkPoint, bbox: [f32; 4], space: PageSpace) -> (f32, f32) {
+    let (x, y) = space.to_pdf(*point);
+    (x - bbox[0], y - bbox[1])
 }
 
 /// Serializes the stroke into the private payload dictionary.
@@ -1545,7 +1672,7 @@ fn push_number(out: &mut String, value: f32) {
 fn decode_annotation(
     doc: &Document,
     page: usize,
-    height: f32,
+    space: PageSpace,
     dict: &Dictionary,
 ) -> Option<PdfInk> {
     if let Some(app) = piece_info(dict)
@@ -1555,7 +1682,7 @@ fn decode_annotation(
         let id = Some(stroke.id);
         return Some(PdfInk { page, stroke, id });
     }
-    decode_foreign(page, height, dict)
+    decode_foreign(page, space, dict)
 }
 
 fn private_from_app(doc: &Document, app: &Dictionary) -> Option<Dictionary> {
@@ -1663,12 +1790,16 @@ fn decode_color(color: &Object, alpha: Option<&Object>) -> CoreResult<Rgba8> {
     Ok(Rgba8::new(channel(0), channel(1), channel(2), a))
 }
 
-fn decode_foreign(page: usize, height: f32, dict: &Dictionary) -> Option<PdfInk> {
+fn decode_foreign(page: usize, space: PageSpace, dict: &Dictionary) -> Option<PdfInk> {
     let ink_list = dict.get(b"InkList").ok()?.as_array().ok()?;
-    let mut points = Vec::new();
+    let mut pdf_points = Vec::new();
     // Tolerate both the spec layout (`[[[x y] ...]]`: paths -> polylines ->
     // points) and the looser layout some writers use (`[[x y] ...]`).
-    collect_ink_points(ink_list, &mut points, height)?;
+    collect_ink_points(ink_list, &mut pdf_points)?;
+    let points: Vec<InkPoint> = pdf_points
+        .iter()
+        .map(|point| space.to_ink(point.x, point.y))
+        .collect();
     if points.is_empty() {
         return None;
     }
@@ -1734,17 +1865,19 @@ fn decode_foreign(page: usize, height: f32, dict: &Dictionary) -> Option<PdfInk>
 
 /// Walks a nested `/InkList` array and appends every `[x y]` point (with y
 /// flipped to the top-left origin used by pdfnotes).
-fn collect_ink_points(array: &[Object], points: &mut Vec<InkPoint>, height: f32) -> Option<()> {
+/// Flattens a PDF `/InkList` into raw PDF user-space points (the caller maps
+/// them into displayed ink space via [`PageSpace::to_ink`]).
+fn collect_ink_points(array: &[Object], points: &mut Vec<InkPoint>) -> Option<()> {
     // Detect whether this array is a point list: two or more numeric entries.
     let is_point = array.len() >= 2 && array.iter().all(|entry| entry.as_float().is_ok());
     if is_point {
         let x = array[0].as_float().ok()?;
         let y = array[1].as_float().ok()?;
-        points.push(InkPoint::new(x, height - y));
+        points.push(InkPoint::new(x, y));
         return Some(());
     }
     for entry in array {
-        collect_ink_points(entry.as_array().ok()?, points, height)?;
+        collect_ink_points(entry.as_array().ok()?, points)?;
     }
     Some(())
 }
@@ -2309,17 +2442,38 @@ fn is_image_annot_dict(dict: &Dictionary) -> bool {
 fn build_image_annotation(
     doc: &mut Document,
     image: &ImageElement,
-    page_height: f32,
+    space: PageSpace,
     layer: ObjectId,
     index: usize,
 ) -> ObjectId {
-    // /Rect in PDF coordinates (bottom-left origin).
-    let x0 = image.origin.x;
-    let x1 = x0 + image.width_pt;
-    // PDF y axis points up: the image's top-left (origin.y) becomes the top edge.
-    let y_bottom = page_height - (image.origin.y + image.height_pt);
-    let y_top = page_height - image.origin.y;
-    let rect = [x0, y_bottom, x1, y_top];
+    // /Rect in PDF user space (unrotated MediaBox, bottom-left origin): map
+    // the four displayed corners of the image through the page rotation and
+    // take their bounding box.
+    let corners = [
+        InkPoint::new(image.origin.x, image.origin.y),
+        InkPoint::new(image.origin.x + image.width_pt, image.origin.y),
+        InkPoint::new(
+            image.origin.x + image.width_pt,
+            image.origin.y + image.height_pt,
+        ),
+        InkPoint::new(image.origin.x, image.origin.y + image.height_pt),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for corner in corners {
+        let (x, y) = space.to_pdf(corner);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let rect = [min_x, min_y, max_x, max_y];
+    // The appearance stream paints the image into the annotation /BBox in its
+    // own (displayed) orientation: on a rotated page the form is rotated back
+    // so the image appears upright inside the rotated /Rect.
+    let (w, h) = (image.width_pt, image.height_pt);
 
     // The appearance stream draws the image XObject scaled to the annotation
     // rectangle. The image is a Form XObject with its own bbox starting at 0,0.
@@ -2338,19 +2492,26 @@ fn build_image_annotation(
     let image_id = doc.add_object(image_stream);
     // Map the unit square to the image size (the Do operator paints a unit
     // square for XObjects): `width 0 0 height 0 0 cm` then `Im0 Do`.
-    let appearance = format!(
-        "q {w} 0 0 {h} 0 0 cm
-/Im0 Do
-Q",
-        w = image.width_pt,
-        h = image.height_pt
-    );
+    // On a rotated page the form's own space follows the displayed page (the
+    // /Rect is axis-aligned in user space), so the image is painted upright
+    // relative to the displayed page: the form gets the swapped extent and a
+    // rotation that undoes the page rotation inside the box.
+    let (bw, bh) = match space.rotation {
+        90 | 270 => (h, w),
+        _ => (w, h),
+    };
+    let appearance = match space.rotation {
+        90 => format!("q 0 {w} -{h} 0 {h} 0 cm\n/Im0 Do\nQ\n", w = w, h = h),
+        180 => format!("q -{w} 0 0 -{h} {w} {h} cm\n/Im0 Do\nQ\n", w = w, h = h),
+        270 => format!("q 0 -{w} {h} 0 0 {w} cm\n/Im0 Do\nQ\n", w = w, h = h),
+        _ => format!("q {w} 0 0 {h} 0 0 cm\n/Im0 Do\nQ\n", w = w, h = h),
+    };
     let form_id = doc.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
             "FormType" => 1,
-            "BBox" => real_array(&[0.0, 0.0, image.width_pt, image.height_pt]),
+            "BBox" => real_array(&[0.0, 0.0, bw, bh]),
             "Resources" => dictionary! {
                 "XObject" => dictionary! { "Im0" => Object::Reference(image_id) },
             },

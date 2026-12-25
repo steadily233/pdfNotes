@@ -15,7 +15,26 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: iOS shell + IPA workflow
+### Latest change: rotated pages (PDF y-flip) + FFI gesture/preview/image APIs
+
+- **Rotated pages** (`pdfnotes-pdf`, tests `crates/pdfnotes-pdf/tests/rotated_pages.rs`): ink lives
+  in *displayed* page space; the PDF user space is the unrotated `/MediaBox`. `AnnotatedPdf::page_size`
+  now reports the displayed (rotation-swapped) size and `page_rotation(page)` exposes the `/Rotate`
+  (inherited, normalised). New `PageSpace` maps ink (x, y) → PDF user space: `0: (x, H−y)`,
+  `90: (y, x)`, `180: (W−x, y)`, `270: (W−y, H−x)`; applied to `/InkList`, the annotation `/Rect` and
+  the `/AP` form (strokes), to image `/Rect` (corners mapped, bounding box) and the image form's
+  orientation, and inverted on read (`read_annotations`, `read_images`). The old y-flip assumed the
+  unrotated MediaBox (known limitation, now fixed).
+- **notes-ffi** (same commit, tests in `crates/notes-ffi/tests/ffi.rs`):
+  `begin_scale/scale_gesture/end_scale/cancel_scale`, `begin_rotate/rotate_gesture/end_rotate/
+  cancel_rotate`, `active_preview() -> Vec<PreviewStroke{points (flattened), width_pt, color,
+  alpha, sharp}>` (live stroke or snapped highlights), `selection_handles() -> [scale_x, scale_y,
+  centre_x, centre_y, rotate_x, rotate_y]?` (scale handle = bottom-right of the bounds, rotate handle
+  26 pt above the top edge), `insert_image(bytes, w, h)` (PNG/JPEG centred at 60 % width, lasso tool).
+  Bindings regenerate (Kotlin/Swift) with the new API.
+- 466 tests.
+
+### Previous change: iOS shell + IPA workflow
 
 - `apps/pdfnotes-ios/NotesApp/NotesApp/{NotesApp.swift,NotesScreen.swift}`: SwiftUI app (toolbar,
   `fileImporter` picker, canvas painting `CGImage` from `Session.renderPageWithAnnotations`,
@@ -544,7 +563,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 
 ## Known limitations / gotchas
 
-- Annotations on rotated pages (`/Rotate 90/180/270`) use the unrotated `/MediaBox` for the y-flip — not yet special-cased.
+- Annotations on rotated pages (`/Rotate 90/180/270`) are mapped through the page rotation (ink = displayed space → unrotated `/MediaBox` user space); fixed in notes-ffi/PDF round (see top).
 - Desktop preview paints highlighters with plain alpha blending (egui has no blend modes); the PDF appearance stream uses `/BM /Multiply` so viewers show the correct multiply look. egui on macOS delivers no stylus pressure for the mouse; touch/pen devices deliver `Event::Touch { force }` which the app forwards.
 - Desktop: no page thumbnails / page overlay yet, no lasso rotation handles, no palm rejection/prediction (mobile shells).
 - Viewer: fit-width based on widest page (no per-page fit for mixed page sizes).
@@ -556,7 +575,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 ## TODOs
 
 ### Next up (in order)
-- [x] **M1 — PDF write path** (`pdfnotes-pdf`, `lopdf 0.48`): `/Ink` annotations + `/AP` form appearance + `/PieceInfo` payload + `/OC` layer, incremental save (`/Prev` chain) and compacting rewrite, read back into `InkCanvas` (`read_into_canvas` / `replace_strokes`). 25 roundtrip/interop tests; verified with hayro and macOS QuickLook/PDFKit. (Rotated pages: y-flip assumes the unrotated `/MediaBox` — annotations on `/Rotate 90/180/270` pages are not yet special-cased.)
+- [x] **M1 — PDF write path** (`pdfnotes-pdf`, `lopdf 0.48`): `/Ink` annotations + `/AP` form appearance + `/PieceInfo` payload + `/OC` layer, incremental save (`/Prev` chain) and compacting rewrite, read back into `InkCanvas` (`read_into_canvas` / `replace_strokes`). 25 roundtrip/interop tests; verified with hayro and macOS QuickLook/PDFKit. (Rotated pages: `/Rotate 90/180/270` pages are handled via `PageSpace` — see the top section.)
 - [x] Persist ink end-to-end in the desktop app: `pdfnotes-session` crate (`Session`), open loads annotations from the PDF, autosave after gesture end (300 ms debounce) and on window close / Cmd+S, atomic rewrite of the same file, no sidecar. The desktop shell holds `session: Option<Session>` + `path`; Cmd/Ctrl+S saves immediately, Cmd/Ctrl+Q **and** window close flush pending edits, bottom pill shows "Saved"/"Autosaved"/errors.
 - [x] **Colours & presets**: `InkCanvas::color()/set_color(Rgba8)` (pen colour and highlighter colour kept separately, alpha normalised for highlighter), `pdfnotes_ink::palettes::{PEN, HIGHLIGHTER, for_tool}` (5 presets each), toolbar swatch buttons (`icons::color_swatch_button`) and a compact stabiliser slider (0..=0.9). Colours are in `StrokeStyle` and roundtrip through `/PieceInfo` already.
 

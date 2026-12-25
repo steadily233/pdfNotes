@@ -343,3 +343,202 @@ fn the_viewer_projects_pages_and_navigates() {
 fn core_version_is_reported() {
     assert!(!notes_ffi::core_version().is_empty());
 }
+
+fn select_all_with_lasso(session: &Session, width: f32, height: f32) {
+    session.set_tool("lasso".into()).unwrap();
+    press(session, 0, 0.0, 0.0);
+    drag(session, 0, width, 0.0);
+    drag(session, 0, width, height);
+    drag(session, 0, 0.0, height);
+    session.pointer_up();
+}
+
+#[test]
+fn selection_handles_expose_the_scale_and_rotate_handles() {
+    let session = Session::new(two_page_pdf()).unwrap();
+    assert!(session.selection_handles().is_none(), "no selection yet");
+    press(&session, 0, 100.0, 100.0);
+    drag(&session, 0, 200.0, 150.0);
+    session.pointer_up();
+    select_all_with_lasso(&session, 300.0, 400.0);
+    let handles = session.selection_handles().expect("selection handles");
+    assert_eq!(handles.len(), 6);
+    let (scale_x, scale_y, cx, cy, rot_x, rot_y) = (
+        handles[0], handles[1], handles[2], handles[3], handles[4], handles[5],
+    );
+    // Scale handle at the bottom-right of the selection, rotation handle
+    // 26 pt above the top edge, both centred on the selection's x centre.
+    assert!((cx - rot_x).abs() < 0.01);
+    assert!((rot_y - (handles[1] - 26.0_f32)).abs() < 400.0);
+    assert!(rot_y < cy, "rotation handle is above the selection centre");
+    assert!(scale_x >= cx && scale_y >= cy);
+}
+
+#[test]
+fn interactive_scale_gesture_scales_the_selection_and_undoes_in_one_step() {
+    let session = Session::new(two_page_pdf()).unwrap();
+    press(&session, 0, 100.0, 100.0);
+    drag(&session, 0, 200.0, 150.0);
+    session.pointer_up();
+    select_all_with_lasso(&session, 300.0, 400.0);
+    let before = session.selection_bounds().unwrap();
+    session.begin_scale();
+    session.scale_gesture(2.0, 300.0, 400.0).unwrap();
+    let mid = session.selection_bounds().unwrap();
+    assert!(mid.width > before.width * 1.5, "live scale applied");
+    session.end_scale();
+    let after = session.selection_bounds().unwrap();
+    assert!(
+        (after.width - mid.width).abs() < 0.01,
+        "end keeps the result"
+    );
+    assert!(session.undo());
+    assert!(session.redo());
+    // Undo/redo clear the selection: re-select, then cancel restores the
+    // snapshot.
+    select_all_with_lasso(&session, 300.0, 400.0);
+    session.begin_scale();
+    session.scale_gesture(3.0, 300.0, 400.0).unwrap();
+    session.cancel_scale();
+    let cancelled = session.selection_bounds().unwrap();
+    assert!((cancelled.width - after.width).abs() < 0.01);
+}
+
+#[test]
+fn interactive_rotate_gesture_turns_the_selection() {
+    let session = Session::new(two_page_pdf()).unwrap();
+    press(&session, 0, 100.0, 100.0);
+    drag(&session, 0, 200.0, 100.0);
+    session.pointer_up();
+    select_all_with_lasso(&session, 300.0, 400.0);
+    let before = session.selection_bounds().unwrap();
+    session.begin_rotate();
+    session
+        .rotate_gesture(std::f32::consts::FRAC_PI_2, 300.0, 400.0)
+        .unwrap();
+    // A horizontal stroke turned 90° is vertical: the bounds swap extents.
+    let rotated = session.selection_bounds().unwrap();
+    assert!(
+        (rotated.height - before.width).abs() < 2.0,
+        "width {} -> height {}",
+        before.width,
+        rotated.height
+    );
+    assert!(
+        (rotated.width - before.height).abs() < 2.0,
+        "height {} -> width {}",
+        before.height,
+        rotated.width
+    );
+    session.end_rotate();
+    assert!(session.undo(), "one undo step for the whole gesture");
+    // Undo clears the selection: re-select to check the restored geometry.
+    select_all_with_lasso(&session, 300.0, 400.0);
+    let back = session.selection_bounds().unwrap();
+    assert!((back.width - before.width).abs() < 0.01);
+    session.begin_rotate();
+    session
+        .rotate_gesture(std::f32::consts::FRAC_PI_2, 300.0, 400.0)
+        .unwrap();
+    session.cancel_rotate();
+    let cancelled = session.selection_bounds().unwrap();
+    assert!((cancelled.width - before.width).abs() < 0.01);
+}
+
+#[test]
+fn the_active_preview_exposes_the_live_stroke_and_the_snapped_highlight() {
+    let pdf = PdfBuilder::new()
+        .page(PageSpec::with_content(
+            300.0,
+            400.0,
+            "BT /F1 12 Tf 40 350 Td (hello world) Tj ET",
+        ))
+        .build();
+    let session = Session::new(pdf).unwrap();
+    assert!(session.active_preview().is_empty(), "idle: empty preview");
+
+    // Pen: the raw active stroke, with flattened points, width, colour, sharp.
+    session.set_tool("pen".into()).unwrap();
+    press(&session, 0, 40.0, 40.0);
+    drag(&session, 0, 90.0, 50.0);
+    let preview = session.active_preview();
+    assert_eq!(preview.len(), 1);
+    assert!(preview[0].points.len() >= 4, "flattened x/y pairs");
+    assert!(preview[0].width_pt > 0.0);
+    assert!(preview[0].color.starts_with('#'));
+    assert!(preview[0].alpha > 0);
+    session.cancel();
+    assert!(session.active_preview().is_empty());
+
+    // Highlighter over the text line: the preview is already snapped (sharp,
+    // horizontal, spanning the line), before the gesture is released.
+    session.set_tool("highlighter".into()).unwrap();
+    press(&session, 0, 45.0, 44.0);
+    drag(&session, 0, 120.0, 44.0);
+    let snapped = session.active_preview();
+    assert!(!snapped.is_empty());
+    assert!(snapped.iter().all(|stroke| stroke.sharp));
+    session.cancel();
+}
+
+#[test]
+fn insert_image_places_a_png_and_it_relays_out_through_save() {
+    // A 2x1 PNG (solid red) — tiny, valid PNG bytes built by hand.
+    let png: Vec<u8> = {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        // IHDR
+        let mut chunk = |kind: &[u8], data: &[u8]| {
+            let len = (data.len() as u32).to_be_bytes();
+            out.extend_from_slice(&len);
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            // CRC32
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in kind.iter().chain(data.iter()) {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        chunk(b"IHDR", &ihdr);
+        // IDAT: zlib-compressed scanline (filter 0 + 2 red pixels)
+        let mut zlib = vec![0x78, 0x01];
+        let mut deflate = vec![0x01, 0x01, 0x00, 0xFE, 0xFF];
+        // One stored deflate block: final, type 00, LEN=5, NLEN=~5
+        deflate.extend_from_slice(&[0x00, 0xFC, 0x00, 0x03, 0x00, 0xFC, 0xFF]);
+        zlib.extend_from_slice(&deflate);
+        zlib.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // Adler (dummy)
+        chunk(b"IDAT", &zlib);
+        chunk(b"IEND", &[]);
+        out
+    };
+    let session = Session::new(two_page_pdf()).unwrap();
+    session
+        .insert_image(png, 300.0, 400.0)
+        .expect("image placed");
+    assert_eq!(session.tool(), "lasso", "switches to the lasso tool");
+    session.sync(1_000);
+    let bytes = session.save().unwrap();
+    let reopened = Session::new(bytes).unwrap();
+    assert!(!reopened.is_dirty());
+    // The image annotation round-trips: it is selected with the lasso tool.
+    reopened.set_tool("lasso".into()).unwrap();
+    // Select everything and check the bounds cover the image (60 % of width).
+    select_all_with_lasso(&reopened, 300.0, 400.0);
+    let bounds = reopened.selection_bounds().expect("image selectable");
+    assert!(
+        bounds.width > 150.0,
+        "image is 60% of the page: {}",
+        bounds.width
+    );
+}

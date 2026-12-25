@@ -146,6 +146,13 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
 
 `pdfnotes-pdf` (pure Rust on top of `lopdf`, no `unsafe`):
+- **Rotated pages**: ink coordinates are *displayed* page space (rotated as the user sees it), PDF
+  user space is the unrotated `/MediaBox`. `AnnotatedPdf::page_size` reports the displayed
+  (rotation-swapped) size; `page_rotation(page)` returns the clockwise `/Rotate` (0/90/180/270,
+  inherited through the page tree). `PageSpace` maps between the two:
+  `0: (x, H−y)`, `90: (y, x)`, `180: (W−x, y)`, `270: (W−y, H−x)` (W/H = unrotated MediaBox). The
+  mapping is applied to `/InkList`, `/Rect` and the `/AP` appearance (ink strokes and image
+  annotations), and undone on read (`read_annotations`, `read_images`).
 - `AnnotatedPdf::open(Vec<u8>) -> Result<Self>` / `open_shared(Arc<Vec<u8>>)` — wraps a parsed `lopdf::Document` plus the
   original bytes (`InvalidPdf` for unparsable input). `page_count()`, `page_size(i) -> Option<PageSize>`
   (from `/MediaBox`, inheriting through the page tree).
@@ -482,6 +489,12 @@ one undo step per erase gesture).
   `pointer_down(event, w, h)`, `pointer_move(event, w, h)`, `pointer_up() -> CommitResult{dirty,
   can_undo, can_redo}`, `cancel()`, `undo()/redo()`, `delete_selection()`, `clear_selection()`,
   `selection_bounds()`, `scale_selection(factor, w, h)`, `rotate_selection(angle, w, h)`,
+  `begin_scale()/scale_gesture(factor, w, h)/end_scale()/cancel_scale()`,
+  `begin_rotate()/rotate_gesture(angle, w, h)/end_rotate()/cancel_rotate()`,
+  `active_preview() -> [PreviewStroke{points, width_pt, color, alpha, sharp}]` (live stroke or the
+  snapped highlights a highlighter over text will commit), `selection_handles() -> [scale_x, scale_y,
+  centre_x, centre_y, rotate_x, rotate_y]?` (rotate handle 26 pt above the top edge),
+  `insert_image(bytes, w, h)` (PNG/JPEG centred at 60 % of the page width, switches to the lasso),
   `stroke_count()`, `insert_page(after, template)`, `delete_page(page)`, `move_page(from, to)`,
   `is_dirty()`, `sync(now_ms)`, `autosave_due(now_ms)`, `save() -> bytes`, `save_to_file(path)`,
   `export_pages([..])`, `export_pages_as_png([..], dpi, out_dir)`. `PointerEvent{page, x, y,

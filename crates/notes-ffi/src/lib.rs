@@ -86,6 +86,22 @@ pub struct PageHit {
     pub y: f32,
 }
 
+/// A stroke of the live preview.
+#[derive(Debug, Clone)]
+pub struct PreviewStroke {
+    /// Flattened `[x0, y0, x1, y1, ...]` points in page coordinates.
+    pub points: Vec<f32>,
+    /// Stroke width in PDF points.
+    pub width_pt: f32,
+    /// "#rrggbb" colour of the stroke.
+    pub color: String,
+    /// Stroke alpha 0..=255.
+    pub alpha: u8,
+    /// Whether the stroke has constant width / butt caps (shapes, snapped
+    /// highlights).
+    pub sharp: bool,
+}
+
 /// A rectangle in page points.
 #[derive(Debug, Clone, Copy)]
 pub struct PageRect {
@@ -522,6 +538,142 @@ impl Session {
     ) -> Result<bool, NotesError> {
         let size = page_size(page_width_pt, page_height_pt)?;
         Ok(self.lock().ink_mut().rotate_selection(angle, size))
+    }
+
+    /// Starts an interactive scale gesture.
+    pub fn begin_scale(&self) {
+        self.lock().ink_mut().begin_scale();
+    }
+
+    /// Applies the live scale factor of an interactive scale gesture.
+    pub fn scale_gesture(
+        &self,
+        factor: f32,
+        page_width_pt: f32,
+        page_height_pt: f32,
+    ) -> Result<(), NotesError> {
+        let size = page_size(page_width_pt, page_height_pt)?;
+        self.lock().ink_mut().scale_gesture(factor, size);
+        Ok(())
+    }
+
+    /// Ends the scale gesture (one undo step when something changed).
+    pub fn end_scale(&self) {
+        self.lock().ink_mut().end_scale();
+    }
+
+    /// Cancels the scale gesture and restores the selection.
+    pub fn cancel_scale(&self) {
+        self.lock().ink_mut().cancel_scale();
+    }
+
+    /// Starts an interactive rotate gesture.
+    pub fn begin_rotate(&self) {
+        self.lock().ink_mut().begin_rotate();
+    }
+
+    /// Applies the live angle (radians) of an interactive rotate gesture.
+    pub fn rotate_gesture(
+        &self,
+        angle: f32,
+        page_width_pt: f32,
+        page_height_pt: f32,
+    ) -> Result<(), NotesError> {
+        let size = page_size(page_width_pt, page_height_pt)?;
+        self.lock().ink_mut().rotate_gesture(angle, size);
+        Ok(())
+    }
+
+    /// Ends the rotate gesture (one undo step when something changed).
+    pub fn end_rotate(&self) {
+        self.lock().ink_mut().end_rotate();
+    }
+
+    /// Cancels the rotate gesture and restores the selection.
+    pub fn cancel_rotate(&self) {
+        self.lock().ink_mut().cancel_rotate();
+    }
+
+    /// The live preview strokes: the active stroke while drawing, or for a
+    /// highlighter over text the snapped highlight(s) that releasing commits.
+    pub fn active_preview(&self) -> Vec<PreviewStroke> {
+        self.lock()
+            .ink()
+            .active_preview()
+            .into_iter()
+            .map(|stroke| {
+                let mut points = Vec::with_capacity(stroke.points.len() * 2);
+                for point in &stroke.points {
+                    points.push(point.x);
+                    points.push(point.y);
+                }
+                PreviewStroke {
+                    points,
+                    width_pt: stroke.style.width_pt,
+                    color: hex_of(stroke.style.color),
+                    alpha: stroke.style.color.a,
+                    sharp: stroke.sharp,
+                }
+            })
+            .collect()
+    }
+
+    /// The lasso selection handles as
+    /// `[scale_x, scale_y, centre_x, centre_y, rotate_x, rotate_y]`, or `None`
+    /// without a selection: the scale handle is the bottom-right corner of
+    /// the bounds, the rotation handle sits 26 pt above the top edge (centre).
+    pub fn selection_handles(&self) -> Option<Vec<f32>> {
+        let session = self.lock();
+        let ink = session.ink();
+        if ink.tool() != Tool::Lasso {
+            return None;
+        }
+        let (min_x, min_y, max_x, max_y) = ink.selection_bounds()?;
+        let cx = (min_x + max_x) / 2.0;
+        let cy = (min_y + max_y) / 2.0;
+        // Matches the desktop's ROTATE_HANDLE_OFFSET_PT (26 pt above the top
+        // edge, centred horizontally).
+        const ROTATE_HANDLE_OFFSET_PT: f32 = 26.0;
+        Some(vec![
+            max_x,
+            max_y,
+            cx,
+            cy,
+            cx,
+            min_y - ROTATE_HANDLE_OFFSET_PT,
+        ])
+    }
+
+    /// Places a PNG/JPEG image (encoded bytes) on the current page, centred at
+    /// 60 % of the page width (aspect kept), as a selectable object.
+    pub fn insert_image(
+        &self,
+        data: Vec<u8>,
+        page_width_pt: f32,
+        page_height_pt: f32,
+    ) -> Result<(), NotesError> {
+        let size = page_size(page_width_pt, page_height_pt)?;
+        let (format, pixel_width, pixel_height) =
+            pdfnotes_ink::image::image_dimensions(&data).ok_or(NotesError::InvalidSpec)?;
+        let (origin, width_pt, height_pt) =
+            pdfnotes_ink::image::centered_placement(size, pixel_width, pixel_height, 0.6);
+        let image = pdfnotes_ink::ImageElement {
+            id: pdfnotes_ink::StrokeId::new(0),
+            page: 0,
+            origin,
+            width_pt,
+            height_pt,
+            pixel_width,
+            pixel_height,
+            data,
+            format,
+        };
+        let mut session = self.lock();
+        let ink = session.ink_mut();
+        ink.add_image(image, size);
+        // Keep the lasso tool for moving/scaling the new image right away.
+        ink.set_tool(Tool::Lasso);
+        Ok(())
     }
 
     /// Number of strokes on the current page.
