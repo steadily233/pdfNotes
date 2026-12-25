@@ -30,8 +30,19 @@ impl PdfDocument {
     /// Opens a PDF from its raw bytes.
     ///
     /// The bytes are copied into an `Arc` internally, so the caller's buffer
-    /// can be dropped after this call.
+    /// can be dropped after this call. To avoid the copy when the caller
+    /// already has an `Arc`, use [`PdfDocument::open_shared`].
     pub fn open(bytes: Vec<u8>) -> Result<Self> {
+        Self::open_shared(Arc::new(bytes))
+    }
+
+    /// Opens a PDF from bytes shared with other components (the session holds
+    /// one copy of the document bytes for the renderer, the annotation writer
+    /// and itself).
+    ///
+    /// The buffer is shared with hayro (`PdfData` accepts an `Arc` directly),
+    /// so no byte copy is made.
+    pub fn open_shared(bytes: Arc<Vec<u8>>) -> Result<Self> {
         let pdf = Pdf::new(bytes).map_err(|err| Error::InvalidPdf(err.to_string()))?;
         Ok(Self {
             pdf,

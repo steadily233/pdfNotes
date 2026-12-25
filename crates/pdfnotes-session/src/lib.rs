@@ -39,7 +39,10 @@ pub struct Session {
     pdf: Arc<PdfDocument>,
     annotated: AnnotatedPdf,
     ink: InkCanvas,
-    bytes: Vec<u8>,
+    /// The document bytes of the current revision, shared (`Arc`) with the
+    /// renderer and the annotation writer: one copy of a large PDF serves all
+    /// three.
+    bytes: Arc<Vec<u8>>,
     /// File path the session was opened from (used for export file names).
     path: Option<PathBuf>,
     /// File size at open / after the last compacting save; once incremental
@@ -71,8 +74,15 @@ impl Session {
     /// Opens a PDF from its bytes and loads its ink annotations into the
     /// canvas. The document is clean afterwards.
     pub fn open(bytes: Vec<u8>) -> Result<Self> {
-        let pdf = Arc::new(PdfDocument::open(bytes.clone())?);
-        let annotated = AnnotatedPdf::open(bytes.clone())?;
+        Self::open_shared(Arc::new(bytes))
+    }
+
+    /// Like [`Session::open`], from bytes already held in an `Arc` (e.g. read
+    /// once and shared with the shell): the renderer, the annotation writer
+    /// and the session share one copy.
+    pub fn open_shared(bytes: Arc<Vec<u8>>) -> Result<Self> {
+        let pdf = Arc::new(PdfDocument::open_shared(Arc::clone(&bytes))?);
+        let annotated = AnnotatedPdf::open_shared(Arc::clone(&bytes))?;
         let mut ink = InkCanvas::new(0);
         annotated.read_into_canvas(&mut ink)?;
         let synced_revision = ink.revision();
@@ -91,9 +101,11 @@ impl Session {
         })
     }
 
-    /// Opens a PDF from disk (reads the file into memory once).
+    /// Opens a PDF from disk (reads the file into memory once). A leftover
+    /// temporary file from an interrupted earlier save is removed.
     pub fn open_file(path: &Path) -> Result<Self> {
-        let mut session = Self::open(fs::read(path)?)?;
+        let _ = remove_stale_temp(path);
+        let mut session = Self::open_shared(Arc::new(fs::read(path)?))?;
         session.path = Some(path.to_path_buf());
         Ok(session)
     }
@@ -139,7 +151,7 @@ impl Session {
 
     /// The PDF bytes of the document as last opened or saved.
     pub fn current_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 
     /// Whether the ink changed since the file was opened or last saved.
@@ -200,7 +212,7 @@ impl Session {
             self.last_save_incremental = incremental;
             bytes
         };
-        self.bytes = bytes.clone();
+        self.bytes = Arc::new(bytes.clone());
         self.synced_revision = self.ink.revision();
         self.dirty = false;
         self.last_edit_ms = None;
@@ -210,12 +222,18 @@ impl Session {
     /// Writes the document to `path` (same file, atomic replace: a temporary
     /// sibling file is renamed over the target, so an interrupted write never
     /// leaves a truncated PDF). No-op when the session is clean.
+    ///
+    /// If a temporary file from an interrupted earlier write is lying around
+    /// next to `path` (e.g. the app was killed while saving a large PDF), it
+    /// is removed: the target file itself is the previous revision and the
+    /// stale temp copy is never a valid replacement.
     pub fn save_to_file(&mut self, path: &Path) -> Result<bool> {
         let previous_len = self.bytes.len();
         let bytes = self.save()?;
         if bytes.is_empty() {
             return Ok(false);
         }
+        let _ = remove_stale_temp(path);
         // Fast path: an incremental save is exactly the previous file bytes plus
         // an appended suffix. If the file on disk is still that previous
         // revision, append only the suffix — cheap even for huge PDFs and no
@@ -309,10 +327,10 @@ impl Session {
         self.ink.insert_page_at(new_index);
         self.annotated.write_annotations(self.ink.strokes())?;
         self.annotated.write_images(self.ink.images())?;
-        let bytes = self.annotated.save()?;
+        let bytes = Arc::new(self.annotated.save()?);
         // Rebuild only the rasterizer (the page tree changed); the annotation
         // writer keeps its internal state without re-parsing the file.
-        self.pdf = Arc::new(PdfDocument::open(bytes.clone())?);
+        self.pdf = Arc::new(PdfDocument::open_shared(Arc::clone(&bytes))?);
         self.bytes = bytes;
         self.synced_revision = self.ink.revision();
         self.dirty = true;
@@ -331,8 +349,8 @@ impl Session {
         self.ink.delete_page_at(page);
         self.annotated.write_annotations(self.ink.strokes())?;
         self.annotated.write_images(self.ink.images())?;
-        let bytes = self.annotated.save_compact()?;
-        self.pdf = Arc::new(PdfDocument::open(bytes.clone())?);
+        let bytes = Arc::new(self.annotated.save_compact()?);
+        self.pdf = Arc::new(PdfDocument::open_shared(Arc::clone(&bytes))?);
         self.bytes = bytes;
         self.compact_baseline_len = self.bytes.len();
         self.last_save_incremental = false;
@@ -356,8 +374,8 @@ impl Session {
         self.annotated.write_images(self.ink.images())?;
         // A reorder restructures the page tree: write a compact revision (one
         // clean revision, no stale page-tree node in the `/Prev` chain).
-        let bytes = self.annotated.save_compact()?;
-        self.pdf = Arc::new(PdfDocument::open(bytes.clone())?);
+        let bytes = Arc::new(self.annotated.save_compact()?);
+        self.pdf = Arc::new(PdfDocument::open_shared(Arc::clone(&bytes))?);
         self.bytes = bytes;
         self.compact_baseline_len = self.bytes.len();
         self.last_save_incremental = false;
@@ -390,12 +408,35 @@ impl Session {
 /// to the directory — allow writing the target file but reject creating or
 /// renaming a sibling temp file (`EPERM`). In that case the bytes are written
 /// directly into the existing target file instead.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Path of the temporary sibling file used for the atomic replace of `path`.
+fn temp_path(path: &Path) -> PathBuf {
     let file_name = path.file_name().map_or_else(
         || "document.pdf".to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let temp = path.with_file_name(format!(".{file_name}.pdfnotes-tmp"));
+    path.with_file_name(format!(".{file_name}.pdfnotes-tmp"))
+}
+
+/// Removes a leftover temporary file from an interrupted atomic write. Only
+/// the dedicated `.<name>.pdfnotes-tmp` sibling is touched.
+fn remove_stale_temp(path: &Path) -> std::io::Result<()> {
+    let temp = temp_path(path);
+    match fs::remove_file(&temp) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Removes a leftover temporary file next to `path` (a `.<name>.pdfnotes-tmp`
+/// sibling from an interrupted save). Called when a document is opened so a
+/// crashed save does not leave hundreds of megabytes behind.
+pub fn clean_up_temp_file(path: &Path) -> std::io::Result<()> {
+    remove_stale_temp(path)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = temp_path(path);
 
     if fs::write(&temp, bytes).is_ok() {
         if fs::rename(&temp, path).is_ok() {

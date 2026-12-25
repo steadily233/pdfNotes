@@ -87,7 +87,8 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 - `PixelSize { width, height }`, `RenderedPage { rgba (straight RGBA8, row-major, top-left), pixel(x,y) }`.
 
 `pdfnotes-render`:
-- `PdfDocument::open(Vec<u8>)`, `.page_count()`, `.page_size(index0)`, `.render_page(index0, RenderSpec) -> RenderedPage`
+- `PdfDocument::open(Vec<u8>)` / `open_shared(Arc<Vec<u8>>)` (no byte copy — hayro shares the
+  `Arc`), `.page_count()`, `.page_size(index0)`, `.render_page(index0, RenderSpec) -> RenderedPage`
   (page content **plus** annotation appearance streams, as a PDF viewer shows it),
   `.render_page_content(index0, RenderSpec)` (page content only, `RenderContent::PAGE`, skips `/AP`
   appearances — used by the editor so saved ink is never baked into the page background).
@@ -142,7 +143,7 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
 
 `pdfnotes-pdf` (pure Rust on top of `lopdf`, no `unsafe`):
-- `AnnotatedPdf::open(Vec<u8>) -> Result<Self>` — wraps a parsed `lopdf::Document` plus the
+- `AnnotatedPdf::open(Vec<u8>) -> Result<Self>` / `open_shared(Arc<Vec<u8>>)` — wraps a parsed `lopdf::Document` plus the
   original bytes (`InvalidPdf` for unparsable input). `page_count()`, `page_size(i) -> Option<PageSize>`
   (from `/MediaBox`, inheriting through the page tree).
 - `read_annotations() -> Result<Vec<PdfInk>>` — all `/Ink` annotations page by page, in order.
@@ -209,7 +210,8 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `/OC` layer; `read_into_canvas` loads strokes and images; `extract_pages` carries images.
 - `APP_KEY = "pdfnotes"`, `PRIVATE_KEY = "InkData"`, `FORMAT_VERSION = 1`, `LAYER_NAME = "pdfnotes Ink"`.
 
-`pdfnotes-session` (no GUI deps): `Session::open(bytes) -> Result<Self>` / `open_file(&Path)`
+`pdfnotes-session` (no GUI deps): `Session::open(bytes) -> Result<Self>` / `open_shared(Arc<Vec<u8>>)` /
+`open_file(&Path)`
 (loads the PDF's ink into the canvas), `page_count()`, `pdf() -> &PdfDocument`,
 `pdf_arc() -> Arc<PdfDocument>` (for the render worker), `ink()/ink_mut()`, `current_bytes()`,
 `is_dirty()`, `sync(now_ms) -> bool` (detects edits via `InkCanvas::revision()`, records the

@@ -706,8 +706,15 @@ impl PreviewApp {
     }
 
     fn load_session(&self, path: &Path) -> Result<(Session, Vec<PageSize>), String> {
+        // Drop a leftover temp file from a save that was interrupted (the
+        // app was killed while writing a large PDF): it is never a valid
+        // replacement for the target file.
+        let _ = pdfnotes_session::clean_up_temp_file(path);
         let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let session = Session::open(bytes).map_err(|err| format!("{}: {err}", path.display()))?;
+        // One shared copy of the document bytes for the session, the renderer
+        // and the annotation writer (large PDFs stay at ~1× their size).
+        let session = Session::open_shared(std::sync::Arc::new(bytes))
+            .map_err(|err| format!("{}: {err}", path.display()))?;
         let pdf = session.pdf();
         let mut page_sizes = Vec::with_capacity(pdf.page_count());
         for index in 0..pdf.page_count() {

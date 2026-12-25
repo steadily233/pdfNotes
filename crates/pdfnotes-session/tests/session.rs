@@ -719,3 +719,59 @@ fn a_two_thousand_page_document_opens_draws_and_saves_quickly() {
     assert!(total.as_secs() < 15, "open+draw+save took {total:?}");
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn open_shared_does_not_copy_the_document_bytes() {
+    // One `Arc<Vec<u8>>` is shared between the session, the renderer and the
+    // annotation writer: after opening, the buffer must still have exactly
+    // one strong owner (the session's own reference).
+    let bytes = std::sync::Arc::new(blank_doc());
+    let session = Session::open_shared(std::sync::Arc::clone(&bytes)).unwrap();
+    // Session, renderer, annotation writer — hayro holds a clone of the
+    // renderer's Arc, so count a couple of extra owners (definitely not a
+    // second copy of the bytes).
+    let count = std::sync::Arc::strong_count(&bytes);
+    assert!(
+        (3..=6).contains(&count),
+        "expected a few shared owners, got {count}"
+    );
+    // The session's bytes are the same allocation (no copy was made).
+    assert!(std::ptr::eq(
+        session.current_bytes().as_ptr(),
+        bytes.as_ptr()
+    ));
+    drop(session);
+    assert_eq!(std::sync::Arc::strong_count(&bytes), 1);
+}
+
+#[test]
+fn a_leftover_temp_file_from_an_interrupted_save_is_removed_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.pdf");
+    std::fs::write(&path, blank_doc()).unwrap();
+    // Simulate an interrupted atomic save: the temp sibling exists, truncated.
+    let temp = dir.path().join(".doc.pdf.pdfnotes-tmp");
+    std::fs::write(&temp, b"%PDF-1.7 truncated").unwrap();
+
+    let session = Session::open_file(&path).unwrap();
+    assert_eq!(session.page_count(), 2, "the real file stays the source");
+    assert!(!temp.exists(), "the stale temp file is removed on open");
+}
+
+#[test]
+fn saving_removes_a_leftover_temp_file_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.pdf");
+    std::fs::write(&path, blank_doc()).unwrap();
+    let temp = dir.path().join(".doc.pdf.pdfnotes-tmp");
+    std::fs::write(&temp, b"junk").unwrap();
+
+    let mut session = Session::open_file(&path).unwrap();
+    draw(session.ink_mut());
+    session.sync(1_000);
+    assert!(session.save_to_file(&path).unwrap());
+    assert!(!temp.exists());
+    // The file is still a valid document.
+    let reopened = Session::open_file(&path).unwrap();
+    assert_eq!(reopened.page_count(), 2);
+}

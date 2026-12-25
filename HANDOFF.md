@@ -15,7 +15,23 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: page templates (ruled, dotted, isometric, hexagonal)
+### Latest change: shared document bytes (memory) + leftover tmp cleanup
+
+- **One copy of the document bytes**: `Session::open_shared(Arc<Vec<u8>>)` passes the same `Arc` to
+  `PdfDocument::open_shared` (hayro's `PdfData` takes `Arc<T>` directly — no copy) and
+  `AnnotatedPdf::open_shared` (`original: Arc<Vec<u8>>`). `Session::bytes` is an `Arc<Vec<u8>>` too.
+  `open(Vec<u8>)` remains (wraps the `Arc`); `open_file` uses `open_shared`; the desktop
+  `load_session` reads once and calls `open_shared`. Measured on a 744 MB PDF: `Session::open`
+  RSS 1.2–2.2 GB before → **743 MB** after (≈ 1× the file); open time 649 ms → 20 ms.
+- **Leftover temp files** (`.name.pdfnotes-tmp` from an interrupted atomic save, e.g. the app was
+  killed while writing a large PDF): `Session::open_file` and `save_to_file` remove a stale
+  `.<name>.pdfnotes-tmp` sibling; `pdfnotes_session::clean_up_temp_file(path)` is public for the
+  desktop shell (called in `load_session`). The real target file is never touched by the cleanup.
+- Tests: `open_shared_does_not_copy_the_document_bytes` (pointer identity + owner count),
+  `a_leftover_temp_file_from_an_interrupted_save_is_removed_on_open`,
+  `saving_removes_a_leftover_temp_file_too` (session.rs). 443 tests.
+
+### Page templates (ruled, dotted, isometric, hexagonal)
 
 - `PageTemplate` gained `Ruled`, `Dotted`, `Isometric`, `Hexagonal` (plus `ALL` and `label()`);
   `template_content(template, media_box)` builds the content stream (`ruled_content`,

@@ -26,6 +26,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use pdfnotes_core::{Error, PageSize, Result};
@@ -125,7 +126,9 @@ pub struct PdfInk {
 /// Wraps a [`lopdf::Document`] together with the original file bytes so an
 /// incremental save can append an update to them.
 pub struct AnnotatedPdf {
-    original: Vec<u8>,
+    /// The document bytes of the last saved revision, shared with the
+    /// renderer/session (`Arc`) so one copy of a large PDF serves all of them.
+    original: Arc<Vec<u8>>,
     doc: Document,
     /// Ids of objects added or modified since the last save: they form the
     /// next incremental update.
@@ -157,7 +160,13 @@ impl AnnotatedPdf {
     ///
     /// Returns [`Error::InvalidPdf`] if the bytes cannot be parsed as a PDF.
     pub fn open(bytes: Vec<u8>) -> Result<Self> {
-        let doc = Document::load_mem(&bytes).map_err(pdf_err)?;
+        Self::open_shared(Arc::new(bytes))
+    }
+
+    /// Opens a PDF from bytes shared with the renderer (`PdfDocument::open_shared`)
+    /// and the session — no copy of the document bytes is made.
+    pub fn open_shared(bytes: Arc<Vec<u8>>) -> Result<Self> {
+        let doc = Document::load_mem(bytes.as_slice()).map_err(pdf_err)?;
         Ok(Self {
             original: bytes,
             doc,
@@ -518,10 +527,10 @@ impl AnnotatedPdf {
         // metadata-only skeleton (no objects) of the last saved revision.
         let previous = match self.save_state.take() {
             Some(state) => state,
-            None => Document::load_mem(&self.original).map_err(pdf_err)?,
+            None => Document::load_mem(self.original.as_slice()).map_err(pdf_err)?,
         };
         let mut incremental =
-            lopdf::IncrementalDocument::create_from(self.original.clone(), previous);
+            lopdf::IncrementalDocument::create_from(self.original.as_ref().clone(), previous);
 
         // True incremental update: only the objects added or changed since the
         // last save are appended; everything else stays in the previous
@@ -551,7 +560,7 @@ impl AnnotatedPdf {
         // wrong xref section.
         next_state.xref_section_count = incremental.new_document.xref_section_count;
         self.save_state = Some(next_state);
-        self.original = out.clone();
+        self.original = Arc::new(out.clone());
         Ok(out)
     }
 
@@ -972,7 +981,7 @@ impl AnnotatedPdf {
         let mut doc = self.doc.clone();
         let mut out = Vec::new();
         doc.save_to(&mut out).map_err(pdf_err)?;
-        self.original = out.clone();
+        self.original = Arc::new(out.clone());
         self.changed.clear();
         // The next incremental save starts from this compacted revision.
         self.save_state = None;
