@@ -28,6 +28,7 @@ mod icons;
 mod ink_layer;
 mod prefs;
 mod theme;
+mod thumbnails;
 mod worker;
 
 use std::path::PathBuf;

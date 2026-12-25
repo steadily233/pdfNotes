@@ -55,6 +55,20 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: collapsible page sidebar
+
+- **Left sidebar** (`egui::SidePanel::left("page-sidebar")`, resizable 96..220 px, toggle button in
+  the tab bar): vertical scrollable list of page thumbnails of the focused tab (96 px wide,
+  numbered, current page outlined in the accent colour). Click a thumbnail to jump to that page in
+  the focused pane; the list auto-scrolls to follow the current page (also when scrolling the page).
+  Sidebar visibility is persisted in `WorkspacePrefs::sidebar_open`.
+- **Thumbnails**: new `apps/pdfnotes-desktop/src/thumbnails.rs` — `ThumbnailWorker` (background
+  thread, renders page content at thumbnail resolution, theme-aware), `thumbnail_spec`,
+  `thumbnail_request_order` (visible rows first, then nearest to the current page),
+  `ThumbnailQueue` (dedupe + bound). Cache lives per tab in `DocumentTab::thumbnails`, invalidated
+  on page-count change or theme flip.
+- Tests: 320 total (thumbnail spec/order/queue unit tests).
+
 ### Latest change: export pages as PDF / PNG
 
 - `pdfnotes_pdf::AnnotatedPdf::{extract_pages, extract_pages_without_ink}`: copies a page selection
@@ -69,7 +83,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   the destination.
 - Tests: 316 total (`parse_export_range` unit tests, session/PDF export tests).
 
-### Latest change: dark mode renders dark pages
+### Previous change: dark mode renders dark pages
 
 - **Dark pages**: in dark mode the PDF page raster is inverted to black paper with light text
   (`page_color_image` in the app; `theme::page_look` gives the dark page background `#121315`, also

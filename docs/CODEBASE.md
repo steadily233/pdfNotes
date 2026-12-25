@@ -58,6 +58,7 @@ apps/
     src/app.rs                 PreviewApp: floating toolbar, canvas, input -> ViewerState
     src/icons.rs               minimal vector icons drawn with egui's painter + icon buttons
     src/prefs.rs               workspace preferences (last open tabs/focus/split), unit-tested
+    src/thumbnails.rs          sidebar page thumbnails (background ThumbnailWorker, ThumbnailQueue, spec/order helpers)
     src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
     src/worker.rs              background render thread (mpsc)
     src/ink_layer.rs           retained raster ink layer per page (vello_cpu, dirty-rect updates)
@@ -294,6 +295,15 @@ one undo step per erase gesture).
   "Grid page" (`Session::insert_page_after`); **NewNotebook** = "Blank notebook" / "Grid notebook"
   → save dialog → `Session::create_notebook_at` → opens in a tab. Popovers close on canvas press,
   Escape or toggling the button. The file name lives in the window title (focused tab).
+- **Page sidebar**: collapsible left `SidePanel` (toggle button with the sidebar icon in the tab
+  bar; state persisted in `WorkspacePrefs::sidebar_open`), listing every page of the focused tab as
+  a vertical, scrollable list of thumbnails (`THUMB_WIDTH_PX` 96, numbered, current page outlined
+  in the accent colour). Clicking a thumbnail (or its label) scrolls the focused pane to that
+  page; the sidebar auto-scrolls to follow the current page. Thumbnails are rendered lazily in a
+  background `ThumbnailWorker` (own thread, `render_page_content`, `thumbnail_spec` = resolution
+  for the thumbnail width, theme-aware like page textures), requested for the visible rows first
+  (`thumbnail_request_order`), deduplicated in a `ThumbnailQueue`, at most 2 in flight. The
+  thumbnail cache is invalidated when the page count changes (page inserted) or the theme flips.
 - **Tabs & panes**: `tabs: Vec<DocumentTab>` where `DocumentTab { id, title, path, session, worker,
   textures, pending, failed, failed_save_revision }` (one session + renderer + texture cache per
   tab) and `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. `split: bool`

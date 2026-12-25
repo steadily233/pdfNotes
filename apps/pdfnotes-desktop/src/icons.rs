@@ -53,6 +53,8 @@ pub enum Icon {
     Settings,
     /// Tray with an up arrow (export).
     Export,
+    /// Sidebar layout icon (toggle the page sidebar).
+    Sidebar,
     /// Half-filled circle (toggle dark mode).
     ThemeToggle,
     /// Empty page (blank page template).
@@ -372,6 +374,24 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([norm(rect, 0.50, 0.70), norm(rect, 0.50, 0.16)], stroke);
             painter.line_segment([norm(rect, 0.50, 0.16), norm(rect, 0.30, 0.36)], stroke);
             painter.line_segment([norm(rect, 0.50, 0.16), norm(rect, 0.70, 0.36)], stroke);
+        }
+        Icon::Sidebar => {
+            // Window frame with a narrow left column.
+            let frame = Rect::from_min_max(norm(rect, 0.10, 0.18), norm(rect, 0.90, 0.82));
+            painter.rect_stroke(
+                frame,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([norm(rect, 0.36, 0.18), norm(rect, 0.36, 0.82)], stroke);
+            // Three small page rows in the sidebar.
+            for y in [0.36, 0.50, 0.64] {
+                painter.line_segment(
+                    [norm(rect, 0.17, y), norm(rect, 0.29, y)],
+                    Stroke::new(1.2, color),
+                );
+            }
         }
         Icon::Settings => {
             painter.circle_stroke(rect.center(), rect.width() * 0.20, stroke);

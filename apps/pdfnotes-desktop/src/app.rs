@@ -25,6 +25,7 @@ use crate::icons::{self, Icon};
 use crate::ink_layer::{InkLayer, dark_ink_color};
 use crate::prefs::{self, WorkspacePrefs};
 use crate::theme;
+use crate::thumbnails::{self, ThumbnailQueue, ThumbnailWorker};
 use crate::worker::RenderWorker;
 
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
@@ -117,6 +118,19 @@ struct DocumentTab {
     /// Ink revision at which the last autosave failed; autosave is not retried
     /// for the same revision (manual save and new edits retry again).
     failed_save_revision: Option<u64>,
+    /// Page thumbnail textures (index = page), `None` until rendered; rebuilt
+    /// when the page count changes.
+    thumbnails: Vec<Option<egui::TextureHandle>>,
+    /// Page count the thumbnails were built for.
+    thumb_page_count: usize,
+    /// Background thumbnail renderer (shares the document's `PdfDocument`).
+    thumb_worker: ThumbnailWorker,
+    /// Pending thumbnail jobs.
+    thumb_queue: ThumbnailQueue,
+    /// Pages currently requested from the worker (at most a few at a time).
+    thumb_in_flight: usize,
+    /// Whether the last thumbnail poll reported that the theme changed.
+    thumb_theme_dark: bool,
 }
 
 impl DocumentTab {
@@ -126,6 +140,8 @@ impl DocumentTab {
             |name| name.to_string_lossy().into_owned(),
         );
         let worker = RenderWorker::spawn(session.pdf_arc(), ctx.clone());
+        let thumb_worker = ThumbnailWorker::spawn(session.pdf_arc(), ctx.clone());
+        let thumb_page_count = session.page_count();
         Self {
             id,
             title,
@@ -136,6 +152,12 @@ impl DocumentTab {
             pending: None,
             failed: None,
             failed_save_revision: None,
+            thumbnails: vec![None; thumb_page_count],
+            thumb_page_count,
+            thumb_worker,
+            thumb_queue: ThumbnailQueue::default(),
+            thumb_in_flight: 0,
+            thumb_theme_dark: theme::is_dark(ctx),
         }
     }
 
@@ -186,7 +208,47 @@ impl DocumentTab {
         (any_success, error)
     }
 
-    /// Keeps textures for visible pages up to date (one render in flight).
+    /// Drains finished thumbnail renders and keeps the thumbnail cache in sync
+    /// with the page count and theme.
+    fn poll_thumbnails(&mut self, ctx: &egui::Context) -> bool {
+        let page_count = self.session.page_count();
+        let dark = theme::is_dark(ctx);
+        let mut any = false;
+        if page_count != self.thumb_page_count || dark != self.thumb_theme_dark {
+            // Pages were inserted or the theme flipped: all thumbnails are stale.
+            self.thumbnails = vec![None; page_count];
+            self.thumb_page_count = page_count;
+            self.thumb_theme_dark = dark;
+            self.thumb_queue.clear();
+            self.thumb_in_flight = 0;
+        }
+        while let Some(done) = self.thumb_worker.try_recv() {
+            self.thumb_in_flight = self.thumb_in_flight.saturating_sub(1);
+            if let Ok(texture) = done.result
+                && done.page < self.thumbnails.len()
+            {
+                self.thumbnails[done.page] = Some(texture);
+                any = true;
+            }
+        }
+        // Feed the worker from the queue (bounded parallelism).
+        const MAX_IN_FLIGHT: usize = 2;
+        while self.thumb_in_flight < MAX_IN_FLIGHT
+            && let Some(page) = self.thumb_queue.pop()
+        {
+            if self.thumb_worker.submit(page) {
+                self.thumb_in_flight += 1;
+            } else {
+                break;
+            }
+        }
+        any
+    }
+
+    /// Whether a thumbnail for `page` is already rendered.
+    fn has_thumbnail(&self, page: usize) -> bool {
+        self.thumbnails.get(page).is_some_and(Option::is_some)
+    }
     fn request_renders(
         &mut self,
         ctx: &egui::Context,
@@ -281,6 +343,13 @@ pub struct PreviewApp {
     /// Export popover state: page range text ("1-3, 5"), format.
     export_pages_text: String,
     export_format: ExportFormat,
+    /// Left page sidebar visible (collapsible). Persisted in the workspace prefs.
+    sidebar_open: bool,
+    /// Scroll the sidebar to the current page on the next frame.
+    sidebar_scroll_to_current: bool,
+    /// Last observed current page per pane (to detect page changes from
+    /// scrolling/shortcuts and scroll the sidebar along).
+    last_page: [usize; 2],
     /// Retained rasterized ink layer per `(tab, page)`: committed strokes are
     /// rasterized once and updated incrementally; each frame draws one quad.
     ink_layers: HashMap<(u64, usize), InkLayer>,
@@ -319,6 +388,9 @@ impl PreviewApp {
             window_title: String::new(),
             export_pages_text: String::new(),
             export_format: ExportFormat::Pdf,
+            sidebar_open: true,
+            sidebar_scroll_to_current: false,
+            last_page: [usize::MAX; 2],
             ink_layers: HashMap::new(),
             zoom_change_at: 0.0,
             last_zoom: [0.0, 0.0],
@@ -355,6 +427,7 @@ impl PreviewApp {
                 opened.push(new_id);
             }
         }
+        self.sidebar_open = saved.sidebar_open;
         if opened.is_empty() {
             return;
         }
@@ -382,6 +455,7 @@ impl PreviewApp {
             tabs: self.tabs.iter().map(|tab| tab.path.clone()).collect(),
             focused,
             split: self.split,
+            sidebar_open: self.sidebar_open,
         }
     }
 
@@ -1241,8 +1315,17 @@ impl PreviewApp {
                         }
                     });
             }
-            // Split-screen toggle pinned to the right end of the bar.
+            // Sidebar + split-screen toggles pinned to the right end of the bar.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::icon_button(
+                    ui,
+                    Icon::Sidebar,
+                    self.sidebar_open,
+                    !self.tabs.is_empty(),
+                    "Toggle the page sidebar",
+                ) {
+                    self.sidebar_open = !self.sidebar_open;
+                }
                 if icons::icon_button(
                     ui,
                     Icon::SplitView,
@@ -1673,6 +1756,139 @@ impl PreviewApp {
                 None => tab.textures.clear(),
             }
         }
+    }
+
+    /// Left page sidebar: vertical list of page thumbnails. Clicking a
+    /// thumbnail scrolls the focused pane to that page. Thumbnails are
+    /// requested lazily for the visible part of the list.
+    fn sidebar(&mut self, _ctx: &egui::Context, ui: &mut egui::Ui) {
+        let Some(tab_id) = self.panes[self.focused_pane].tab else {
+            return;
+        };
+        // If the visible page changed since the last frame (page scroll,
+        // shortcuts, sidebar click), bring the current thumbnail into view.
+        let pane = self.focused_pane;
+        let current_now = self.panes[pane].state.current_page();
+        if self.last_page[pane] != current_now {
+            self.last_page[pane] = current_now;
+            self.sidebar_scroll_to_current = true;
+        }
+        let page_count = self.focused_state().page_count();
+        let current = self.focused_state().current_page();
+
+        // Request thumbnails for the visible list rows (and the current page).
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut jump_to: Option<usize> = None;
+                let mut visible: Vec<usize> = Vec::new();
+                let mut scroll_to_current = false;
+
+                if self.sidebar_scroll_to_current {
+                    self.sidebar_scroll_to_current = false;
+                    scroll_to_current = true;
+                }
+
+                for page in 0..page_count {
+                    let row_id = ui.make_persistent_id(("sidebar-row", tab_id, page));
+                    let mut rect = egui::Rect::NOTHING;
+                    ui.push_id(row_id, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let (thumb_rect, response) = ui.allocate_exact_size(
+                                egui::vec2(
+                                    thumbnails::THUMB_WIDTH_PX,
+                                    thumbnails::THUMB_WIDTH_PX * 1.414,
+                                ),
+                                egui::Sense::click(),
+                            );
+                            rect = thumb_rect;
+                            let texture = self
+                                .tab(tab_id)
+                                .and_then(|tab| tab.thumbnails.get(page))
+                                .and_then(|thumb| thumb.clone());
+                            let chosen = match texture {
+                                Some(texture) => {
+                                    let selected = page == current;
+                                    let stroke = if selected {
+                                        egui::Stroke::new(2.0, theme::c(ui.ctx()).accent)
+                                    } else {
+                                        egui::Stroke::new(1.0, theme::c(ui.ctx()).toolbar_border)
+                                    };
+                                    ui.painter().add(
+                                        theme::page_shadow(ui.ctx())
+                                            .as_shape(thumb_rect, egui::CornerRadius::same(2)),
+                                    );
+                                    ui.painter().image(
+                                        texture.id(),
+                                        thumb_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        thumb_rect,
+                                        egui::CornerRadius::same(2),
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    response
+                                }
+                                None => {
+                                    // Placeholder while the thumbnail renders.
+                                    ui.painter().rect_filled(
+                                        thumb_rect,
+                                        egui::CornerRadius::same(2),
+                                        theme::c(ui.ctx()).toolbar_border,
+                                    );
+                                    response
+                                }
+                            };
+                            ui.add_space(1.0);
+                            let label = ui.label(
+                                egui::RichText::new(format!("{}", page + 1))
+                                    .size(11.0)
+                                    .color(if page == current {
+                                        theme::c(ui.ctx()).accent
+                                    } else {
+                                        theme::c(ui.ctx()).text_weak
+                                    }),
+                            );
+                            if chosen.clicked() || label.clicked() {
+                                jump_to = Some(page);
+                            }
+                            if rect.intersects(ui.clip_rect()) {
+                                visible.push(page);
+                            }
+                            if scroll_to_current && page == current {
+                                ui.scroll_to_rect(thumb_rect, Some(egui::Align::Center));
+                            }
+                        });
+                    });
+                }
+
+                // Ask for missing thumbnails of the visible rows first.
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    let mut order =
+                        thumbnails::thumbnail_request_order(page_count, current, &visible);
+                    // Drop pages that already have a thumbnail, then queue the
+                    // rest (nearest first, bounded).
+                    let rendered: Vec<bool> =
+                        (0..page_count).map(|p| tab.has_thumbnail(p)).collect();
+                    order.retain(|page| !rendered.get(*page).copied().unwrap_or(true));
+                    order.truncate(24);
+                    for page in order {
+                        let ready = rendered.get(page).copied().unwrap_or(false);
+                        tab.thumb_queue.push(page, |_| ready);
+                    }
+                }
+
+                if let Some(page) = jump_to {
+                    self.focused_state_mut().goto_page(page);
+                    self.sidebar_scroll_to_current = true;
+                }
+            });
     }
 
     fn draw_pane(
@@ -2367,11 +2583,12 @@ impl eframe::App for PreviewApp {
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
-        // Drain render results for every tab.
+        // Drain render results for every tab (page rasters and thumbnails).
         let mut any_render_ok = false;
         let mut render_error = None;
         for tab in &mut self.tabs {
             let (success, error) = tab.poll_worker(ctx);
+            tab.poll_thumbnails(ctx);
             any_render_ok |= success;
             if render_error.is_none() {
                 render_error = error;
@@ -2398,6 +2615,24 @@ impl eframe::App for PreviewApp {
                     self.tab_bar(ui);
                 });
             canvas_top = response.response.rect.bottom();
+        }
+
+        // Collapsible left sidebar: one thumbnail per page, scrollable, click
+        // to jump. Shown when open and a document is focused.
+        if self.sidebar_open && self.focused_tab().is_some() {
+            egui::SidePanel::left("page-sidebar")
+                .resizable(true)
+                .default_width(128.0)
+                .width_range(96.0..=220.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::c(ctx).tab_bar_fill)
+                        .inner_margin(egui::Margin::symmetric(8, 8)),
+                )
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    self.sidebar(ctx, ui);
+                });
         }
 
         egui::CentralPanel::default()
@@ -2517,7 +2752,12 @@ fn toolbar_separator(ui: &mut egui::Ui) {
 /// Converts a rendered page (straight RGBA, white background) into an egui
 /// image; in dark mode the page is inverted (black paper, light text) and
 /// transparent pixels take the dark page background.
-fn page_color_image(width: usize, height: usize, rgba: &[u8], dark: bool) -> egui::ColorImage {
+pub(crate) fn page_color_image(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    dark: bool,
+) -> egui::ColorImage {
     if !dark {
         return egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
     }

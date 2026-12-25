@@ -26,6 +26,8 @@ pub struct WorkspacePrefs {
     pub focused: usize,
     /// Whether split view was active.
     pub split: bool,
+    /// Whether the page sidebar was open.
+    pub sidebar_open: bool,
 }
 
 /// Serializes `prefs` into its line-based text format.
@@ -38,6 +40,7 @@ pub fn encode(prefs: &WorkspacePrefs) -> String {
     out.push('\n');
     out.push_str(&format!("focused {}\n", prefs.focused));
     out.push_str(&format!("split {}\n", u8::from(prefs.split)));
+    out.push_str(&format!("sidebar {}\n", u8::from(prefs.sidebar_open)));
     for path in &prefs.tabs {
         out.push_str(&format!("tab {}\n", path.display()));
     }
@@ -57,6 +60,8 @@ pub fn decode(text: &str) -> Option<WorkspacePrefs> {
             prefs.focused = rest.trim().parse().ok()?;
         } else if let Some(rest) = line.strip_prefix("split ") {
             prefs.split = rest.trim() == "1";
+        } else if let Some(rest) = line.strip_prefix("sidebar ") {
+            prefs.sidebar_open = rest.trim() == "1";
         } else if let Some(rest) = line.strip_prefix("tab ")
             && !rest.is_empty()
         {
@@ -65,6 +70,9 @@ pub fn decode(text: &str) -> Option<WorkspacePrefs> {
     }
     if prefs.focused >= prefs.tabs.len() {
         prefs.focused = 0;
+    }
+    if !text.contains("sidebar ") {
+        prefs.sidebar_open = true;
     }
     Some(prefs)
 }
@@ -139,6 +147,7 @@ mod tests {
             ],
             focused: 1,
             split: true,
+            sidebar_open: true,
         };
 
         let decoded = decode(&encode(&prefs)).unwrap();
@@ -179,6 +188,7 @@ mod tests {
             tabs: vec![PathBuf::from("/tmp/one.pdf")],
             focused: 0,
             split: false,
+            sidebar_open: true,
         };
 
         save_to(&path, &prefs);
