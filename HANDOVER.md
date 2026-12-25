@@ -218,9 +218,10 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
 
 ## 6. Known limitations / gotchas
 
-- **Desktop app is macOS/Windows/Linux only** — the mobile shells (Android Compose / iOS SwiftUI)
-  do not exist yet, but the FFI facade **`notes-ffi` (UniFFI) exists** (Session + Viewer over the
-  cores, Kotlin/Swift bindings generate); no Android SDK/NDK or Xcode on this machine yet.
+- **Desktop app is macOS/Windows/Linux only** — `notes-ffi` (UniFFI facade: Session + Viewer,
+  Kotlin/Swift bindings generate) and a **minimal Android Compose shell** (`apps/pdfnotes-android`,
+  built by `scripts/android-apk.sh` / `.github/workflows/android.yml`) exist; the iOS shell is not
+  written yet. No Android SDK/NDK or Xcode on this machine yet (the workflow installs them on CI).
 - Highlighter text snap is a **line-box heuristic** for horizontal text; rotated/vertical text gives
   odd boxes; scanned pages have no text lines (no OCR). The live preview shows the snapped result
   while dragging.
@@ -245,11 +246,11 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
 
 ## 7. Next steps (suggested order)
 
-1. **Mobile**: `notes-ffi` (UniFFI facade) is DONE — `Session` + `Viewer` + `core_version()`,
-   bindings via `uniffi-bindgen`. Still to build: the Android (Kotlin/Compose, SAF, `MotionEvent`
-   with historical samples + pressure, bitmap or GPU surface) and iOS (SwiftUI, PencilKit capture +
-   `UITouch` coalesced/predicted) shells; install Android SDK/NDK + `cargo-ndk` and Xcode; then
-   per-release APK / IPA assets on GitHub (no stores needed).
+1. **Mobile**: `notes-ffi` (UniFFI facade) is DONE, and the Android shell exists
+   (`apps/pdfnotes-android`, APK built by `.github/workflows/android.yml` → release asset). Next:
+   polish the Android shell (multi-page scroll via `Viewer`, pressure from `MotionEvent`, page
+   indicator, save back to the picked SAF `DocumentFile`), write the iOS SwiftUI shell (same FFI,
+   `uniffi-bindgen --language swift`), then per-release APK/IPA assets on GitHub (no stores).
 2. **Polish**: per-document settings persistence; colour picker; text tool (free text
    annotations) — only if it fits the one-file-format rule; page overlay/thumbnails polish.
 3. **Release**: regenerate release notes/SHA; maybe sign the Windows exe; test the exe on a real

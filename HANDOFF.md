@@ -15,7 +15,24 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: notes-ffi (UniFFI facade for the mobile shells)
+### Latest change: Android APK pipeline + Android shell
+
+- `apps/pdfnotes-android/` (Kotlin/Compose, Gradle 8.10/AGP 8.7/Kotlin 2.0, minSdk 26, JNA):
+  `MainActivity` (SAF VIEW intent) + `NotesScreen` (toolbar, `ActivityResultContracts.OpenDocument`
+  picker, canvas painting a `Bitmap` from `Session.renderPageWithAnnotations`, touches forwarded as
+  `PointerEvent`s, undo/redo, save via `Session.save()`).
+- `.github/workflows/android.yml`: installs NDK 27 + cargo-ndk + JDK 17 + Gradle; builds
+  `libnotes_ffi.so` for arm64-v8a/armeabi-v7a/x86_64 into `jniLibs`, generates the Kotlin bindings
+  from the `.so`, builds the APK (release-signed when `ANDROID_KEYSTORE_BASE64` +
+  `ANDROID_KEYSTORE_PASSWORD`/`ANDROID_KEY_ALIAS`/`ANDROID_KEY_PASSWORD` secrets exist, otherwise
+  debug-signed), uploads the artifact and attaches `pdfnotes-android.apk` to the v0.1.0 release.
+- `scripts/android-apk.sh`: the same pipeline locally (needs `ANDROID_HOME`, `cargo-ndk`, Gradle).
+- `cargo check -p notes-ffi --target aarch64-linux-android` passes (target installed locally).
+- Not verifiable on this Mac: no Android SDK/NDK and no Gradle → the Kotlin project has never been
+  compiled; the workflow does that on CI. The iOS shell is still to do (same FFI, Swift bindings
+  generate: `uniffi-bindgen --language swift`).
+
+### Previous change: notes-ffi (UniFFI facade for the mobile shells)
 
 - New crate `crates/notes-ffi` (`notes_ffi` lib + `uniffi-bindgen` bin): UDL `src/notes_ffi.udl` +
   thin `Session` (PDF + ink + renderer + autosave behind a `Mutex`, `&self` methods as UniFFI

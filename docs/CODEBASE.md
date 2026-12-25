@@ -498,6 +498,13 @@ one undo step per erase gesture).
   (`uniffi` feature `cli` in the crate; `unsafe_code` is only relaxed for the generated scaffolding —
   `#![allow(unsafe_code)]` at the top of `lib.rs`).
 
+Android shell (`apps/pdfnotes-android/`): Kotlin/Compose project (`MainActivity`, `NotesScreen` —
+toolbar, SAF picker, canvas painting a `Bitmap` from `Session.renderPageWithAnnotations`, touches
+as `PointerEvent`s) using the UniFFI bindings (`uniffi.notes_ffi`, JNA). The Rust library is built
+per ABI into `app/src/main/jniLibs/<abi>/libnotes_ffi.so` by `scripts/android-apk.sh` (needs
+`cargo-ndk` + Android SDK/NDK + Gradle) and by `.github/workflows/android.yml`, which attaches the
+APK to the `v0.1.0` release on `main` (`pdfnotes-android.apk`).
+
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
 
