@@ -369,8 +369,9 @@ one undo step per erase gesture).
 - **Tabs & panes**: `tabs: Vec<DocumentTab>` where `DocumentTab { id, title, path, session, worker,
   textures, pending, failed, failed_save_revision }` (one session + renderer + texture cache per
   tab) and `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. `split: bool`
-  shows pane 0 (left) and pane 1 (right) side by side, separated by a 6 px draggable divider
-  (`split_ratio`, clamped 0.15..=0.85); each pane has its own camera, and both panes may show the
+  shows pane 0 (left) and pane 1 (right) adjacent, separated by a single 1 px draggable divider line on
+  the seam (3 px accent while hovered/dragged; `split_ratio`, clamped 0.15..=0.85; the vertical
+  scrollbars move to the outer edges while split); each pane has its own camera, and both panes may show the
   same tab (shared ink, independent scroll/zoom). Split can be enabled with a single tab (same
   document in both panes) and stays on across tab closes as long as any tab remains. The focused
   pane gets a subtle accent frame (`theme::FOCUS_BORDER`) and receives toolbar actions, shortcuts

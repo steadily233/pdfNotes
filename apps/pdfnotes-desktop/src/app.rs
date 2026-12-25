@@ -1913,21 +1913,25 @@ impl PreviewApp {
             return;
         }
         if self.split && rect.width() > 160.0 {
-            const GAP: f32 = 6.0;
-            let usable = (rect.width() - GAP).max(1.0);
-            let left_width = (usable * self.split_ratio).clamp(80.0, (usable - 80.0).max(80.0));
+            // The two panes are adjacent (no gap): the single divider line is
+            // drawn on top of the seam, and there are no per-pane borders or
+            // inner scrollbars, so the middle shows exactly one line.
+            let left_width =
+                (rect.width() * self.split_ratio).clamp(80.0, (rect.width() - 80.0).max(80.0));
             let left = egui::Rect::from_min_size(rect.min, egui::vec2(left_width, rect.height()));
-            let divider_rect = egui::Rect::from_min_size(
-                egui::pos2(rect.min.x + left_width, rect.min.y),
-                egui::vec2(GAP, rect.height()),
-            );
             let right = egui::Rect::from_min_size(
-                egui::pos2(divider_rect.max.x, rect.min.y),
-                egui::vec2(rect.width() - left_width - GAP, rect.height()),
+                egui::pos2(left.max.x, rect.min.y),
+                egui::vec2(rect.width() - left_width, rect.height()),
             );
 
-            // Interaction is registered inside the gap, which belongs to
-            // neither pane, so dragging the divider never draws on a page.
+            // Interaction is registered on a narrow strip centred on the seam
+            // (drawn above the panes' interaction via `interact` on the parent
+            // ui, so a drag anywhere on the seam resizes the panes).
+            let seam_x = left.max.x.round();
+            let divider_rect = egui::Rect::from_min_size(
+                egui::pos2(seam_x - 4.0, rect.min.y),
+                egui::vec2(8.0, rect.height()),
+            );
             let divider = ui.interact(
                 divider_rect,
                 egui::Id::new("split-divider"),
@@ -1947,17 +1951,13 @@ impl PreviewApp {
             self.draw_pane(ctx, ui, 1, right);
 
             let painter = ui.painter();
-            // One single, crisp divider line centred in the gap (wider when
-            // hovered/dragged). No border around the focused pane on the
-            // divider side, so the middle stays a clean single line.
-            let center_x = divider_rect.center().x.round();
-            let line = egui::Rect::from_min_max(
-                egui::pos2(center_x - 0.5, divider_rect.min.y),
-                egui::pos2(center_x + 0.5, divider_rect.max.y),
-            );
+            // One single, crisp divider line on the seam (wider when hovered
+            // or dragged).
             let thickness = if divider_active { 3.0 } else { 1.0 };
-            let line =
-                egui::Rect::from_center_size(line.center(), egui::vec2(thickness, line.height()));
+            let line = egui::Rect::from_min_max(
+                egui::pos2(seam_x - thickness / 2.0, rect.min.y),
+                egui::pos2(seam_x + thickness / 2.0, rect.max.y),
+            );
             painter.rect_filled(
                 line,
                 egui::CornerRadius::ZERO,
@@ -1967,14 +1967,6 @@ impl PreviewApp {
                     p.toolbar_border
                 },
             );
-            // Subtle focus indicator: a thin accent line on the outer edge of
-            // the focused pane only (top edge), never doubling the divider.
-            let focused_rect = if self.focused_pane == 0 { left } else { right };
-            let top_line = egui::Rect::from_min_max(
-                egui::pos2(focused_rect.min.x, focused_rect.min.y),
-                egui::pos2(focused_rect.max.x, focused_rect.min.y + 2.0),
-            );
-            painter.rect_filled(top_line, egui::CornerRadius::ZERO, p.focus_border);
         } else {
             self.draw_pane(ctx, ui, 0, rect);
         }

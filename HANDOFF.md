@@ -117,6 +117,14 @@ the visible region leaves the 50 % margin (coarse raster shown meanwhile).
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: single split divider
+
+- The two split panes are now adjacent (no 6 px gap): exactly one 1 px divider line is drawn on the
+  seam (3 px accent while hovered/dragged). Removed the focus frame (`theme::Palette::focus_border`
+  field gone) and (earlier) moved the vertical scrollbars to the outer edges of the panes, so no
+  per-pane border or scrollbar sits next to the centre line.
+- Tests: 386 total.
+
 ### Latest change: UI details + fineliner (second agent work)
 
 - **Fineliner / constant-width pen** (`Tool::FixedPen`, `StrokeKind::FixedPen`,
@@ -133,7 +141,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   `PdfDocument::text_lines`/`render_page_region`, `highlight::snap_highlighter_to_lines`.
 - Tests: 386 total.
 
-### Latest change: Windows exe resources (AV false-positive mitigation)
+### Previous change: Windows exe resources (AV false-positive mitigation)
 
 - Windows builds embed an application **manifest** (asInvoker, PerMonitorV2 DPI awareness, supported
   OS list, Common-Controls v6), a **version resource** (ProductName, FileDescription, FileVersion,

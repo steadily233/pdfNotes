@@ -123,8 +123,6 @@ pub struct Palette {
     pub scrollbar_handle: Color32,
     /// Scrollbar handle while hovered or dragged.
     pub scrollbar_handle_active: Color32,
-    /// Accent frame around the focused pane while split.
-    pub focus_border: Color32,
     /// Background of the docked tab bar.
     pub tab_bar_fill: Color32,
     /// Background of a tab shown in the non-focused split pane.
@@ -159,7 +157,6 @@ pub fn c(ctx: &egui::Context) -> Palette {
             scrollbar_track: Color32::from_black_alpha(12),
             scrollbar_handle: Color32::from_black_alpha(70),
             scrollbar_handle_active: Color32::from_black_alpha(120),
-            focus_border: Color32::from_rgba_unmultiplied(0x2F, 0x7B, 0xF6, 150),
             tab_bar_fill: Color32::from_rgb(0xF1, 0xF2, 0xF5),
             tab_secondary_fill: Color32::from_rgb(0xEC, 0xEF, 0xF4),
             error_text: Color32::from_rgb(0xB4, 0x2B, 0x2B),
@@ -185,7 +182,6 @@ pub fn c(ctx: &egui::Context) -> Palette {
             scrollbar_track: Color32::from_black_alpha(10),
             scrollbar_handle: Color32::from_black_alpha(60),
             scrollbar_handle_active: Color32::from_rgb(0xB0, 0x6A, 0x3A),
-            focus_border: Color32::from_rgba_unmultiplied(0xB0, 0x6A, 0x3A, 150),
             tab_bar_fill: Color32::from_rgb(0xE6, 0xDF, 0xD0),
             tab_secondary_fill: Color32::from_rgb(0xF0, 0xEA, 0xDC),
             error_text: Color32::from_rgb(0xA8, 0x3E, 0x2E),
@@ -213,7 +209,6 @@ pub fn c(ctx: &egui::Context) -> Palette {
             scrollbar_track: Color32::from_white_alpha(10),
             scrollbar_handle: Color32::from_white_alpha(55),
             scrollbar_handle_active: Color32::from_rgb(0x7A, 0xA2, 0xF7),
-            focus_border: Color32::from_rgba_unmultiplied(0x7A, 0xA2, 0xF7, 160),
             tab_bar_fill: Color32::from_rgb(0x16, 0x16, 0x1E),
             tab_secondary_fill: Color32::from_rgb(0x29, 0x2E, 0x42),
             error_text: Color32::from_rgb(0xF7, 0x76, 0x8E),
