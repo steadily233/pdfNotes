@@ -15,7 +15,7 @@ portable Rust shared with the future mobile shells.
 
 The Windows build is published as a GitHub release asset:
 **[pdfnotes-desktop-windows-x64.exe (v0.1.0)](https://github.com/steadily233/pdfNotes/releases/download/v0.1.0/pdfnotes-desktop-windows-x64.exe)**
-(SHA-256 `bd81b2e5048a6c6e56ce178fc395478133c62577ef0912c9435a73cc1d69b8fe`). The repository is
+(SHA-256 `c68f69596ec0f8096b21612ae6c2e85ea5e35ba637b0563fe5ae2148ed9202e1`). The repository is
 private, so sign in to GitHub to download. The exe is unsigned; if SmartScreen/Defender warns,
 choose "More info → Run anyway".
 
