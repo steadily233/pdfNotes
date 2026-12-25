@@ -2559,18 +2559,21 @@ impl PreviewApp {
             }
         }
 
-        // Thin vertical bar at the right edge.
+        // Thin vertical bar. In split view the scrollbars move to the outer
+        // edges of the workspace (left pane: left edge, right pane: right
+        // edge) so they never sit right next to the centre divider (which
+        // looked like two vertical lines in the middle).
+        let bar_on_left = self.split && pane_index == 0;
         let max_scroll = self.panes[pane_index].state.max_scroll_pt();
         if max_scroll > 0.0 {
+            let bar_x = if bar_on_left {
+                canvas_rect.min.x + BAR_MARGIN
+            } else {
+                canvas_rect.max.x - BAR_MARGIN - BAR_THICKNESS
+            };
             let track = egui::Rect::from_min_max(
-                egui::pos2(
-                    canvas_rect.max.x - BAR_MARGIN - BAR_THICKNESS,
-                    canvas_rect.min.y + BAR_MARGIN,
-                ),
-                egui::pos2(
-                    canvas_rect.max.x - BAR_MARGIN,
-                    canvas_rect.max.y - BAR_MARGIN,
-                ),
+                egui::pos2(bar_x, canvas_rect.min.y + BAR_MARGIN),
+                egui::pos2(bar_x + BAR_THICKNESS, canvas_rect.max.y - BAR_MARGIN),
             );
             let zoom = self.panes[pane_index].state.zoom();
             let content_height_px = self.panes[pane_index].state.content_height_pt() * zoom;
