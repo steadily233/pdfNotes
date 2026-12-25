@@ -81,32 +81,6 @@ fun NotesScreen(activity: ComponentActivity, initialBytes: ByteArray?) {
     var viewportHeight by remember { mutableStateOf(1f) }
     val touch = remember { TouchState() }
 
-    fun open(bytes: ByteArray, uri: Uri?) {
-        scope.launch {
-            try {
-                val s = withContext(Dispatchers.Default) { Session(bytes) }
-                session = s
-                documentUri = uri
-                val sizes = mutableListOf<Float>()
-                for (i in 0 until s.pageCount().toInt()) {
-                    val info = s.page(i.toUInt())
-                    sizes.add(info.widthPt)
-                    sizes.add(info.heightPt)
-                }
-                val v = withContext(Dispatchers.Default) { Viewer(sizes) }
-                viewer = v
-                s.setInkPage(0u)
-                pageCount = s.pageCount()
-                currentPage = 0u
-                pageBitmaps.clear()
-                status = "Opened ${s.pageCount()} pages"
-                renderPage(s, 0u)
-            } catch (e: Exception) {
-                status = "Open failed: ${e.message}"
-            }
-        }
-    }
-
     /** Renders one page (with the ink annotations) into the bitmap cache. */
     fun renderPage(s: Session, page: UInt) {
         scope.launch {
@@ -141,6 +115,32 @@ fun NotesScreen(activity: ComponentActivity, initialBytes: ByteArray?) {
         val visible = v.visiblePages() + v.currentPage()
         for (page in visible) {
             if (!pageBitmaps.containsKey(page)) renderPage(s, page)
+        }
+    }
+
+    fun open(bytes: ByteArray, uri: Uri?) {
+        scope.launch {
+            try {
+                val s = withContext(Dispatchers.Default) { Session(bytes) }
+                session = s
+                documentUri = uri
+                val sizes = mutableListOf<Float>()
+                for (i in 0 until s.pageCount().toInt()) {
+                    val info = s.page(i.toUInt())
+                    sizes.add(info.widthPt)
+                    sizes.add(info.heightPt)
+                }
+                val v = withContext(Dispatchers.Default) { Viewer(sizes) }
+                viewer = v
+                s.setInkPage(0u)
+                pageCount = s.pageCount()
+                currentPage = 0u
+                pageBitmaps.clear()
+                status = "Opened ${s.pageCount()} pages"
+                renderPage(s, 0u)
+            } catch (e: Exception) {
+                status = "Open failed: ${e.message}"
+            }
         }
     }
 
@@ -243,7 +243,7 @@ fun NotesScreen(activity: ComponentActivity, initialBytes: ByteArray?) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(status, modifier = Modifier.padding(2.dp))
-            Text("${currentPage + 1} / $pageCount", modifier = Modifier.padding(2.dp))
+            Text("${currentPage + 1u} / $pageCount", modifier = Modifier.padding(2.dp))
         }
 
         // --- canvas ---------------------------------------------------------
