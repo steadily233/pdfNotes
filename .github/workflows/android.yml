@@ -57,13 +57,15 @@ jobs:
             -o apps/pdfnotes-android/app/src/main/jniLibs \
             build --release -p notes-ffi
 
-      # Generate the UniFFI Kotlin bindings from the aarch64 .so that
-      # `cargo ndk` just built (the bindings are architecture independent; the
-      # library only needs to carry the UniFFI metadata).
+      # Generate the UniFFI Kotlin bindings from an unstripped host build: the
+      # UniFFI metadata lives in a custom section that the release profile's
+      # `strip = true` removes (so the cargo-ndk .so cannot be used). The
+      # bindings are architecture independent.
       - name: Generate Kotlin bindings
         run: |
-          cargo run --release -p notes-ffi --bin uniffi-bindgen -- generate \
-            --library apps/pdfnotes-android/app/src/main/jniLibs/arm64-v8a/libnotes_ffi.so \
+          cargo build -p notes-ffi --lib
+          cargo run -p notes-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libnotes_ffi.so \
             --language kotlin \
             --out-dir apps/pdfnotes-android/app/src/main/java
 
