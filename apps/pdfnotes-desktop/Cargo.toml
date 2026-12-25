@@ -20,6 +20,8 @@ pdfnotes-pdf.workspace = true
 pdfnotes-session.workspace = true
 eframe = "0.33"
 vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
+png = "0.18"
+jpeg-decoder = "0.3"
 rfd = "0.18"
 
 [lints]

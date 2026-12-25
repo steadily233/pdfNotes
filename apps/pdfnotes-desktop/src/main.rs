@@ -25,6 +25,7 @@
 
 mod app;
 mod icons;
+mod image_decode;
 mod ink_layer;
 mod prefs;
 mod theme;

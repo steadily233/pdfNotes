@@ -14,6 +14,7 @@ pdfnotes-ink.workspace = true
 pdfnotes-pdf.workspace = true
 
 [dev-dependencies]
+png = "0.18"
 pdfnotes-testkit.workspace = true
 tempfile.workspace = true
 

@@ -53,6 +53,8 @@ pub enum Icon {
     Settings,
     /// Tray with an up arrow (export).
     Export,
+    /// Picture frame with mountains (insert image).
+    Image,
     /// Sidebar layout icon (toggle the page sidebar).
     Sidebar,
     /// Empty page (blank page template).
@@ -346,6 +348,27 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             painter.line_segment([norm(rect, 0.36, 0.62), norm(rect, 0.66, 0.62)], stroke);
             painter.line_segment([norm(rect, 0.51, 0.47), norm(rect, 0.51, 0.77)], stroke);
+        }
+        Icon::Image => {
+            let frame = Rect::from_min_max(norm(rect, 0.12, 0.20), norm(rect, 0.88, 0.80));
+            painter.rect_stroke(
+                frame,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            // Two mountain peaks and a sun.
+            painter.add(Shape::line(
+                vec![
+                    norm(rect, 0.16, 0.74),
+                    norm(rect, 0.40, 0.46),
+                    norm(rect, 0.56, 0.62),
+                    norm(rect, 0.68, 0.52),
+                    norm(rect, 0.84, 0.74),
+                ],
+                Stroke::new(1.4, color),
+            ));
+            painter.circle_filled(norm(rect, 0.72, 0.34), 2.1, color);
         }
         Icon::Export => {
             painter.line_segment([norm(rect, 0.18, 0.74), norm(rect, 0.18, 0.88)], stroke);

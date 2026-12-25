@@ -127,3 +127,133 @@ fn inserted_and_notebook_pages_export_cleanly() {
     assert!(non_white(&rendered(bytes.clone(), 0)) > 1000, "grid page");
     assert_eq!(non_white(&rendered(bytes, 1)), 0, "blank page");
 }
+
+// --- images ------------------------------------------------------------------
+
+mod image_tests {
+    use super::*;
+    use pdfnotes_ink::{ImageElement, ImageFormat, InkCanvas, InkPoint, StrokeId};
+
+    fn png_1x1() -> Vec<u8> {
+        // Minimal PNG: signature + IHDR (1x1) + IDAT (one row, filter 0, RGBA
+        // white) + IEND. Built with the png encoder for correctness.
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+                ])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        bytes
+    }
+
+    fn image_element(id: u64, page: usize) -> ImageElement {
+        ImageElement {
+            id: StrokeId::new(id),
+            page,
+            origin: InkPoint::new(50.0, 60.0),
+            width_pt: 120.0,
+            height_pt: 90.0,
+            pixel_width: 2,
+            pixel_height: 2,
+            data: png_1x1(),
+            format: ImageFormat::Png,
+        }
+    }
+
+    #[test]
+    fn an_image_is_written_as_an_annotation_and_read_back_losslessly() {
+        let mut pdf = AnnotatedPdf::open(doc_with_three_pages()).unwrap();
+        let image = image_element(5, 1);
+
+        pdf.write_images(std::slice::from_ref(&image)).unwrap();
+        let bytes = pdf.save().unwrap();
+
+        let reopened = AnnotatedPdf::open(bytes.clone()).unwrap();
+        let images = reopened.read_images().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, StrokeId::new(5));
+        assert_eq!(images[0].page, 1);
+        assert_eq!(images[0].origin, image.origin);
+        assert_eq!(images[0].width_pt, image.width_pt);
+        assert_eq!(images[0].height_pt, image.height_pt);
+        assert_eq!(
+            images[0].data, image.data,
+            "image bytes survive the roundtrip"
+        );
+
+        // The exported/rendered PDF shows the image on the page.
+        let rendered = rendered(bytes, 1);
+        assert!(
+            non_white(&rendered) > 100,
+            "image pixels visible in the render"
+        );
+    }
+
+    #[test]
+    fn reading_into_a_canvas_loads_images_and_strokes_together() {
+        let mut pdf = AnnotatedPdf::open(doc_with_three_pages()).unwrap();
+        let pen = Stroke {
+            id: StrokeId::new(1),
+            page: 0,
+            style: StrokeStyle::PEN,
+            points: vec![InkPoint::new(10.0, 10.0), InkPoint::new(60.0, 40.0)],
+            pressures: Vec::new(),
+            sharp: false,
+        };
+        pdf.write_annotations(std::slice::from_ref(&pen)).unwrap();
+        pdf.write_images(&[image_element(7, 0)]).unwrap();
+        let bytes = pdf.save().unwrap();
+
+        let reopened = AnnotatedPdf::open(bytes).unwrap();
+        let mut canvas = InkCanvas::new(0);
+        reopened.read_into_canvas(&mut canvas).unwrap();
+        assert_eq!(canvas.strokes().len(), 1);
+        assert_eq!(canvas.images().len(), 1);
+        assert_eq!(canvas.images()[0].id, StrokeId::new(7));
+    }
+
+    #[test]
+    fn rewriting_images_replaces_old_ones_without_duplicates() {
+        let mut pdf = AnnotatedPdf::open(doc_with_three_pages()).unwrap();
+        pdf.write_images(&[image_element(1, 0), image_element(2, 0)])
+            .unwrap();
+        pdf.write_images(&[image_element(2, 0)]).unwrap();
+        let bytes = pdf.save().unwrap();
+
+        let images = AnnotatedPdf::open(bytes).unwrap().read_images().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, StrokeId::new(2));
+    }
+
+    #[test]
+    fn images_and_ink_coexist_on_the_same_page() {
+        let mut pdf = AnnotatedPdf::open(doc_with_three_pages()).unwrap();
+        let pen = Stroke {
+            id: StrokeId::new(1),
+            page: 0,
+            style: StrokeStyle::PEN,
+            points: vec![InkPoint::new(10.0, 10.0), InkPoint::new(60.0, 40.0)],
+            pressures: Vec::new(),
+            sharp: false,
+        };
+        pdf.write_annotations(&[pen]).unwrap();
+        pdf.write_images(&[image_element(2, 0)]).unwrap();
+        pdf.write_annotations(&[]).unwrap();
+        let bytes = pdf.save().unwrap();
+
+        let format = AnnotatedPdf::open(bytes.clone()).unwrap();
+        assert!(format.read_annotations().unwrap().is_empty(), "ink removed");
+        assert_eq!(
+            format.read_images().unwrap().len(),
+            1,
+            "image survives ink rewrite"
+        );
+    }
+}

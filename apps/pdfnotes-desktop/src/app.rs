@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use pdfnotes_core::PageSize;
 use pdfnotes_ink::{
-    ERASER_RADIUS_PT, EraserMode, InkCanvas, InkPoint, Outline, ShapeKind, StrokeSize, Tool,
-    palettes, stroke_outline,
+    ERASER_RADIUS_PT, EraserMode, ImageElement, InkCanvas, InkPoint, Outline, ShapeKind, StrokeId,
+    StrokeSize, Tool, palettes, stroke_outline,
 };
 use pdfnotes_session::{PageTemplate, Session};
 use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
 
 use crate::icons::{self, Icon};
+use crate::image_decode;
 use crate::ink_layer::{InkLayer, dark_ink_color};
 use crate::prefs::{self, WorkspacePrefs};
 use crate::theme;
@@ -359,6 +360,9 @@ pub struct PreviewApp {
     /// Retained rasterized ink layer per `(tab, page)`: committed strokes are
     /// rasterized once and updated incrementally; each frame draws one quad.
     ink_layers: HashMap<(u64, usize), InkLayer>,
+    /// Cached GPU textures for image elements: `(tab id, image id)` -> (data
+    /// pointer-ish signature, texture). Loaded once per image, drawn as a quad.
+    image_textures: HashMap<(u64, StrokeId), (u64, egui::TextureHandle)>,
     /// Time (seconds, shell clock) of the last zoom change; page rasters and
     /// ink layer scales are re-rendered once zooming settles.
     zoom_change_at: f64,
@@ -398,6 +402,7 @@ impl PreviewApp {
             sidebar_scroll_to_current: false,
             last_page: [usize::MAX; 2],
             ink_layers: HashMap::new(),
+            image_textures: HashMap::new(),
             zoom_change_at: 0.0,
             last_zoom: [0.0, 0.0],
             last_workspace: String::new(),
@@ -809,6 +814,10 @@ impl PreviewApp {
         }
         if command && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_all("Saved");
+            return;
+        }
+        if command && ctx.input(|i| i.key_pressed(egui::Key::I)) {
+            self.insert_image_dialog(ctx);
             return;
         }
         if command && ctx.input(|i| i.key_pressed(egui::Key::W)) {
@@ -1405,6 +1414,17 @@ impl PreviewApp {
         ) {
             self.popover = Popover::AddPage;
         }
+        if settings_action(
+            ui,
+            Icon::Image,
+            "Insert image…",
+            "Place a PNG or JPEG image (screenshot) on the current page (Cmd/Ctrl+I)",
+            has_document,
+            p,
+        ) {
+            self.popover = Popover::None;
+            self.insert_image_dialog(ctx);
+        }
 
         // --- Drawing --------------------------------------------------------
         ui.add_space(6.0);
@@ -1638,6 +1658,69 @@ impl PreviewApp {
 
     /// Inserts a new page (blank or grid) after the focused pane's current
     /// page and refreshes the views, rasterizer and ink state.
+    /// Asks for an image file (PNG/JPEG) and places it centred on the current
+    /// page (about 60 % of the page width, aspect ratio kept). The image
+    /// becomes a selectable element: the lasso can move/scale/delete it, the
+    /// object eraser removes it. Saved into the PDF as an image annotation.
+    fn insert_image_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.error = Some(format!("Could not read {}: {err}", path.display()));
+                return;
+            }
+        };
+        let Some((format, pixel_width, pixel_height)) =
+            image_decode::image_element_from_bytes(bytes.clone())
+        else {
+            self.error = Some(format!(
+                "Unsupported image: {} (use PNG or JPEG)",
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            ));
+            return;
+        };
+        let pane = self.focused_pane;
+        let Some(tab_id) = self.panes[pane].tab else {
+            return;
+        };
+        let page = self.panes[pane].state.current_page();
+        let Some(page_size) = self.panes[pane].state.page_size(page) else {
+            return;
+        };
+        let (origin, width_pt, height_pt) =
+            pdfnotes_ink::image::centered_placement(page_size, pixel_width, pixel_height, 0.6);
+        let image = ImageElement {
+            id: StrokeId::new(0),
+            page,
+            origin,
+            width_pt,
+            height_pt,
+            pixel_width,
+            pixel_height,
+            data: bytes,
+            format,
+        };
+        if let Some(tab) = self.tab_mut(tab_id) {
+            let ink = tab.session.ink_mut();
+            ink.set_page(page);
+            ink.add_image(image, page_size);
+            // Keep the lasso tool for moving/scaling the new image right away.
+            ink.set_tool(Tool::Lasso);
+        }
+        self.error = None;
+        self.status = Some(("Image inserted".to_string(), self.now_secs));
+        let _ = ctx;
+    }
+
     fn insert_page(&mut self, template: PageTemplate, ctx: &egui::Context) {
         let now = self.now_ms(ctx);
         let pane = self.focused_pane;
@@ -2093,6 +2176,7 @@ impl PreviewApp {
                     egui::Color32::WHITE,
                 );
             }
+            self.paint_images(ctx, &painter, tab_id, pane_index, page, page_rect);
             self.paint_ink_overlays(&painter, tab_id, pane_index, page, page_rect);
         }
 
@@ -2507,6 +2591,59 @@ impl PreviewApp {
         }
     }
 
+    /// Paints the raster images placed on one page, each as one textured quad
+    /// (the texture is loaded once per image and cached).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_images(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        tab_id: u64,
+        pane_index: usize,
+        page: usize,
+        page_rect: egui::Rect,
+    ) {
+        let Some(page_size) = self.panes[pane_index].state.page_size(page) else {
+            return;
+        };
+        let scale = page_rect.width() / page_size.width_pt().max(1.0);
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        // Snapshot the image list to avoid holding a borrow on `tab` while
+        // inserting into the texture cache.
+        let images: Vec<ImageElement> = tab.session.ink().images_on_page(page).cloned().collect();
+        for image in images {
+            let signature = image_signature(&image);
+            let key = (tab_id, image.id);
+            let needs_load = self
+                .image_textures
+                .get(&key)
+                .is_none_or(|(cached, _)| *cached != signature);
+            if needs_load {
+                if let Some(texture) = load_image_texture(ctx, &image) {
+                    self.image_textures.insert(key, (signature, texture));
+                }
+            }
+            if let Some((_, texture)) = self.image_textures.get(&key) {
+                let min = egui::pos2(
+                    page_rect.min.x + image.origin.x * scale,
+                    page_rect.min.y + image.origin.y * scale,
+                );
+                let rect = egui::Rect::from_min_size(
+                    min,
+                    egui::vec2(image.width_pt * scale, image.height_pt * scale),
+                );
+                painter.image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+    }
+
     /// Paints the vector ink preview (active stroke) and selection overlays
     /// for one page. Committed strokes live in the retained ink layer texture.
     fn paint_ink_overlays(
@@ -2593,6 +2730,24 @@ impl PreviewApp {
                     continue;
                 };
                 let pad_pt = stroke.style.width_pt / 2.0 + 2.0 / zoom.max(f32::EPSILON);
+                let bounds = egui::Rect::from_min_max(
+                    to_screen(&InkPoint::new(min_x - pad_pt, min_y - pad_pt)),
+                    to_screen(&InkPoint::new(max_x + pad_pt, max_y + pad_pt)),
+                );
+                painter.rect_stroke(
+                    bounds,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(1.5, p.selection),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            // Selected images get the same highlight frame.
+            for image in ink.images_on_page(page) {
+                if !selection.contains(&image.id) {
+                    continue;
+                }
+                let (min_x, min_y, max_x, max_y) = image.bounds();
+                let pad_pt = 2.0 / zoom.max(f32::EPSILON);
                 let bounds = egui::Rect::from_min_max(
                     to_screen(&InkPoint::new(min_x - pad_pt, min_y - pad_pt)),
                     to_screen(&InkPoint::new(max_x + pad_pt, max_y + pad_pt)),
@@ -2709,6 +2864,12 @@ impl eframe::App for PreviewApp {
             }
         }
         self.ink_layers.retain(|key, _| needed.contains(key));
+        // Image textures are small and belong to the document; keep them for
+        // all open tabs and drop only those of closed tabs.
+        let live_tabs: std::collections::HashSet<u64> =
+            self.tabs.iter().map(|tab| tab.id).collect();
+        self.image_textures
+            .retain(|(tab_id, _), _| live_tabs.contains(tab_id));
 
         self.now_secs = ctx.input(|i| i.time);
         self.autosave(ctx);
@@ -2897,6 +3058,49 @@ fn toolbar_separator(ui: &mut egui::Ui) {
 
 /// Paints a stroke as a filled variable-width ribbon (round caps, pressure
 /// modulated width) built from [`stroke_outline`].
+/// Cheap content signature of an image (for the texture cache): data pointer
+/// address + length + placement; changes whenever the image changes.
+fn image_signature(image: &ImageElement) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut write = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for value in [
+        image.origin.x,
+        image.origin.y,
+        image.width_pt,
+        image.height_pt,
+    ] {
+        write(&value.to_bits().to_le_bytes());
+    }
+    write(&(image.data.len() as u64).to_le_bytes());
+    // Sample a few bytes of the data + its first address byte.
+    write(&[image.data.as_ptr() as usize as u8]);
+    write(&image.data[..image.data.len().min(64)]);
+    write(&image.data[image.data.len().saturating_sub(64)..]);
+    hash
+}
+
+/// Decodes an image element (PNG or JPEG) into an egui texture.
+fn load_image_texture(ctx: &egui::Context, image: &ImageElement) -> Option<egui::TextureHandle> {
+    let color_image = match image.format {
+        pdfnotes_ink::ImageFormat::Png => {
+            let decoded = crate::image_decode::decode_png(&image.data)?;
+            if (decoded.width() as u32) != image.pixel_width
+                || (decoded.height() as u32) != image.pixel_height
+            {
+                // Size metadata may be approximate; trust the decoded pixels.
+            }
+            decoded
+        }
+        pdfnotes_ink::ImageFormat::Jpeg => crate::image_decode::decode_jpeg(&image.data)?,
+    };
+    Some(ctx.load_texture("pdf-image", color_image, egui::TextureOptions::LINEAR))
+}
+
 /// Converts a rendered page (straight RGBA, white background) into an egui
 /// image; in dark mode the page is inverted (black paper, light text) and
 /// transparent pixels take the dark page background.

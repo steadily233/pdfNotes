@@ -10,8 +10,11 @@ license.workspace = true
 pdfnotes-core.workspace = true
 pdfnotes-ink.workspace = true
 lopdf = { version = "0.48", default-features = false }
+flate2 = "1"
+png = "0.18"
 
 [dev-dependencies]
+png = "0.18"
 pdfnotes-render.workspace = true
 pdfnotes-testkit.workspace = true
 

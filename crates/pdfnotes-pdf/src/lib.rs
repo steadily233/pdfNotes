@@ -29,7 +29,9 @@ use std::fmt::Write as _;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use pdfnotes_core::{Error, PageSize, Result};
-use pdfnotes_ink::{InkPoint, Rgba8, Stroke, StrokeId, StrokeKind, StrokeStyle};
+use pdfnotes_ink::{
+    ImageElement, ImageFormat, InkPoint, Rgba8, Stroke, StrokeId, StrokeKind, StrokeStyle,
+};
 
 /// Application key used in the PDF `/PieceInfo` dictionary of ink annotations.
 pub const APP_KEY: &str = "pdfnotes";
@@ -89,6 +91,8 @@ pub struct AnnotatedPdf {
     /// stroke they represent), so `write_annotations` only rebuilds the
     /// annotations whose stroke actually changed.
     known_annotations: Option<Vec<(ObjectId, Stroke)>>,
+    /// Cached pdfnotes-owned image annotations (object id + the image).
+    known_images: Option<Vec<(ObjectId, ImageElement)>>,
     /// Object id of the ink layer's `/OCG`, resolved lazily.
     layer: Option<ObjectId>,
 }
@@ -114,6 +118,7 @@ impl AnnotatedPdf {
             changed: BTreeSet::new(),
             save_state: None,
             known_annotations: None,
+            known_images: None,
             layer: None,
         })
     }
@@ -170,6 +175,8 @@ impl AnnotatedPdf {
             .map(|ink| ink.stroke)
             .collect();
         canvas.replace_strokes(strokes);
+        let images = self.read_images()?;
+        canvas.replace_images(images);
         Ok(())
     }
 
@@ -308,6 +315,146 @@ impl AnnotatedPdf {
                 }
                 if let Some(ink) = decode_annotation(&self.doc, page, size.height_pt(), dict) {
                     result.push((id, ink.stroke));
+                }
+            }
+        }
+        result
+    }
+
+    /// Reads all pdfnotes image annotations from the document, page by page.
+    pub fn read_images(&self) -> Result<Vec<ImageElement>> {
+        let pages: Vec<(u32, ObjectId)> = self.doc.get_pages().into_iter().collect();
+        let mut result = Vec::new();
+        for (number, page_id) in pages {
+            let page = number.saturating_sub(1) as usize;
+            for annot in page_annots(&self.doc, page_id) {
+                let Some(dict) = resolve_dict(&self.doc, &annot) else {
+                    continue;
+                };
+                if !is_image_annot_dict(dict) {
+                    continue;
+                }
+                if let Some(image) = decode_image(&self.doc, page, dict) {
+                    result.push(image);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Replaces all pdfnotes image annotations with the given images (one
+    /// annotation per image: an `/Annot` with an image XObject appearance).
+    /// Foreign annotations are left untouched.
+    pub fn write_images(&mut self, images: &[ImageElement]) -> Result<()> {
+        let page_count = self.page_count();
+        if let Some(bad) = images.iter().find(|image| image.page >= page_count) {
+            return Err(Error::PageOutOfRange {
+                requested: bad.page,
+                count: page_count,
+            });
+        }
+        let known = match self.known_images.take() {
+            Some(known) => known,
+            None => self.scan_known_images(),
+        };
+        let old_ids: std::collections::HashSet<ObjectId> =
+            known.iter().map(|(id, _)| *id).collect();
+
+        // Content matching: unchanged images keep their annotation object.
+        let mut by_hash: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, (_, existing)) in known.iter().enumerate() {
+            by_hash.entry(image_hash(existing)).or_default().push(index);
+        }
+        let mut used = vec![false; known.len()];
+        let mut annotation_for_image: Vec<ObjectId> = vec![(0, 0); images.len()];
+        let mut new_indices = Vec::new();
+        for (index, image) in images.iter().enumerate() {
+            let matched = by_hash.get(&image_hash(image)).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&candidate| !used[candidate] && known[candidate].1 == *image)
+            });
+            if let Some(candidate) = matched {
+                used[candidate] = true;
+                annotation_for_image[index] = known[candidate].0;
+            } else {
+                new_indices.push(index);
+            }
+        }
+        if !new_indices.is_empty() {
+            let layer = self.ensure_layer()?;
+            let before_max = self.doc.max_id;
+            for index in new_indices {
+                let image = &images[index];
+                let size = self.page_size(image.page).ok_or(Error::PageOutOfRange {
+                    requested: image.page,
+                    count: page_count,
+                })?;
+                let id =
+                    build_image_annotation(&mut self.doc, image, size.height_pt(), layer, index);
+                annotation_for_image[index] = id;
+            }
+            self.mark_new_objects_since(before_max);
+        }
+
+        // Rewrite /Annots only on pages whose annotation list changed.
+        let page_ids: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
+        for (page_index, page_id) in page_ids.iter().enumerate() {
+            let current = page_annots(&self.doc, *page_id);
+            let mut desired: Vec<Object> = current
+                .iter()
+                .filter(|annot| {
+                    annot
+                        .as_reference()
+                        .ok()
+                        .is_none_or(|id| !old_ids.contains(&id))
+                })
+                .cloned()
+                .collect();
+            for (image, id) in images.iter().zip(&annotation_for_image) {
+                if image.page == page_index {
+                    desired.push(Object::Reference(*id));
+                }
+            }
+            if desired != current {
+                write_page_annots(&mut self.doc, *page_id, desired)?;
+                self.changed.insert(*page_id);
+            }
+        }
+        for (index, (id, _)) in known.iter().enumerate() {
+            if !used[index] {
+                self.doc.delete_object(*id);
+            }
+        }
+        self.known_images = Some(
+            images
+                .iter()
+                .cloned()
+                .zip(annotation_for_image)
+                .map(|(image, id)| (id, image))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    fn scan_known_images(&self) -> Vec<(ObjectId, ImageElement)> {
+        let mut result = Vec::new();
+        let pages: Vec<(u32, ObjectId)> = self.doc.get_pages().into_iter().collect();
+        for (number, page_id) in pages {
+            let page = number.saturating_sub(1) as usize;
+            for annot in page_annots(&self.doc, page_id) {
+                let Ok(id) = annot.as_reference() else {
+                    continue;
+                };
+                let Some(dict) = resolve_dict(&self.doc, &annot) else {
+                    continue;
+                };
+                if is_image_annot_dict(dict)
+                    && let Some(image) = decode_image(&self.doc, page, dict)
+                {
+                    result.push((id, image));
                 }
             }
         }
@@ -590,8 +737,25 @@ impl AnnotatedPdf {
                     Some(ink.stroke)
                 })
                 .collect();
-            if !strokes.is_empty() {
-                annotated.write_annotations(&strokes)?;
+            let images: Vec<ImageElement> = self
+                .read_images()?
+                .into_iter()
+                .filter_map(|mut image| {
+                    let target_page = pages.iter().position(|page| *page == image.page)?;
+                    if target_page >= page_count {
+                        return None;
+                    }
+                    image.page = target_page;
+                    Some(image)
+                })
+                .collect();
+            if !strokes.is_empty() || !images.is_empty() {
+                if !strokes.is_empty() {
+                    annotated.write_annotations(&strokes)?;
+                }
+                if !images.is_empty() {
+                    annotated.write_images(&images)?;
+                }
                 return annotated.save_compact();
             }
             return Ok(bytes);
@@ -873,8 +1037,19 @@ fn piece_info(dict: &Dictionary) -> Option<Dictionary> {
     Some(app)
 }
 
+/// Whether an annotation dictionary is owned by pdfnotes (an ink or image
+/// annotation carrying our private payload). Used to recognise our own
+/// annotations when replacing/removing them and when exporting pages.
 fn is_pdfnotes_dict(dict: &Dictionary) -> bool {
-    is_ink_dict(dict) && piece_info(dict).is_some_and(|app| app.has(b"Private"))
+    (is_ink_dict(dict) || is_image_subtype(dict))
+        && piece_info(dict).is_some_and(|app| app.has(b"Private"))
+}
+
+fn is_image_subtype(dict: &Dictionary) -> bool {
+    dict.get(b"Subtype")
+        .and_then(Object::as_name)
+        .ok()
+        .is_some_and(|subtype| subtype == b"Image")
 }
 
 // --- annotation construction -------------------------------------------------
@@ -1658,5 +1833,242 @@ impl PageExporter<'_> {
             self.target.set_object(target_id, copied);
         }
         Ok(())
+    }
+}
+
+// --- image annotations ------------------------------------------------------
+
+/// Whether an annotation dictionary is a pdfnotes image annotation.
+fn is_image_annot_dict(dict: &Dictionary) -> bool {
+    is_image_subtype(dict) && is_pdfnotes_dict(dict)
+}
+
+/// Builds the `/Annot` annotation for an image: an image XObject as the
+/// appearance (`/AP /N`), positioned by `/Rect`; the original image bytes and
+/// placement are stored in the private payload (`/PieceInfo`).
+fn build_image_annotation(
+    doc: &mut Document,
+    image: &ImageElement,
+    page_height: f32,
+    layer: ObjectId,
+    index: usize,
+) -> ObjectId {
+    // /Rect in PDF coordinates (bottom-left origin).
+    let x0 = image.origin.x;
+    let x1 = x0 + image.width_pt;
+    // PDF y axis points up: the image's top-left (origin.y) becomes the top edge.
+    let y_bottom = page_height - (image.origin.y + image.height_pt);
+    let y_top = page_height - image.origin.y;
+    let rect = [x0, y_bottom, x1, y_top];
+
+    // The appearance stream draws the image XObject scaled to the annotation
+    // rectangle. The image is a Form XObject with its own bbox starting at 0,0.
+    let image_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(image.pixel_width),
+            "Height" => i64::from(image.pixel_height),
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+        },
+        flate_rgb_pixels(image),
+    );
+    let image_id = doc.add_object(image_stream);
+    // Map the unit square to the image size (the Do operator paints a unit
+    // square for XObjects): `width 0 0 height 0 0 cm` then `Im0 Do`.
+    let appearance = format!(
+        "q {w} 0 0 {h} 0 0 cm
+/Im0 Do
+Q",
+        w = image.width_pt,
+        h = image.height_pt
+    );
+    let form_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => real_array(&[0.0, 0.0, image.width_pt, image.height_pt]),
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Im0" => Object::Reference(image_id) },
+            },
+        },
+        appearance.into_bytes(),
+    ));
+
+    doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Image",
+        "Rect" => real_array(&rect),
+        "T" => text_string("pdfnotes"),
+        "NM" => text_string(&format!("pdfnotes-image-{index}-{}", image.id.value())),
+        "M" => text_string("D:20250101000000Z"),
+        "F" => 4,
+        "AP" => dictionary! { "N" => Object::Reference(form_id) },
+        "OC" => Object::Reference(layer),
+        "PieceInfo" => dictionary! {
+            APP_KEY => dictionary! {
+                "LastModified" => text_string("D:20250101000000Z"),
+                "Private" => image_payload(image),
+            },
+        },
+    })
+}
+
+/// Encodes the image pixels as Flate-compressed RGB8 (for a PDF image XObject).
+///
+/// The original encoded bytes (PNG/JPEG) are stored losslessly in the private
+/// payload; this RGB stream is what other viewers paint from the `/AP`.
+fn flate_rgb_pixels(image: &ImageElement) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut rgb = Vec::with_capacity((image.pixel_width * image.pixel_height * 3) as usize);
+    if image.format == ImageFormat::Png
+        && let Some(decoded) = decode_png_rgb8(&image.data)
+    {
+        rgb = decoded;
+    }
+    // Raw deflate stream (PDF /FlateDecode is zlib).
+    let mut out = Vec::new();
+    {
+        let mut encoder = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
+        let _ = encoder.write_all(&rgb);
+        let _ = encoder.finish();
+    }
+    // Fallback to a valid (black) image if decoding failed.
+    if out.is_empty() {
+        let black = vec![0u8; (image.pixel_width * image.pixel_height * 3) as usize];
+        let mut encoder = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
+        let _ = encoder.write_all(&black);
+        let _ = encoder.finish();
+    }
+    out
+}
+
+/// Private payload of an image annotation: format, placement and the original
+/// encoded bytes (lossless roundtrip).
+fn image_payload(image: &ImageElement) -> Dictionary {
+    let format = match image.format {
+        ImageFormat::Png => 0,
+        ImageFormat::Jpeg => 1,
+    };
+    dictionary! {
+        "V" => FORMAT_VERSION as i64,
+        "Id" => image.id.value() as i64,
+        "F" => format,
+        "X" => real(image.origin.x),
+        "Y" => real(image.origin.y),
+        "W" => real(image.width_pt),
+        "H" => real(image.height_pt),
+        "PW" => i64::from(image.pixel_width),
+        "PH" => i64::from(image.pixel_height),
+        "D" => Object::String(image.data.clone(), lopdf::StringFormat::Literal),
+    }
+}
+
+fn decode_image(doc: &Document, page: usize, dict: &Dictionary) -> Option<ImageElement> {
+    let app = piece_info(dict)?;
+    let private = private_from_app(doc, &app)?;
+    let data = match private.get(b"D").ok()? {
+        Object::String(bytes, _) => bytes.clone(),
+        _ => return None,
+    };
+    let format = match private.get(b"F").ok()?.as_i64().ok()? {
+        0 => ImageFormat::Png,
+        1 => ImageFormat::Jpeg,
+        _ => return None,
+    };
+    let id = private
+        .get(b"Id")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .filter(|value| *value >= 0)
+        .map(|value| StrokeId::new(value as u64))?;
+    let origin = InkPoint::new(
+        private.get(b"X").ok()?.as_float().ok()?,
+        private.get(b"Y").ok()?.as_float().ok()?,
+    );
+    let width_pt = private.get(b"W").ok()?.as_float().ok()?;
+    let height_pt = private.get(b"H").ok()?.as_float().ok()?;
+    let pixel_width = private.get(b"PW").ok()?.as_i64().ok()?.max(1) as u32;
+    let pixel_height = private.get(b"PH").ok()?.as_i64().ok()?.max(1) as u32;
+    Some(ImageElement {
+        id,
+        page,
+        origin,
+        width_pt,
+        height_pt,
+        pixel_width,
+        pixel_height,
+        data,
+        format,
+    })
+}
+
+fn image_hash(image: &ImageElement) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut write = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    write(&image.id.value().to_le_bytes());
+    write(&(image.page as u64).to_le_bytes());
+    for value in [
+        image.origin.x,
+        image.origin.y,
+        image.width_pt,
+        image.height_pt,
+    ] {
+        write(&value.to_bits().to_le_bytes());
+    }
+    write(&(image.data.len() as u64).to_le_bytes());
+    write(&image.data);
+    hash
+}
+
+/// Decodes a PNG's pixels to RGB8 (used for the PDF image XObject stream).
+/// Supports 8-bit RGB/RGBA/grayscale PNGs (no interlacing promise needed for
+/// screenshots; falls back to `None` on anything unusual).
+fn decode_png_rgb8(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let data = &buffer[..info.buffer_size()];
+    match info.color_type {
+        png::ColorType::Rgb => Some(data.to_vec()),
+        png::ColorType::Rgba => {
+            let mut rgb = Vec::with_capacity((info.width * info.height * 3) as usize);
+            for px in data.chunks_exact(4) {
+                // Composite alpha over white.
+                let alpha = px[3] as u16;
+                for channel in &px[..3] {
+                    let value = (*channel as u16 * alpha + 255 * (255 - alpha)) / 255;
+                    rgb.push(value as u8);
+                }
+            }
+            Some(rgb)
+        }
+        png::ColorType::Grayscale => {
+            let mut rgb = Vec::with_capacity(data.len() * 3);
+            for value in data {
+                rgb.extend_from_slice(&[*value, *value, *value]);
+            }
+            Some(rgb)
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut rgb = Vec::with_capacity(data.len() / 2 * 3);
+            for px in data.chunks_exact(2) {
+                let alpha = px[1] as u16;
+                let value = ((px[0] as u16 * alpha + 255 * (255 - alpha)) / 255) as u8;
+                rgb.extend_from_slice(&[value, value, value]);
+            }
+            Some(rgb)
+        }
+        png::ColorType::Indexed => None,
     }
 }

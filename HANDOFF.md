@@ -55,6 +55,25 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: insert images (screenshots)
+
+- `pdfnotes_ink::image`: `ImageElement` / `ImageFormat` / `centered_placement` / `image_dimensions`.
+  `InkCanvas` holds images next to strokes (`add_image`, `images()`, `images_on_page`, ...), the lasso
+  selects/moves/scales/deletes them, the object eraser removes them, undo/redo and page insertion
+  cover them.
+- `pdfnotes_pdf`: `write_images` / `read_images` — each image is an `/Annot` (`/Subtype /Image`)
+  with a Form XObject appearance drawing a Flate RGB image XObject scaled to `/Rect`, and a
+  `/PieceInfo` payload holding the original encoded bytes + placement (lossless). `read_into_canvas`
+  loads images, `extract_pages` carries them. PNG alpha is composited over white for the appearance.
+- `pdfnotes-session`: save/export/insert-page write images too; `Session::open` loads them.
+- Desktop: Settings → Document → **Insert image…** (or Cmd/Ctrl+I) picks a PNG/JPEG and places it
+  centred on the current page at 60 % width (aspect kept), switching to the lasso so it can be moved
+  or scaled right away. Images are rendered as one cached texture quad each (no ink-layer
+  re-rasterization, no per-frame decode) and get the same selection highlight frame. Saves to the
+  PDF as image annotations.
+- Tests: 341 total (image geometry/placement, canvas integration, PDF roundtrip + render, session
+  save/reopen/export, JPEG/PNG decoding).
+
 ### Latest change: slim toolbar, modern settings screen, offwhite theme
 
 - **Toolbar slimmed**: only frequent actions remain (Pen · Marker · Eraser · Lasso · Shape, S/M/L
@@ -79,7 +98,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   (#16161E paper, #292E42 shimmer). Active icons use dark text on the blue accent.
 - Tests: 323 total.
 
-### Latest change: collapsible page sidebar
+### Previous change: collapsible page sidebar
 
 - **Left sidebar** (`egui::SidePanel::left("page-sidebar")`, resizable 96..220 px, toggle button in
   the tab bar): vertical scrollable list of page thumbnails of the focused tab (96 px wide,

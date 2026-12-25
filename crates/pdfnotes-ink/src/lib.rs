@@ -8,6 +8,7 @@
 
 pub mod canvas;
 pub mod geometry;
+pub mod image;
 pub mod outline;
 pub mod ribbon;
 pub mod shapes;
@@ -19,6 +20,7 @@ pub use canvas::{
     MIN_HIGHLIGHTER_ALPHA, MIN_POINT_DISTANCE_PT, SELECTION_HIT_TOLERANCE_PT, Tool, palettes,
 };
 pub use geometry::InkPoint;
+pub use image::{ImageElement, ImageFormat};
 pub use outline::{Outline, stroke_fill_path, stroke_outline};
 pub use shapes::{MIN_SHAPE_SIZE_PT, ShapeKind, shape_points};
 pub use smoothing::{CATCH_UP_DISTANCE_PT, DEFAULT_STABILIZER_STRENGTH, Stabilizer, smooth_stroke};

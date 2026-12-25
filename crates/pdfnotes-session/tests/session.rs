@@ -631,3 +631,69 @@ fn export_rejects_empty_and_out_of_range_pages() {
         Err(pdfnotes_core::Error::InvalidSpec(_))
     ));
 }
+
+// --- images -----------------------------------------------------------------
+
+fn tiny_png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[200u8, 30, 30, 255].repeat(16))
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn images_are_saved_into_the_pdf_and_loaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.pdf");
+    std::fs::write(&path, two_page_pdf()).unwrap();
+    let mut session = Session::open_file(&path).unwrap();
+    let page = session.pdf().page_size(0).unwrap();
+    let (origin, width_pt, height_pt) = pdfnotes_ink::image::centered_placement(page, 4, 4, 0.5);
+    let image = pdfnotes_ink::ImageElement {
+        id: pdfnotes_ink::StrokeId::new(0),
+        page: 0,
+        origin,
+        width_pt,
+        height_pt,
+        pixel_width: 4,
+        pixel_height: 4,
+        data: tiny_png(),
+        format: pdfnotes_ink::ImageFormat::Png,
+    };
+    session.ink_mut().add_image(image.clone(), page);
+    session.sync(1_000);
+    assert!(session.save_to_file(&path).unwrap());
+
+    // Reopen: the image is back in the canvas and in the PDF.
+    let reopened = Session::open_file(&path).unwrap();
+    assert_eq!(reopened.ink().images().len(), 1);
+    let loaded = &reopened.ink().images()[0];
+    assert_eq!(loaded.page, 0);
+    assert_eq!(loaded.data, image.data, "image bytes round-trip");
+    assert_eq!(loaded.origin, image.origin);
+
+    // And it renders into the exported PNG (the page raster includes it).
+    let out = dir.path().join("png");
+    let paths = reopened
+        .export_pages_as_png(&[0], pdfnotes_core::RenderSpec::new(72.0).unwrap(), &out)
+        .unwrap();
+    let bytes = std::fs::read(&paths[0]).unwrap();
+    let decoded = pdfnotes_preview::png_encode::decode_png(&bytes).unwrap();
+    let red_pixels = decoded
+        .rgba()
+        .chunks_exact(4)
+        .filter(|px| px[0] > 150 && px[1] < 80)
+        .count();
+    assert!(
+        red_pixels > 100,
+        "the red image is visible in the PNG export: {red_pixels}"
+    );
+}

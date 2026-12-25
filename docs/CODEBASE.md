@@ -45,6 +45,7 @@ crates/
     src/lib.rs                 Session
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
+    src/image.rs               ImageElement, ImageFormat, dimensions sniffing, placement/scale
     src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
     src/ribbon.rs              GoodNotes-style ribbon geometry (Catmull-Rom centerline, pen taper, round caps)
     src/smoothing.rs           Stabilizer (adaptive EMA input filter, default 0.35), Chaikin helpers
@@ -154,6 +155,11 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   or a light gray (`0.86 0.87 0.90 RG`) 5 mm square grid (`Grid`). Returns the new index
   (`after + 1`); out-of-range `after` -> `PageOutOfRange`. Existing annotations/objects stay
   untouched (page object ids do not change).
+- Images: `write_images(&[ImageElement])` / `read_images() -> Vec<ImageElement>` — one `/Annot` with
+  `/Subtype /Image` per image: `/AP /N` Form XObject that draws a Flate RGB image XObject
+  (`/Subtype /Image`, from the PNG pixels; alpha composited over white) scaled to `/Rect`, plus
+  `/PieceInfo` private payload `{F format, X/Y origin, W/H, PW/PH, D original encoded bytes}` and
+  `/OC` layer; `read_into_canvas` loads strokes and images; `extract_pages` carries images.
 - `APP_KEY = "pdfnotes"`, `PRIVATE_KEY = "InkData"`, `FORMAT_VERSION = 1`, `LAYER_NAME = "pdfnotes Ink"`.
 
 `pdfnotes-session` (no GUI deps): `Session::open(bytes) -> Result<Self>` / `open_file(&Path)`
@@ -216,6 +222,13 @@ one undo step per erase gesture).
   as a strip (used for the live active-stroke preview) and `stroke_fill_path(&Stroke) -> Vec<InkPoint>`
   returns the closed outline polygon for nonzero-winding rasterization (used by the retained ink
   layer; crossings and loops fill correctly).
+- Images (screenshots): `ImageElement { id, page, origin, width_pt, height_pt, pixel_width, pixel_height, data, format: ImageFormat::Png|Jpeg }`
+  in `image`. `InkCanvas` stores them alongside strokes: `images()`, `images_on_page(page)`, `image(id)`,
+  `add_image(element, PageSize)` (clamps to page, one undo step), `replace_images(Vec<ImageElement>)`.
+  Images are selectable objects for the lasso (selection/move/scale/delete/bounds include them), the
+  object eraser removes them, undo/redo/page insertion shift them. `image::centered_placement(page_size,
+  px_w, px_h, fraction)` centres an image in the page keeping aspect (60 % width by default),
+  `image_dimensions(bytes)` sniffs format + size (PNG IHDR / JPEG SOF).
 - `InkCanvas::new(page)`: `page()`, `set_page`, `tool()`, `set_tool`, `size()`, `set_size`,
   `stabilizer_strength()`, `set_stabilizer_strength` (0..=0.9, default 0.5), `strokes()`,
   `strokes_on_page(page)`, `selection()`, `active_stroke()`, `lasso_path()`,

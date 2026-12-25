@@ -8,9 +8,10 @@
 use pdfnotes_core::PageSize;
 
 use crate::geometry::{
-    InkPoint, distance_to_polyline, point_in_polygon, polyline_bounds, polyline_hits_capsule,
-    segments_intersect,
+    InkPoint, distance_between_segments, distance_to_polyline, point_in_polygon, polyline_bounds,
+    polyline_hits_capsule, segments_intersect,
 };
+use crate::image::{ImageElement, scale_rect};
 use crate::shapes::{ShapeKind, shape_points};
 use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer};
 use crate::stroke::{Rgba8, Stroke, StrokeId, StrokeKind, StrokeSize, StrokeStyle};
@@ -113,10 +114,17 @@ pub mod palettes {
     }
 }
 
+/// Snapshot of the full editable state (strokes + images) for undo/redo.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct HistoryEntry {
+    strokes: Vec<Stroke>,
+    images: Vec<ImageElement>,
+}
+
 /// State of an interactive (drag) scale gesture.
 #[derive(Debug, Clone, PartialEq)]
 struct ScaleGesture {
-    snapshot: Vec<Stroke>,
+    snapshot: HistoryEntry,
     /// Ids of the scaled strokes (selection at gesture start).
     selection: Vec<StrokeId>,
     centre: (f32, f32),
@@ -156,6 +164,8 @@ enum Interaction {
     Moving {
         start: InkPoint,
         origin: Vec<(StrokeId, Vec<InkPoint>)>,
+        /// Original image placement (id, origin, width, height).
+        origin_images: Vec<(StrokeId, InkPoint, f32, f32)>,
         changed: bool,
     },
 }
@@ -168,6 +178,8 @@ enum Interaction {
 #[derive(Debug, Clone)]
 pub struct InkCanvas {
     strokes: Vec<Stroke>,
+    /// Raster images placed on the pages (screenshots etc.).
+    images: Vec<ImageElement>,
     next_id: u64,
     page: usize,
     tool: Tool,
@@ -183,12 +195,12 @@ pub struct InkCanvas {
     interaction: Interaction,
     /// Snapshot taken at the start of a mutating gesture; consumed by
     /// [`InkCanvas::record_undo`] on its first actual change.
-    gesture_snapshot: Option<Vec<Stroke>>,
+    gesture_snapshot: Option<HistoryEntry>,
     /// Snapshot + pivot of an interactive scale gesture (see
     /// [`InkCanvas::begin_scale`]).
     scale_gesture: Option<ScaleGesture>,
-    undo: Vec<Vec<Stroke>>,
-    redo: Vec<Vec<Stroke>>,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
     /// Monotonic counter bumped on every change to the stroke list; lets
     /// callers (autosave) detect edits cheaply.
     revision: u64,
@@ -199,6 +211,7 @@ impl InkCanvas {
     pub fn new(page: usize) -> Self {
         Self {
             strokes: Vec::new(),
+            images: Vec::new(),
             next_id: 1,
             page,
             tool: Tool::Pen,
@@ -330,6 +343,48 @@ impl InkCanvas {
         &self.strokes
     }
 
+    /// All images of all pages.
+    pub fn images(&self) -> &[ImageElement] {
+        &self.images
+    }
+
+    /// Images placed on the given page.
+    pub fn images_on_page(&self, page: usize) -> impl Iterator<Item = &ImageElement> + '_ {
+        self.images.iter().filter(move |image| image.page == page)
+    }
+
+    /// Finds an image by id.
+    pub fn image(&self, id: StrokeId) -> Option<&ImageElement> {
+        self.images.iter().find(|image| image.id == id)
+    }
+
+    /// Places a new image on the current page (one undo step). Returns the
+    /// element. The image is clamped to the page.
+    pub fn add_image(&mut self, mut image: ImageElement, page_size: PageSize) -> ImageElement {
+        let id = self.allocate_id();
+        image.id = id;
+        image.page = self.page;
+        image.width_pt = image.width_pt.max(1.0);
+        image.height_pt = image.height_pt.max(1.0);
+        // Clamp fully inside the page (shrink if needed).
+        image.width_pt = image.width_pt.min(page_size.width_pt());
+        image.height_pt = image.height_pt.min(page_size.height_pt());
+        image.origin.x = image
+            .origin
+            .x
+            .clamp(0.0, (page_size.width_pt() - image.width_pt).max(0.0));
+        image.origin.y = image
+            .origin
+            .y
+            .clamp(0.0, (page_size.height_pt() - image.height_pt).max(0.0));
+        let snapshot_s = self.strokes.clone();
+        let snapshot_i = self.images.clone();
+        self.push_undo_with_images(snapshot_s, snapshot_i);
+        self.images.push(image.clone());
+        self.revision += 1;
+        image
+    }
+
     /// Inserts a blank page at `index` (zero-based): all strokes on that page
     /// or later move one page down, and so do the active page and the
     /// undo/redo history.
@@ -341,6 +396,11 @@ impl InkCanvas {
         self.selection.clear();
         self.scale_gesture = None;
         shift_pages(&mut self.strokes, index);
+        for image in &mut self.images {
+            if image.page >= index {
+                image.page += 1;
+            }
+        }
         shift_pages_in_history(&mut self.undo, index);
         shift_pages_in_history(&mut self.redo, index);
         if self.page >= index {
@@ -368,6 +428,17 @@ impl InkCanvas {
             .unwrap_or(0);
         self.next_id = self.next_id.max(highest + 1);
         self.strokes = strokes;
+    }
+
+    /// Replaces the image elements with external ones (e.g. read from a PDF).
+    pub fn replace_images(&mut self, images: Vec<ImageElement>) {
+        let highest = images
+            .iter()
+            .map(|image| image.id.value())
+            .max()
+            .unwrap_or(0);
+        self.next_id = self.next_id.max(highest + 1);
+        self.images = images;
     }
 
     /// Strokes belonging to the given page, in creation order.
@@ -501,7 +572,7 @@ impl InkCanvas {
                 };
             }
             Tool::Eraser => {
-                self.gesture_snapshot = Some(self.strokes.clone());
+                self.gesture_snapshot = Some(self.snapshot());
                 self.interaction = Interaction::Erasing {
                     last: Some(clamped),
                 };
@@ -526,10 +597,17 @@ impl InkCanvas {
                         .filter(|stroke| self.selection.contains(&stroke.id))
                         .map(|stroke| (stroke.id, stroke.points.clone()))
                         .collect();
-                    self.gesture_snapshot = Some(self.strokes.clone());
+                    self.gesture_snapshot = Some(self.snapshot());
+                    let origin_images = self
+                        .images
+                        .iter()
+                        .filter(|image| self.selection.contains(&image.id))
+                        .map(|image| (image.id, image.origin, image.width_pt, image.height_pt))
+                        .collect();
                     self.interaction = Interaction::Moving {
                         start: clamped,
                         origin,
+                        origin_images,
                         changed: false,
                     };
                 } else {
@@ -635,8 +713,8 @@ impl InkCanvas {
             } => {
                 let points = shape_points(self.shape_kind, start, current);
                 if points.len() >= 2 {
-                    let snapshot = self.strokes.clone();
-                    self.push_undo(snapshot);
+                    let snapshot = self.snapshot();
+                    self.push_undo_entry(snapshot);
                     let id = self.allocate_id();
                     self.strokes.push(Stroke {
                         id,
@@ -656,8 +734,8 @@ impl InkCanvas {
                 has_real_pressure,
                 last_pressure,
             } => {
-                let snapshot = self.strokes.clone();
-                self.push_undo(snapshot);
+                let snapshot = self.snapshot();
+                self.push_undo_entry(snapshot);
                 // End the stroke at the actual pen position, not at the lagging
                 // stabilized position.
                 if let Some(last) = stroke.points.last().copied()
@@ -699,12 +777,22 @@ impl InkCanvas {
         let interaction = std::mem::replace(&mut self.interaction, Interaction::Idle);
         self.gesture_snapshot = None;
         if let Interaction::Moving {
-            origin, changed, ..
+            origin,
+            origin_images,
+            changed,
+            ..
         } = interaction
         {
             for (id, original_points) in origin {
                 if let Some(stroke) = self.strokes.iter_mut().find(|stroke| stroke.id == id) {
                     stroke.points = original_points;
+                }
+            }
+            for (id, original_origin, width, height) in origin_images {
+                if let Some(image) = self.images.iter_mut().find(|image| image.id == id) {
+                    image.origin = original_origin;
+                    image.width_pt = width;
+                    image.height_pt = height;
                 }
             }
             if changed {
@@ -719,11 +807,12 @@ impl InkCanvas {
         if self.selection.is_empty() {
             return false;
         }
-        let snapshot = self.strokes.clone();
-        self.push_undo(snapshot);
+        let snapshot = self.snapshot();
+        self.push_undo_entry(snapshot);
         let selection = std::mem::take(&mut self.selection);
         self.strokes
             .retain(|stroke| !selection.contains(&stroke.id));
+        self.images.retain(|image| !selection.contains(&image.id));
         self.revision += 1;
         true
     }
@@ -749,6 +838,16 @@ impl InkCanvas {
                 });
             }
         }
+        for image in &self.images {
+            if image.page != self.page || !self.selection.contains(&image.id) {
+                continue;
+            }
+            let (min_x, min_y, max_x, max_y) = image.bounds();
+            result = Some(match result {
+                None => (min_x, min_y, max_x, max_y),
+                Some((a, b, c, d)) => (a.min(min_x), b.min(min_y), c.max(max_x), d.max(max_y)),
+            });
+        }
         result
     }
 
@@ -762,14 +861,20 @@ impl InkCanvas {
         let Some((min_x, min_y, max_x, max_y)) = self.selection_bounds() else {
             return;
         };
-        let selection: Vec<StrokeId> = self
+        let mut selection: Vec<StrokeId> = self
             .strokes
             .iter()
             .filter(|stroke| stroke.page == self.page && self.selection.contains(&stroke.id))
             .map(|stroke| stroke.id)
             .collect();
+        selection.extend(
+            self.images
+                .iter()
+                .filter(|image| image.page == self.page && self.selection.contains(&image.id))
+                .map(|image| image.id),
+        );
         self.scale_gesture = Some(ScaleGesture {
-            snapshot: self.strokes.clone(),
+            snapshot: self.snapshot(),
             selection,
             centre: ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0),
         });
@@ -785,8 +890,29 @@ impl InkCanvas {
         let Some(gesture) = self.scale_gesture.clone() else {
             return;
         };
-        let mut strokes = gesture.snapshot.clone();
-        for stroke in &mut strokes {
+        let mut entry = gesture.snapshot.clone();
+        for image in &mut entry.images {
+            if !gesture.selection.contains(&image.id) {
+                continue;
+            }
+            let centre = gesture.centre;
+            let (origin, width, height) = scale_rect(
+                image.origin,
+                image.width_pt,
+                image.height_pt,
+                centre,
+                factor,
+            );
+            image.origin = InkPoint::new(
+                origin.x.clamp(0.0, (page_size.width_pt() - width).max(0.0)),
+                origin
+                    .y
+                    .clamp(0.0, (page_size.height_pt() - height).max(0.0)),
+            );
+            image.width_pt = width.min(page_size.width_pt());
+            image.height_pt = height.min(page_size.height_pt());
+        }
+        for stroke in &mut entry.strokes {
             if !gesture.selection.contains(&stroke.id) {
                 continue;
             }
@@ -800,8 +926,9 @@ impl InkCanvas {
                 })
                 .collect();
         }
-        if strokes != self.strokes {
-            self.strokes = strokes;
+        if entry.strokes != self.strokes || entry.images != self.images {
+            self.strokes = entry.strokes;
+            self.images = entry.images;
             self.revision += 1;
         }
     }
@@ -810,16 +937,17 @@ impl InkCanvas {
     /// strokes changed. Does nothing without an active gesture.
     pub fn end_scale(&mut self) {
         if let Some(gesture) = self.scale_gesture.take()
-            && gesture.snapshot != self.strokes
+            && (gesture.snapshot.strokes != self.strokes || gesture.snapshot.images != self.images)
         {
-            self.push_undo(gesture.snapshot);
+            self.push_undo_entry(gesture.snapshot);
         }
     }
 
     /// Cancels the interactive scale gesture and restores the strokes.
     pub fn cancel_scale(&mut self) {
         if let Some(gesture) = self.scale_gesture.take() {
-            self.strokes = gesture.snapshot;
+            self.strokes = gesture.snapshot.strokes;
+            self.images = gesture.snapshot.images;
             self.revision += 1;
         }
     }
@@ -839,7 +967,7 @@ impl InkCanvas {
         };
         let centre_x = (min_x + max_x) / 2.0;
         let centre_y = (min_y + max_y) / 2.0;
-        let snapshot = self.strokes.clone();
+        let snapshot = self.snapshot();
         let selection: Vec<StrokeId> = self
             .strokes
             .iter()
@@ -865,11 +993,37 @@ impl InkCanvas {
                 changed = true;
             }
         }
+        for image in &mut self.images {
+            if image.page != self.page || !self.selection.contains(&image.id) {
+                continue;
+            }
+            let (origin, width, height) = scale_rect(
+                image.origin,
+                image.width_pt,
+                image.height_pt,
+                (centre_x, centre_y),
+                factor,
+            );
+            let width = width.min(page_size.width_pt());
+            let height = height.min(page_size.height_pt());
+            let origin = InkPoint::new(
+                origin.x.clamp(0.0, (page_size.width_pt() - width).max(0.0)),
+                origin
+                    .y
+                    .clamp(0.0, (page_size.height_pt() - height).max(0.0)),
+            );
+            if image.origin != origin || image.width_pt != width || image.height_pt != height {
+                image.origin = origin;
+                image.width_pt = width;
+                image.height_pt = height;
+                changed = true;
+            }
+        }
         if !changed {
             return false;
         }
         self.revision += 1;
-        self.push_undo(snapshot);
+        self.push_undo_entry(snapshot);
         true
     }
 
@@ -879,7 +1033,10 @@ impl InkCanvas {
         let Some(previous) = self.undo.pop() else {
             return false;
         };
-        let current = std::mem::replace(&mut self.strokes, previous);
+        let current = HistoryEntry {
+            strokes: std::mem::replace(&mut self.strokes, previous.strokes),
+            images: std::mem::replace(&mut self.images, previous.images),
+        };
         self.redo.push(current);
         self.selection.clear();
         self.revision += 1;
@@ -892,7 +1049,10 @@ impl InkCanvas {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        let current = std::mem::replace(&mut self.strokes, next);
+        let current = HistoryEntry {
+            strokes: std::mem::replace(&mut self.strokes, next.strokes),
+            images: std::mem::replace(&mut self.images, next.images),
+        };
         self.undo.push(current);
         self.selection.clear();
         self.revision += 1;
@@ -916,16 +1076,28 @@ impl InkCanvas {
     /// Records the gesture's start snapshot as an undo step (once per gesture).
     fn record_undo(&mut self) {
         if let Some(snapshot) = self.gesture_snapshot.take() {
-            self.push_undo(snapshot);
+            self.push_undo_entry(snapshot);
         }
     }
 
-    fn push_undo(&mut self, snapshot: Vec<Stroke>) {
+    /// Current state snapshot (strokes + images).
+    fn snapshot(&self) -> HistoryEntry {
+        HistoryEntry {
+            strokes: self.strokes.clone(),
+            images: self.images.clone(),
+        }
+    }
+
+    fn push_undo_entry(&mut self, snapshot: HistoryEntry) {
         self.undo.push(snapshot);
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    fn push_undo_with_images(&mut self, strokes: Vec<Stroke>, images: Vec<ImageElement>) {
+        self.push_undo_entry(HistoryEntry { strokes, images });
     }
 
     fn hits_selection(&self, point: InkPoint) -> bool {
@@ -934,6 +1106,8 @@ impl InkCanvas {
                 && stroke.page == self.page
                 && distance_to_polyline(point, &stroke.points)
                     <= SELECTION_HIT_TOLERANCE_PT + stroke.style.width_pt / 2.0
+        }) || self.images.iter().any(|image| {
+            self.selection.contains(&image.id) && image.page == self.page && image.contains(point)
         })
     }
 
@@ -941,6 +1115,7 @@ impl InkCanvas {
         let Interaction::Moving {
             start,
             origin,
+            origin_images,
             changed,
         } = moving
         else {
@@ -961,6 +1136,20 @@ impl InkCanvas {
                     .collect();
                 if stroke.points != moved {
                     stroke.points = moved;
+                    any_change = true;
+                }
+            }
+        }
+
+        for (id, original_origin, width, height) in origin_images.iter() {
+            if let Some(image) = self.images.iter_mut().find(|image| image.id == *id) {
+                let max_x = (page_size.width_pt() - *width).max(0.0);
+                let max_y = (page_size.height_pt() - *height).max(0.0);
+                let moved_x = (original_origin.x + delta_x).clamp(0.0, max_x);
+                let moved_y = (original_origin.y + delta_y).clamp(0.0, max_y);
+                let moved = InkPoint::new(moved_x, moved_y);
+                if image.origin != moved {
+                    image.origin = moved;
                     any_change = true;
                 }
             }
@@ -1003,11 +1192,20 @@ impl InkCanvas {
             removed |= hit;
             !hit
         });
+        // Images under the eraser are removed as a whole too.
+        self.images.retain(|image| {
+            let hit = image.page == page
+                && distance_to_segment_or_capsule(image, from, to) <= ERASER_RADIUS_PT;
+            removed |= hit;
+            !hit
+        });
         if removed {
             self.revision += 1;
             self.record_undo();
-            self.selection
-                .retain(|id| self.strokes.iter().any(|stroke| stroke.id == *id));
+            self.selection.retain(|id| {
+                self.strokes.iter().any(|stroke| stroke.id == *id)
+                    || self.images.iter().any(|image| image.id == *id)
+            });
         }
     }
 
@@ -1161,12 +1359,21 @@ impl InkCanvas {
         if polygon.len() < 3 {
             return;
         }
-        self.selection = self
+        let mut selection: Vec<StrokeId> = self
             .strokes
             .iter()
             .filter(|stroke| stroke.page == self.page && stroke_intersects_polygon(stroke, polygon))
             .map(|stroke| stroke.id)
             .collect();
+        for image in &self.images {
+            if image.page != self.page {
+                continue;
+            }
+            if image_intersects_polygon(image, polygon) {
+                selection.push(image.id);
+            }
+        }
+        self.selection = selection;
     }
 }
 
@@ -1354,6 +1561,80 @@ fn clamp_pressure(value: f32) -> Option<f32> {
     value.is_finite().then(|| value.clamp(0.0, 1.0))
 }
 
+/// Distance from an image rectangle to the capsule (segment `from`–`to`
+/// with radius 0), i.e. the minimum distance between the rectangle and the
+/// segment; `0` when the segment touches the rectangle.
+fn distance_to_segment_or_capsule(image: &ImageElement, from: InkPoint, to: InkPoint) -> f32 {
+    let (min_x, min_y, max_x, max_y) = image.bounds();
+    if to.x >= min_x && to.x <= max_x && to.y >= min_y && to.y <= max_y {
+        return 0.0;
+    }
+    if from.x >= min_x && from.x <= max_x && from.y >= min_y && from.y <= max_y {
+        return 0.0;
+    }
+    let corners = [
+        InkPoint::new(min_x, min_y),
+        InkPoint::new(max_x, min_y),
+        InkPoint::new(max_x, max_y),
+        InkPoint::new(min_x, max_y),
+    ];
+    let edges = [
+        (corners[0], corners[1]),
+        (corners[1], corners[2]),
+        (corners[2], corners[3]),
+        (corners[3], corners[0]),
+    ];
+    // Segment crosses an edge -> distance 0.
+    if edges
+        .iter()
+        .any(|(p, q)| segments_intersect(from, to, *p, *q))
+    {
+        return 0.0;
+    }
+    let polygon = [corners[0], corners[1], corners[2], corners[3]];
+    if point_in_polygon(from, &polygon) || point_in_polygon(to, &polygon) {
+        return 0.0;
+    }
+    edges
+        .iter()
+        .map(|(p, q)| distance_between_segments(from, to, *p, *q))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Whether an image intersects a lasso polygon: any image corner inside the
+/// polygon, any polygon vertex inside the image, or any edge crossing.
+fn image_intersects_polygon(image: &ImageElement, polygon: &[InkPoint]) -> bool {
+    let (min_x, min_y, max_x, max_y) = image.bounds();
+    let corners = [
+        InkPoint::new(min_x, min_y),
+        InkPoint::new(max_x, min_y),
+        InkPoint::new(max_x, max_y),
+        InkPoint::new(min_x, max_y),
+    ];
+    if corners
+        .iter()
+        .any(|corner| point_in_polygon(*corner, polygon))
+    {
+        return true;
+    }
+    if polygon.iter().any(|point| image.contains(*point)) {
+        return true;
+    }
+    let count = polygon.len();
+    (0..count).any(|i| {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % count];
+        [
+            (corners[0], corners[1]),
+            (corners[1], corners[2]),
+            (corners[2], corners[3]),
+            (corners[3], corners[0]),
+        ]
+        .iter()
+        .any(|(p, q)| segments_intersect(a, b, *p, *q))
+    })
+}
+
 /// Whether any point of the stroke lies inside `polygon` or any segment of the
 /// stroke intersects an edge of `polygon`.
 fn stroke_intersects_polygon(stroke: &Stroke, polygon: &[InkPoint]) -> bool {
@@ -1385,8 +1666,13 @@ fn shift_pages(strokes: &mut [Stroke], index: usize) {
     }
 }
 
-fn shift_pages_in_history(history: &mut [Vec<Stroke>], index: usize) {
+fn shift_pages_in_history(history: &mut [HistoryEntry], index: usize) {
     for snapshot in history {
-        shift_pages(snapshot, index);
+        shift_pages(&mut snapshot.strokes, index);
+        for image in &mut snapshot.images {
+            if image.page >= index {
+                image.page += 1;
+            }
+        }
     }
 }

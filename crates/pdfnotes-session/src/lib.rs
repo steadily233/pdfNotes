@@ -184,6 +184,8 @@ impl Session {
         let bytes = {
             let strokes = self.ink.strokes();
             self.annotated.write_annotations(strokes)?;
+            let images = self.ink.images();
+            self.annotated.write_images(images)?;
             // Incremental saves only append changed objects; once they have
             // grown the file notably, compact once to keep it small.
             let grown_too_much = self.bytes.len()
@@ -244,6 +246,8 @@ impl Session {
         // annotation document: `extract_pages` reads the annotations from it).
         let strokes = self.ink.strokes();
         self.annotated.write_annotations(strokes)?;
+        let images = self.ink.images();
+        self.annotated.write_images(images)?;
         self.annotated.extract_pages(pages)
     }
 
@@ -304,6 +308,7 @@ impl Session {
         let new_index = self.annotated.insert_page_after(after, template)?;
         self.ink.insert_page_at(new_index);
         self.annotated.write_annotations(self.ink.strokes())?;
+        self.annotated.write_images(self.ink.images())?;
         let bytes = self.annotated.save()?;
         // Rebuild only the rasterizer (the page tree changed); the annotation
         // writer keeps its internal state without re-parsing the file.
