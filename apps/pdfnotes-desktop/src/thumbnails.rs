@@ -68,12 +68,12 @@ impl ThumbnailWorker {
                             match pdf.render_page_content(page, spec) {
                                 Err(err) => Err(err.to_string()),
                                 Ok(rendered) => {
-                                    let dark = crate::theme::is_dark(&ctx);
+                                    let mode = crate::theme::current(&ctx);
                                     let image = crate::app::page_color_image(
                                         rendered.width() as usize,
                                         rendered.height() as usize,
                                         rendered.rgba(),
-                                        dark,
+                                        mode,
                                     );
                                     Ok(ctx.load_texture(
                                         "pdf-thumb",

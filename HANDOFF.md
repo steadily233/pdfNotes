@@ -55,6 +55,22 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: slim toolbar, modern settings screen, offwhite theme
+
+- **Toolbar slimmed**: only frequent actions remain (Pen · Marker · Eraser · Lasso · Shape, S/M/L
+  sizes, colour swatches, Undo/Redo/Delete, Add page, page indicator, Settings). Open, New notebook,
+  Export and the theme toggle moved into the **settings screen** (gear popover).
+- **Settings redesign**: sections with uppercase captions — Theme (segmented Dark/Offwhite/Light),
+  Document (New notebook / Open PDF… / Export pages… / Insert page rows with icon + description),
+  Drawing (Stabiliser slider, Eraser mode Whole stroke/Split), About.
+- **Offwhite theme** (`theme::Mode::Offwhite`): warm cream palette (canvas #ECE7DB, toolbar #F6F1E5,
+  border #D8CFBC, text #4A4236, accent #B06A3A, tab bar #E6DFD0); pages are warm-tinted paper
+  (`page_color_image` multiplies the white raster by #FAF6EC; transparent pixels take the warm page
+  fill). Theme toggle now cycles Light → Offwhite → Dark. Page textures and thumbnails track the
+  full `Mode` (re-render on theme change).
+- Tests: 326 total (settings helpers, offwhite palette/page look/toggle cycle, page_color_image
+  for all three modes).
+
 ### Latest change: Tokyo Night dark theme
 
 - Dark mode palette reworked to **Tokyo Night**: bg #1A1B26, tab bar #16161E, toolbar #1F2335,
@@ -102,7 +118,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   stroke/shape preview. The stored/PDF ink colour is never changed — only the screen rendering.
 - Tests: 304 total (dark_ink_color, theme defaults/page_look).
 
-### Latest change: split-screen page rendering fix
+### Previous change: split-screen page rendering fix
 
 - Two panes showing the same tab no longer fight over textures: `request_renders` no longer evicts
   textures of pages not visible in *that* pane; instead `PreviewApp::prune_textures_to_visible_panes`

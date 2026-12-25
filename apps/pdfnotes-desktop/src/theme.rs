@@ -11,8 +11,11 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Shadow, Stroke};
 /// Which colour scheme is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
-    /// Light chrome.
+    /// Light chrome (cool grey/blue-grey canvas).
     Light,
+    /// Offwhite / cream paper theme: warm, low-contrast beige chrome and warm
+    /// off-white pages — easy on the eyes for long writing sessions.
+    Offwhite,
     /// Dark chrome, white paper (default).
     #[default]
     Dark,
@@ -42,18 +45,25 @@ pub struct PageLook {
 /// The page appearance for the current theme.
 pub fn page_look(ctx: &egui::Context) -> PageLook {
     let palette = c(ctx);
-    if is_dark(ctx) {
-        PageLook {
+    match current(ctx) {
+        Mode::Dark => PageLook {
             background: Color32::from_rgb(0x16, 0x16, 0x1E),
             invert: true,
             tint: Color32::WHITE,
-        }
-    } else {
-        PageLook {
+        },
+        Mode::Light => PageLook {
             background: palette.page_fill,
             invert: false,
             tint: Color32::WHITE,
-        }
+        },
+        Mode::Offwhite => PageLook {
+            background: palette.canvas_background,
+            // Warm paper: the white page raster is tinted cream (multiplied),
+            // and transparent pixels get the warm page fill instead of pure
+            // white.
+            invert: false,
+            tint: palette.page_fill,
+        },
     }
 }
 
@@ -75,7 +85,8 @@ fn mode_key() -> egui::Id {
 /// Toggles between light and dark.
 pub fn toggle(ctx: &egui::Context) {
     let next = match current(ctx) {
-        Mode::Light => Mode::Dark,
+        Mode::Light => Mode::Offwhite,
+        Mode::Offwhite => Mode::Dark,
         Mode::Dark => Mode::Light,
     };
     set(ctx, next);
@@ -157,6 +168,32 @@ pub fn c(ctx: &egui::Context) -> Palette {
             page_shadow_color: Color32::from_black_alpha(26),
             floating_shadow_color: Color32::from_black_alpha(38),
         },
+        // Offwhite: warm paper theme. Cream canvas, beige chrome, muted brown
+        // ink text, soft warm accent. Pages stay warm off-white (see page_look).
+        Mode::Offwhite => Palette {
+            canvas_background: Color32::from_rgb(0xEC, 0xE7, 0xDB),
+            page_fill: Color32::from_rgb(0xFA, 0xF6, 0xEC),
+            toolbar_fill: Color32::from_rgb(0xF6, 0xF1, 0xE5),
+            toolbar_border: Color32::from_rgb(0xD8, 0xCF, 0xBC),
+            text: Color32::from_rgb(0x4A, 0x42, 0x36),
+            text_weak: Color32::from_rgb(0x8A, 0x80, 0x70),
+            icon_active: Color32::from_rgb(0xFF, 0xFA, 0xF0),
+            icon_disabled: Color32::from_rgb(0xBD, 0xB5, 0xA5),
+            accent: Color32::from_rgb(0xB0, 0x6A, 0x3A),
+            accent_soft: Color32::from_rgb(0xEE, 0xE3, 0xD0),
+            selection: Color32::from_rgb(0xB0, 0x6A, 0x3A),
+            scrollbar_track: Color32::from_black_alpha(10),
+            scrollbar_handle: Color32::from_black_alpha(60),
+            scrollbar_handle_active: Color32::from_rgb(0xB0, 0x6A, 0x3A),
+            focus_border: Color32::from_rgba_unmultiplied(0xB0, 0x6A, 0x3A, 150),
+            tab_bar_fill: Color32::from_rgb(0xE6, 0xDF, 0xD0),
+            tab_secondary_fill: Color32::from_rgb(0xF0, 0xEA, 0xDC),
+            error_text: Color32::from_rgb(0xA8, 0x3E, 0x2E),
+            error_fill: Color32::from_rgb(0xF3, 0xE0, 0xD4),
+            loading_shimmer: Color32::from_rgb(0xF3, 0xEE, 0xE2),
+            page_shadow_color: Color32::from_black_alpha(26),
+            floating_shadow_color: Color32::from_black_alpha(40),
+        },
         // Tokyo Night palette (nightfox/tokyonight.nvim):
         // bg #1a1b26, bg_dark #16161e, bg_highlight #292e42, blue #7aa2f7,
         // teal #7dcfff, purple #bb9af7, green #9ece6a, orange #ff9e64,
@@ -234,7 +271,7 @@ pub fn popup_frame(ctx: &egui::Context) -> egui::Frame {
 pub fn apply(ctx: &egui::Context) {
     let p = c(ctx);
     let mut visuals = match current(ctx) {
-        Mode::Light => egui::Visuals::light(),
+        Mode::Light | Mode::Offwhite => egui::Visuals::light(),
         Mode::Dark => egui::Visuals::dark(),
     };
     visuals.override_text_color = Some(p.text);
@@ -280,5 +317,24 @@ mod tests {
     #[test]
     fn default_mode_is_dark() {
         assert_eq!(Mode::default(), Mode::Dark);
+    }
+
+    #[test]
+    fn offwhite_has_warm_tones_and_a_cream_page() {
+        let ctx = egui::Context::default();
+        set(&ctx, Mode::Offwhite);
+        let palette = c(&ctx);
+        assert!(palette.canvas_background.r() > palette.canvas_background.b());
+        let look = page_look(&ctx);
+        assert!(!look.invert);
+        assert!(look.tint.r() > look.tint.b(), "warm page tint");
+        // Cycling: Light -> Offwhite -> Dark -> Light.
+        set(&ctx, Mode::Light);
+        toggle(&ctx);
+        assert_eq!(current(&ctx), Mode::Offwhite);
+        toggle(&ctx);
+        assert_eq!(current(&ctx), Mode::Dark);
+        toggle(&ctx);
+        assert_eq!(current(&ctx), Mode::Light);
     }
 }

@@ -55,8 +55,6 @@ pub enum Icon {
     Export,
     /// Sidebar layout icon (toggle the page sidebar).
     Sidebar,
-    /// Half-filled circle (toggle dark mode).
-    ThemeToggle,
     /// Empty page (blank page template).
     PageBlank,
     /// Squared page (grid page template).
@@ -349,25 +347,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([norm(rect, 0.36, 0.62), norm(rect, 0.66, 0.62)], stroke);
             painter.line_segment([norm(rect, 0.51, 0.47), norm(rect, 0.51, 0.77)], stroke);
         }
-        Icon::ThemeToggle => {
-            let center = rect.center();
-            let radius = rect.width() * 0.36;
-            painter.circle_stroke(center, radius, stroke);
-            // Fill the right half to signal "light / dark contrast".
-            let mut half = Vec::with_capacity(13);
-            half.push(center);
-            for step in 0..=12 {
-                let angle =
-                    -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 12.0;
-                half.push(pos2(
-                    center.x + radius * angle.cos(),
-                    center.y + radius * angle.sin(),
-                ));
-            }
-            painter.add(Shape::convex_polygon(half, color, Stroke::NONE));
-        }
         Icon::Export => {
-            // Tray + arrow up.
             painter.line_segment([norm(rect, 0.18, 0.74), norm(rect, 0.18, 0.88)], stroke);
             painter.line_segment([norm(rect, 0.82, 0.74), norm(rect, 0.82, 0.88)], stroke);
             painter.line_segment([norm(rect, 0.18, 0.88), norm(rect, 0.82, 0.88)], stroke);
@@ -376,7 +356,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([norm(rect, 0.50, 0.16), norm(rect, 0.70, 0.36)], stroke);
         }
         Icon::Sidebar => {
-            // Window frame with a narrow left column.
             let frame = Rect::from_min_max(norm(rect, 0.10, 0.18), norm(rect, 0.90, 0.82));
             painter.rect_stroke(
                 frame,
@@ -385,7 +364,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 egui::StrokeKind::Middle,
             );
             painter.line_segment([norm(rect, 0.36, 0.18), norm(rect, 0.36, 0.82)], stroke);
-            // Three small page rows in the sidebar.
             for y in [0.36, 0.50, 0.64] {
                 painter.line_segment(
                     [norm(rect, 0.17, y), norm(rect, 0.29, y)],

@@ -37,6 +37,8 @@ struct PageTexture {
     texture: egui::TextureHandle,
     /// Rendered for dark mode (inverted page).
     dark: bool,
+    /// Theme mode the texture was rendered for (Light/Dark/Offwhite).
+    mode: crate::theme::Mode,
 }
 
 /// Real pointer pressure for this frame, if the platform reported one (e.g.
@@ -129,8 +131,8 @@ struct DocumentTab {
     thumb_queue: ThumbnailQueue,
     /// Pages currently requested from the worker (at most a few at a time).
     thumb_in_flight: usize,
-    /// Whether the last thumbnail poll reported that the theme changed.
-    thumb_theme_dark: bool,
+    /// Theme mode the thumbnails were rendered for.
+    thumb_theme: crate::theme::Mode,
 }
 
 impl DocumentTab {
@@ -157,7 +159,7 @@ impl DocumentTab {
             thumb_worker,
             thumb_queue: ThumbnailQueue::default(),
             thumb_in_flight: 0,
-            thumb_theme_dark: theme::is_dark(ctx),
+            thumb_theme: theme::current(ctx),
         }
     }
 
@@ -180,12 +182,12 @@ impl DocumentTab {
             self.pending = None;
             match done.result {
                 Ok(page) => {
-                    let dark = theme::is_dark(ctx);
+                    let mode = theme::current(ctx);
                     let image = page_color_image(
                         page.width() as usize,
                         page.height() as usize,
                         page.rgba(),
-                        dark,
+                        mode,
                     );
                     let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
                     self.textures.insert(
@@ -193,7 +195,8 @@ impl DocumentTab {
                         PageTexture {
                             key: done.key,
                             texture,
-                            dark,
+                            dark: mode == theme::Mode::Dark,
+                            mode,
                         },
                     );
                     self.failed = None;
@@ -212,13 +215,13 @@ impl DocumentTab {
     /// with the page count and theme.
     fn poll_thumbnails(&mut self, ctx: &egui::Context) -> bool {
         let page_count = self.session.page_count();
-        let dark = theme::is_dark(ctx);
+        let mode = theme::current(ctx);
         let mut any = false;
-        if page_count != self.thumb_page_count || dark != self.thumb_theme_dark {
-            // Pages were inserted or the theme flipped: all thumbnails are stale.
+        if page_count != self.thumb_page_count || mode != self.thumb_theme {
+            // Pages were inserted or the theme changed: all thumbnails are stale.
             self.thumbnails = vec![None; page_count];
             self.thumb_page_count = page_count;
-            self.thumb_theme_dark = dark;
+            self.thumb_theme = mode;
             self.thumb_queue.clear();
             self.thumb_in_flight = 0;
         }
@@ -267,10 +270,13 @@ impl DocumentTab {
         let mut candidates = visible.to_vec();
         candidates.sort_by_key(|page| (*page != current_page, page.abs_diff(current_page)));
         let dark = theme::is_dark(ctx);
+        let mode = theme::current(ctx);
         for page in candidates {
             let wanted = RenderKey { page, spec };
             let up_to_date = self.textures.get(&page).is_some_and(|cached| {
-                !needs_rerender(Some(cached.key), wanted) && cached.dark == dark
+                !needs_rerender(Some(cached.key), wanted)
+                    && cached.dark == dark
+                    && cached.mode == mode
             });
             if up_to_date || self.failed == Some(wanted) {
                 continue;
@@ -986,7 +992,7 @@ impl PreviewApp {
                 .show(ctx, |ui| {
                     theme::popup_frame(ctx).show(ui, |ui| match self.popover {
                         Popover::None => {}
-                        Popover::Settings => self.settings_popover(ui),
+                        Popover::Settings => self.settings_popover(ctx, ui),
                         Popover::AddPage => self.add_page_popover(ctx, ui),
                         Popover::NewNotebook => self.new_notebook_popover(ctx, ui),
                         Popover::Shape => self.shape_popover(ui),
@@ -999,20 +1005,6 @@ impl PreviewApp {
     fn floating_toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
         ui.horizontal(|ui| {
-            if icons::icon_button(ui, Icon::Open, false, true, "Open a PDF (Cmd/Ctrl+O)") {
-                self.open_dialog(ctx);
-            }
-            if icons::icon_button(
-                ui,
-                Icon::NewNotebook,
-                self.popover == Popover::NewNotebook,
-                true,
-                "Create a new notebook (blank or grid pages)",
-            ) {
-                self.popover = toggle_popover(self.popover, Popover::NewNotebook);
-            }
-            toolbar_separator(ui);
-
             let has_document = self.focused_tab().is_some();
             let tool = self.ink().map_or(Tool::Pen, InkCanvas::tool);
             let size = self.ink().map_or(StrokeSize::Medium, InkCanvas::size);
@@ -1122,25 +1114,6 @@ impl PreviewApp {
             ) {
                 self.popover = toggle_popover(self.popover, Popover::AddPage);
             }
-            if icons::icon_button(
-                ui,
-                Icon::Export,
-                self.popover == Popover::Export,
-                has_document,
-                "Export pages as PDF or PNG",
-            ) {
-                if self.popover != Popover::Export {
-                    // Pre-fill with the current page when opening.
-                    let current = self.focused_state().current_page() + 1;
-                    self.export_pages_text = if self.export_pages_text.is_empty() {
-                        current.to_string()
-                    } else {
-                        self.export_pages_text.clone()
-                    };
-                }
-                self.popover = toggle_popover(self.popover, Popover::Export);
-            }
-
             let page_count = self.focused_state().page_count();
             if let Some(input) = self.page_jump.as_mut() {
                 let field = ui.add(
@@ -1193,19 +1166,10 @@ impl PreviewApp {
 
             if icons::icon_button(
                 ui,
-                Icon::ThemeToggle,
-                theme::current(ctx) == theme::Mode::Dark,
-                true,
-                "Toggle dark mode (Cmd/Ctrl+Shift+D)",
-            ) {
-                theme::toggle(ctx);
-            }
-            if icons::icon_button(
-                ui,
                 Icon::Settings,
                 self.popover == Popover::Settings,
                 true,
-                "Settings: stabiliser and eraser mode",
+                "Settings: theme, export, new notebook, stabiliser, eraser",
             ) {
                 self.popover = toggle_popover(self.popover, Popover::Settings);
             }
@@ -1358,66 +1322,142 @@ impl PreviewApp {
         }
     }
 
-    /// Content of the settings popover: stabiliser strength and eraser mode.
-    fn settings_popover(&mut self, ui: &mut egui::Ui) {
-        let p = theme::c(ui.ctx());
+    /// The settings screen (opened from the gear button): theme, actions for
+    /// rarely used features (new notebook, open, export, add page), drawing
+    /// preferences (stabiliser, eraser mode) and about. Sections with headers
+    /// and clear two-column rows instead of a loose checkbox stack.
+    fn settings_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let p = theme::c(ctx);
         let has_document = self.focused_tab().is_some();
-        ui.set_min_width(240.0);
+        ui.set_min_width(320.0);
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+
         ui.label(
             egui::RichText::new("Settings")
-                .size(13.0)
-                .color(p.text_weak),
+                .size(15.0)
+                .strong()
+                .color(p.text),
         );
-        ui.add_space(6.0);
+        ui.add_space(2.0);
 
-        ui.label("Stabiliser");
-        let mut strength = self.ink().map_or(
-            pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
-            InkCanvas::stabilizer_strength,
-        );
-        let slider = ui.add_enabled(
+        // --- Theme -----------------------------------------------------------
+        settings_section(ui, "Theme", p);
+        let mode = theme::current(ctx);
+        ui.horizontal(|ui| {
+            if settings_choice(ui, "Dark", mode == theme::Mode::Dark, p) {
+                theme::set(ctx, theme::Mode::Dark);
+            }
+            if settings_choice(ui, "Offwhite", mode == theme::Mode::Offwhite, p) {
+                theme::set(ctx, theme::Mode::Offwhite);
+            }
+            if settings_choice(ui, "Light", mode == theme::Mode::Light, p) {
+                theme::set(ctx, theme::Mode::Light);
+            }
+        });
+
+        // --- Document --------------------------------------------------------
+        ui.add_space(6.0);
+        settings_section(ui, "Document", p);
+        if settings_action(
+            ui,
+            Icon::NewNotebook,
+            "New notebook",
+            "Blank or grid A4 notebook (PDF)",
+            true,
+            p,
+        ) {
+            self.popover = Popover::NewNotebook;
+        }
+        if settings_action(
+            ui,
+            Icon::Open,
+            "Open PDF…",
+            "Open an existing PDF (Cmd/Ctrl+O)",
+            true,
+            p,
+        ) {
+            self.popover = Popover::None;
+            self.open_dialog(ctx);
+        }
+        if settings_action(
+            ui,
+            Icon::Export,
+            "Export pages…",
+            "Export single pages or a range as PDF or PNG",
             has_document,
-            egui::Slider::new(&mut strength, 0.0..=0.9)
-                .show_value(true)
-                .fixed_decimals(2),
-        );
-        if slider.changed()
-            && let Some(ink) = self.ink_mut()
-        {
-            ink.set_stabilizer_strength(strength);
+            p,
+        ) {
+            if self.popover != Popover::Export {
+                let current = self.focused_state().current_page() + 1;
+                if self.export_pages_text.is_empty() {
+                    self.export_pages_text = current.to_string();
+                }
+            }
+            self.popover = Popover::Export;
         }
-        ui.add_space(6.0);
-
-        let mut dark = theme::current(ui.ctx()) == theme::Mode::Dark;
-        if ui
-            .checkbox(&mut dark, "Dark mode")
-            .on_hover_text("Toggle between light and dark chrome (Cmd/Ctrl+Shift+D)")
-            .changed()
-        {
-            theme::toggle(ui.ctx());
+        if settings_action(
+            ui,
+            Icon::AddPage,
+            "Insert page",
+            "Insert a blank or grid page after the current one",
+            has_document,
+            p,
+        ) {
+            self.popover = Popover::AddPage;
         }
-        ui.add_space(6.0);
 
-        let mut partial = self
-            .ink()
-            .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
-        if ui
-            .add_enabled(
-                has_document,
-                egui::Checkbox::new(&mut partial, "Split eraser"),
-            )
-            .on_hover_text(
-                "Eraser mode: Split cuts only the part under the eraser; off removes whole strokes",
-            )
-            .changed()
-            && let Some(ink) = self.ink_mut()
-        {
-            ink.set_eraser_mode(if partial {
-                EraserMode::Partial
-            } else {
-                EraserMode::Object
+        // --- Drawing --------------------------------------------------------
+        ui.add_space(6.0);
+        settings_section(ui, "Drawing", p);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Stabiliser").color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut strength = self.ink().map_or(
+                    pdfnotes_ink::DEFAULT_STABILIZER_STRENGTH,
+                    InkCanvas::stabilizer_strength,
+                );
+                let slider = ui.add_enabled(
+                    has_document,
+                    egui::Slider::new(&mut strength, 0.0..=0.9)
+                        .show_value(true)
+                        .fixed_decimals(2),
+                );
+                if slider.changed()
+                    && let Some(ink) = self.ink_mut()
+                {
+                    ink.set_stabilizer_strength(strength);
+                }
             });
-        }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Eraser mode").color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let partial = self
+                    .ink()
+                    .is_some_and(|ink| ink.eraser_mode() == EraserMode::Partial);
+                if settings_choice(ui, "Split", partial, p) && has_document {
+                    if let Some(ink) = self.ink_mut() {
+                        ink.set_eraser_mode(EraserMode::Partial);
+                    }
+                } else if settings_choice(ui, "Whole stroke", !partial, p) && has_document {
+                    if let Some(ink) = self.ink_mut() {
+                        ink.set_eraser_mode(EraserMode::Object);
+                    }
+                }
+            });
+        });
+
+        // --- About -----------------------------------------------------------
+        ui.add_space(6.0);
+        settings_section(ui, "About", p);
+        ui.label(
+            egui::RichText::new(format!(
+                "pdfnotes {} — PDF is the only format. Cmd/Ctrl+S saves.",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .size(11.0)
+            .color(p.text_weak),
+        );
     }
 
     /// Content of the add-page popover: blank or squared grid page.
@@ -2732,6 +2772,7 @@ fn paint_loading_placeholder(
     } else {
         theme::c(ctx).loading_shimmer
     };
+    let _ = &look.tint;
     painter.rect_filled(page_rect, egui::CornerRadius::ZERO, base);
     let clipped_band = band.intersect(page_rect);
     if clipped_band.height() > 0.0 {
@@ -2745,6 +2786,91 @@ fn paint_loading_placeholder(
         theme::c(ctx).text_weak,
     );
     ctx.request_repaint_after(std::time::Duration::from_millis(40));
+}
+
+/// A small section header for the settings screen.
+fn settings_section(ui: &mut egui::Ui, title: &str, p: theme::Palette) {
+    ui.label(
+        egui::RichText::new(title.to_uppercase())
+            .size(10.5)
+            .color(p.text_weak),
+    );
+}
+
+/// A settings action row (icon + label + optional description), full width.
+/// Returns `true` when clicked.
+fn settings_action(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    description: &str,
+    enabled: bool,
+    p: theme::Palette,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    let hovered = enabled && response.hovered();
+    let color = if enabled { p.text } else { p.icon_disabled };
+    {
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, egui::CornerRadius::same(8), p.accent_soft);
+        }
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 18.0, rect.center().y),
+            egui::vec2(18.0, 18.0),
+        );
+        icons::draw_icon(painter, icon_rect, icon, color);
+        painter.text(
+            egui::pos2(rect.min.x + 38.0, rect.center().y - 7.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.5),
+            color,
+        );
+        painter.text(
+            egui::pos2(rect.min.x + 38.0, rect.center().y + 8.0),
+            egui::Align2::LEFT_CENTER,
+            description,
+            egui::FontId::proportional(11.0),
+            p.text_weak,
+        );
+    }
+    enabled && response.clicked()
+}
+
+/// A compact segmented choice button (e.g. "Dark" / "Light"). Returns `true`
+/// when clicked.
+fn settings_choice(ui: &mut egui::Ui, label: &str, selected: bool, p: theme::Palette) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(64.0, 26.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let fill = if selected {
+        p.accent
+    } else if hovered {
+        p.accent_soft
+    } else {
+        p.toolbar_fill
+    };
+    let border = if selected { p.accent } else { p.toolbar_border };
+    let color = if selected { p.icon_active } else { p.text };
+    {
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(7), fill);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(7),
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(12.0),
+            color,
+        );
+    }
+    response.clicked()
 }
 
 /// Toggles `next` in the popover state: opens it, or closes it if it is
@@ -2768,25 +2894,47 @@ pub(crate) fn page_color_image(
     width: usize,
     height: usize,
     rgba: &[u8],
-    dark: bool,
+    mode: crate::theme::Mode,
 ) -> egui::ColorImage {
-    if !dark {
-        return egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+    use crate::theme::Mode;
+    match mode {
+        Mode::Light => egui::ColorImage::from_rgba_unmultiplied([width, height], rgba),
+        Mode::Dark => {
+            let pixels: Vec<egui::Color32> = rgba
+                .chunks_exact(4)
+                .map(|px| {
+                    let alpha = px[3];
+                    if alpha == 0 {
+                        return egui::Color32::from_rgb(0x16, 0x16, 0x1E);
+                    }
+                    let r = 255 - px[0];
+                    let g = 255 - px[1];
+                    let b = 255 - px[2];
+                    egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                })
+                .collect();
+            egui::ColorImage::new([width, height], pixels)
+        }
+        Mode::Offwhite => {
+            // Warm paper: tint the white page raster cream (multiply by the
+            // warm off-white), transparent pixels get the warm page fill.
+            let (tr, tg, tb) = (0xFAu32, 0xF6, 0xEC);
+            let pixels: Vec<egui::Color32> = rgba
+                .chunks_exact(4)
+                .map(|px| {
+                    let alpha = px[3];
+                    if alpha == 0 {
+                        return egui::Color32::from_rgb(0xFA, 0xF6, 0xEC);
+                    }
+                    let r = ((px[0] as u32 * tr) / 255) as u8;
+                    let g = ((px[1] as u32 * tg) / 255) as u8;
+                    let b = ((px[2] as u32 * tb) / 255) as u8;
+                    egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                })
+                .collect();
+            egui::ColorImage::new([width, height], pixels)
+        }
     }
-    let pixels: Vec<egui::Color32> = rgba
-        .chunks_exact(4)
-        .map(|px| {
-            let alpha = px[3];
-            if alpha == 0 {
-                return egui::Color32::from_rgb(0x16, 0x16, 0x1E);
-            }
-            let r = 255 - px[0];
-            let g = 255 - px[1];
-            let b = 255 - px[2];
-            egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
-        })
-        .collect();
-    egui::ColorImage::new([width, height], pixels)
 }
 
 /// Appends one outline to `mesh`, mapping page points to screen coordinates.
@@ -2894,5 +3042,41 @@ mod export_range_tests {
         assert!(parse("abc").is_err());
         assert!(parse("11").is_err());
         assert!(parse("1-11").is_err());
+    }
+}
+
+#[cfg(test)]
+mod page_image_tests {
+    use super::*;
+
+    #[test]
+    fn offwhite_page_image_is_warm_and_not_inverted() {
+        // A white pixel stays a warm off-white; a black pixel stays dark.
+        let rgba = [255u8, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0];
+        let image = page_color_image(3, 1, &rgba, theme::Mode::Offwhite);
+        assert!(
+            image.pixels[0].r() > image.pixels[0].b(),
+            "paper tinted warm"
+        );
+        assert_eq!(
+            image.pixels[1],
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 255)
+        );
+        assert_eq!(image.pixels[2], egui::Color32::from_rgb(0xFA, 0xF6, 0xEC));
+    }
+
+    #[test]
+    fn dark_page_image_inverts_and_light_keeps_white() {
+        let rgba = [255u8, 255, 255, 255, 0, 0, 0, 255];
+        let dark = page_color_image(2, 1, &rgba, theme::Mode::Dark);
+        assert_eq!(
+            dark.pixels[0],
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 255)
+        );
+        let light = page_color_image(2, 1, &rgba, theme::Mode::Light);
+        assert_eq!(
+            light.pixels[0],
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 255)
+        );
     }
 }
