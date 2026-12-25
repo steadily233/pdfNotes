@@ -2728,7 +2728,7 @@ fn paint_loading_placeholder(
     let look = theme::page_look(ctx);
     let base = look.background;
     let shimmer = if look.invert {
-        egui::Color32::from_rgb(0x1E, 0x20, 0x24)
+        egui::Color32::from_rgb(0x29, 0x2E, 0x42)
     } else {
         theme::c(ctx).loading_shimmer
     };
@@ -2778,7 +2778,7 @@ pub(crate) fn page_color_image(
         .map(|px| {
             let alpha = px[3];
             if alpha == 0 {
-                return egui::Color32::from_rgb(0x12, 0x13, 0x15);
+                return egui::Color32::from_rgb(0x16, 0x16, 0x1E);
             }
             let r = 255 - px[0];
             let g = 255 - px[1];

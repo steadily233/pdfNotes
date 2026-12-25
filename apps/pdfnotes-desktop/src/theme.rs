@@ -44,7 +44,7 @@ pub fn page_look(ctx: &egui::Context) -> PageLook {
     let palette = c(ctx);
     if is_dark(ctx) {
         PageLook {
-            background: Color32::from_rgb(0x12, 0x13, 0x15),
+            background: Color32::from_rgb(0x16, 0x16, 0x1E),
             invert: true,
             tint: Color32::WHITE,
         }
@@ -157,29 +157,33 @@ pub fn c(ctx: &egui::Context) -> Palette {
             page_shadow_color: Color32::from_black_alpha(26),
             floating_shadow_color: Color32::from_black_alpha(38),
         },
+        // Tokyo Night palette (nightfox/tokyonight.nvim):
+        // bg #1a1b26, bg_dark #16161e, bg_highlight #292e42, blue #7aa2f7,
+        // teal #7dcfff, purple #bb9af7, green #9ece6a, orange #ff9e64,
+        // yellow #e0af68, red #f7768e, fg #c0caf5, comment #565f89.
         Mode::Dark => Palette {
-            canvas_background: Color32::from_rgb(0x1E, 0x1F, 0x22),
+            canvas_background: Color32::from_rgb(0x1A, 0x1B, 0x26),
             page_fill: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            toolbar_fill: Color32::from_rgb(0x2A, 0x2C, 0x30),
-            toolbar_border: Color32::from_rgb(0x3A, 0x3D, 0x43),
-            text: Color32::from_rgb(0xE4, 0xE6, 0xEA),
-            text_weak: Color32::from_rgb(0x9A, 0x9F, 0xA8),
-            icon_active: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            icon_disabled: Color32::from_rgb(0x55, 0x58, 0x5E),
-            accent: Color32::from_rgb(0x4C, 0x8D, 0xFF),
-            accent_soft: Color32::from_rgb(0x2A, 0x38, 0x50),
-            selection: Color32::from_rgb(0x4C, 0x8D, 0xFF),
-            scrollbar_track: Color32::from_white_alpha(12),
-            scrollbar_handle: Color32::from_white_alpha(70),
-            scrollbar_handle_active: Color32::from_white_alpha(120),
-            focus_border: Color32::from_rgba_unmultiplied(0x4C, 0x8D, 0xFF, 170),
-            tab_bar_fill: Color32::from_rgb(0x25, 0x26, 0x29),
-            tab_secondary_fill: Color32::from_rgb(0x30, 0x33, 0x39),
-            error_text: Color32::from_rgb(0xFF, 0x8A, 0x8A),
-            error_fill: Color32::from_rgb(0x3A, 0x25, 0x25),
+            toolbar_fill: Color32::from_rgb(0x1F, 0x23, 0x35),
+            toolbar_border: Color32::from_rgb(0x29, 0x2E, 0x42),
+            text: Color32::from_rgb(0xC0, 0xCA, 0xF5),
+            text_weak: Color32::from_rgb(0x73, 0x7A, 0xA2),
+            icon_active: Color32::from_rgb(0x1A, 0x1B, 0x26),
+            icon_disabled: Color32::from_rgb(0x3B, 0x42, 0x61),
+            accent: Color32::from_rgb(0x7A, 0xA2, 0xF7),
+            accent_soft: Color32::from_rgb(0x28, 0x33, 0x55),
+            selection: Color32::from_rgb(0x7D, 0xCF, 0xFF),
+            scrollbar_track: Color32::from_white_alpha(10),
+            scrollbar_handle: Color32::from_white_alpha(55),
+            scrollbar_handle_active: Color32::from_rgb(0x7A, 0xA2, 0xF7),
+            focus_border: Color32::from_rgba_unmultiplied(0x7A, 0xA2, 0xF7, 160),
+            tab_bar_fill: Color32::from_rgb(0x16, 0x16, 0x1E),
+            tab_secondary_fill: Color32::from_rgb(0x29, 0x2E, 0x42),
+            error_text: Color32::from_rgb(0xF7, 0x76, 0x8E),
+            error_fill: Color32::from_rgb(0x3A, 0x21, 0x2E),
             loading_shimmer: Color32::from_rgb(0xF1, 0xF3, 0xF7),
-            page_shadow_color: Color32::from_black_alpha(90),
-            floating_shadow_color: Color32::from_black_alpha(130),
+            page_shadow_color: Color32::from_black_alpha(110),
+            floating_shadow_color: Color32::from_black_alpha(140),
         },
     }
 }
@@ -253,7 +257,13 @@ mod tests {
         assert!(is_dark(&ctx));
         let look = page_look(&ctx);
         assert!(look.invert, "dark mode inverts pages");
-        assert!(look.background.r() < 40, "dark page background");
+        assert_eq!(look.background, Color32::from_rgb(0x16, 0x16, 0x1E));
+        // Tokyo Night accent (blue) for the active tool.
+        assert_eq!(c(&ctx).accent, Color32::from_rgb(0x7A, 0xA2, 0xF7));
+        assert_eq!(
+            c(&ctx).canvas_background,
+            Color32::from_rgb(0x1A, 0x1B, 0x26)
+        );
     }
 
     #[test]

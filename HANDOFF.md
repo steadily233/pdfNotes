@@ -55,6 +55,14 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: Tokyo Night dark theme
+
+- Dark mode palette reworked to **Tokyo Night**: bg #1A1B26, tab bar #16161E, toolbar #1F2335,
+  borders #292E42, text #C0CAF5, muted #737AA2, accent blue #7AA2F7, selection/cyan #7DCFFF,
+  dim hover #283355, error #F7768E; dark pages and the loading shimmer use the same tones
+  (#16161E paper, #292E42 shimmer). Active icons use dark text on the blue accent.
+- Tests: 323 total.
+
 ### Latest change: collapsible page sidebar
 
 - **Left sidebar** (`egui::SidePanel::left("page-sidebar")`, resizable 96..220 px, toggle button in
@@ -69,7 +77,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   on page-count change or theme flip.
 - Tests: 320 total (thumbnail spec/order/queue unit tests).
 
-### Latest change: export pages as PDF / PNG
+### Previous change: export pages as PDF / PNG
 
 - `pdfnotes_pdf::AnnotatedPdf::{extract_pages, extract_pages_without_ink}`: copies a page selection
   into a fresh, self-contained PDF (content + resources deep-copied, foreign annotations kept, ink

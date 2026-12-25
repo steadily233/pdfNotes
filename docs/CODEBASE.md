@@ -276,7 +276,7 @@ one undo step per erase gesture).
   (half-filled circle, accent-filled while dark mode is active), plus the page indicator
   (`n / m`, click or `G` to jump). The size presets are disabled while the eraser/lasso/shape
   tool is active (only pen and highlighter sizes matter). The app has a **dark mode**
-  (`theme::Mode::{Light, Dark}`, stored in egui context data; **Dark is the default**): the toolbar
+  (`theme::Mode::{Light, Dark}`, stored in egui context data; **Dark is the default**, styled after the Tokyo Night palette: canvas #1A1B26, tab bar #16161E, toolbar #1F2335, border #292E42, text #C0CAF5, accent blue #7AA2F7, selection cyan #7DCFFF, error #F7768E, dark page background #16161E): the toolbar
   ThemeToggle button, a "Dark mode" checkbox in the Settings popover and `Cmd/Ctrl+Shift+D` all
   toggle it. `theme::page_look(ctx)` gives the page appearance: in dark mode pages are **inverted**
   (black paper #121315 with light text, transparent pixels take the dark page background) and
