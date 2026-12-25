@@ -3,3 +3,6 @@
 .DS_Store
 *.png
 !fixtures/**/*.png
+
+# Built artifacts are published as GitHub release assets, not committed
+dist/
