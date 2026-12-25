@@ -15,7 +15,21 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: rotated pages (PDF y-flip) + FFI gesture/preview/image APIs
+### Latest change: mobile shells use the new FFI (multi-page, hand scroll, pressure, SAF save)
+
+- **Android** (`apps/pdfnotes-android/.../NotesScreen.kt`): `Viewer` drives the canvas — visible
+  pages from `visiblePages()/pageRect()` painted as bitmaps, Hand toggle (or touch outside a page)
+  drags through `scrollByPx`, page indicator `n / m` follows `Viewer.currentPage()`, `MotionEvent`
+  pressure forwarded as `PointerEvent.pressure`, undo/redo re-render the page, Save writes back to
+  the picked SAF URI (persistable read/write permission; fallback: export to the app's files dir).
+  Bitmap cache is pruned to visible pages.
+- **iOS** (`apps/pdfnotes-ios/.../NotesScreen.swift`): same model with SwiftUI `Canvas` + `Viewer`,
+  Hand toggle, page indicator, `fileImporter` + write-back to the security-scoped URL, temp export
+  fallback.
+- Still not compilable on this Mac (no Android SDK/NDK, no Xcode): first real build happens in the
+  CI workflows.
+
+### Previous change: rotated pages (PDF y-flip) + FFI gesture/preview/image APIs
 
 - **Rotated pages** (`pdfnotes-pdf`, tests `crates/pdfnotes-pdf/tests/rotated_pages.rs`): ink lives
   in *displayed* page space; the PDF user space is the unrotated `/MediaBox`. `AnnotatedPdf::page_size`

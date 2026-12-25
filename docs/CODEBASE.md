@@ -512,14 +512,23 @@ one undo step per erase gesture).
   `#![allow(unsafe_code)]` at the top of `lib.rs`).
 
 Android shell (`apps/pdfnotes-android/`): Kotlin/Compose project (`MainActivity`, `NotesScreen` —
-toolbar, SAF picker, canvas painting a `Bitmap` from `Session.renderPageWithAnnotations`, touches
-as `PointerEvent`s) using the UniFFI bindings (`uniffi.notes_ffi`, JNA). The Rust library is built
+toolbar with Open/Hand/Pen/Marker/Eraser/Lasso/Undo/Redo/Save, page indicator `n / m`, SAF picker
+with persistable write permission, canvas painting a `Bitmap` per visible page from
+`Session.renderPageWithAnnotations` via `Viewer.pageRect`, `MotionEvent` touches as `PointerEvent`s
+with pressure when present; **Hand** mode (or touching outside a page) drags scroll through
+`Viewer.scrollByPx`; Save writes the bytes back to the picked SAF URI (or exports to the app's files
+dir)). Uses the UniFFI bindings (`uniffi.notes_ffi`, JNA). The Rust library is built
 per ABI into `app/src/main/jniLibs/<abi>/libnotes_ffi.so` by `scripts/android-apk.sh` (needs
 `cargo-ndk` + Android SDK/NDK + Gradle) and by `.github/workflows/android.yml`, which attaches the
 APK to the `v0.1.0` release on `main` (`pdfnotes-android.apk`).
 
 iOS shell (`apps/pdfnotes-ios/`): SwiftUI app (`NotesApp.swift`, `NotesScreen.swift`) with a
-`project.yml` XcodeGen spec; `.github/workflows/ios.yml` builds the static `libnotes_ffi.a` for
+`project.yml` XcodeGen spec. `NotesScreen` mirrors the Android shell: toolbar
+(Open/Hand/Pen/Marker/Eraser/Lasso/Undo/Redo/Save), page indicator, `fileImporter` picker, a
+`Canvas` painting each visible page (`Viewer.visiblePages()` / `pageRect`) from
+`Session.renderPageWithAnnotations`, `DragGesture` touches as `PointerEvent`s, Hand mode scrolling
+via `Viewer.scrollByPx`, Save writing back to the imported URL (security-scoped) or exporting to
+a temp file. `.github/workflows/ios.yml` builds the static `libnotes_ffi.a` for
 device/simulator, generates the Swift bindings (`uniffi.notes_ffi` — `notes_ffi.swift`), generates
 the Xcode project and produces an (unsigned) `NotesApp.ipa` attached to `v0.1.0` on `main`.
 
