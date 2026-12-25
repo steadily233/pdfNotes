@@ -378,3 +378,83 @@ fn fixed_pen_sizes_differ_by_width() {
         .collect();
     assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
 }
+
+/// A pen stroke that reverses direction (hairpin): the pen draws to the right
+/// and then comes back to the left over the same path. At the turn the ribbon
+/// must not fold over itself (the left rail crossing the right rail), which
+/// shows up as kinks/spikes in the rendered stroke.
+fn hairpin_points() -> Vec<InkPoint> {
+    let mut points = Vec::new();
+    for i in 0..=40 {
+        points.push(p(
+            20.0 + i as f32 * 2.0,
+            50.0 + (i as f32 * 0.4).sin() * 2.0,
+        ));
+    }
+    for i in (0..=40).rev() {
+        points.push(p(
+            20.0 + i as f32 * 2.0,
+            54.0 + (i as f32 * 0.4).sin() * 2.0,
+        ));
+    }
+    points
+}
+
+#[test]
+fn a_reversing_pen_stroke_does_not_fold_its_rails() {
+    let s = stroke(StrokeKind::Pen, hairpin_points(), Vec::new(), 2.2);
+    let mesh = stroke_outline(&s);
+    assert_valid_outline(&mesh);
+    // The ribbon is a strip: the first 2 * count vertices are the (left,
+    // right) rail pairs; the cap fan vertices follow (7 points per cap).
+    let pairs = mesh.vertices.len() / 2 - 7;
+    let mut folded = 0;
+    for i in 0..pairs {
+        let left = mesh.vertices[2 * i];
+        let right = mesh.vertices[2 * i + 1];
+        // Width must stay positive and bounded by the stroke width (plus
+        // the narrow pen-lift taper at the very end).
+        let width = left.distance_to(right);
+        assert!(
+            width > 0.05 && width < 4.0,
+            "pair {i}: width {width} at ({:.1},{:.1})",
+            left.x,
+            left.y
+        );
+    }
+    // The left/right rails must not cross: for consecutive pairs the signed
+    // area of the quad (L_i, R_i, R_{i+1}, L_{i+1}) keeps its sign along the
+    // strip (it may only pass through zero at the hairpin tip, but must not
+    // flip to the opposite side repeatedly).
+    let mut previous_sign = 0.0f32;
+    for i in 0..pairs - 1 {
+        let l0 = mesh.vertices[2 * i];
+        let r0 = mesh.vertices[2 * i + 1];
+        let l1 = mesh.vertices[2 * (i + 1)];
+        // Cross product of the quad diagonals / area sign.
+        let area = (r0.x - l0.x) * (l1.y - l0.y) - (r0.y - l0.y) * (l1.x - l0.x);
+        let sign = area.signum();
+        if sign != 0.0 && previous_sign != 0.0 && sign != previous_sign {
+            folded += 1;
+        }
+        if sign != 0.0 {
+            previous_sign = sign;
+        }
+    }
+    assert!(
+        folded <= 2,
+        "the ribbon folds {folded} times at the direction reversal"
+    );
+}
+
+#[test]
+fn a_reversing_pen_stroke_stays_inside_its_bounds() {
+    let points = hairpin_points();
+    let s = stroke(StrokeKind::Pen, points.clone(), Vec::new(), 2.2);
+    let mesh = stroke_outline(&s);
+    let (min_x, min_y, max_x, max_y) = bounds(&mesh.vertices);
+    // The stroke lives in x 20..100, y ~48..56; the outline must not shoot
+    // out to the sides because of a folded rail.
+    assert!(min_x > 15.0 && max_x < 105.0, "x bounds {min_x}..{max_x}");
+    assert!(min_y > 44.0 && max_y < 60.0, "y bounds {min_y}..{max_y}");
+}

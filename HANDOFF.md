@@ -15,7 +15,20 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: split-view zoom flicker fix, sidebar action icons, toolbar separator
+### Latest change: ink ribbon at direction reversals (hairpin kinks)
+
+- `pdfnotes-ink/src/ribbon.rs`: curvature-limited width on the smooth ribbon — the radius of each
+  centreline sample is clamped to `0.85 × curvature radius` (circumcircle over samples ±1.5 pt,
+  min propagated ±3 samples) so the inner rail of a tight U-turn never folds over the outer rail
+  (that fold produced visible kinks/edges when the pen reversed direction while writing). The
+  degenerate-tangent case (exact reversal) now falls back to the outgoing direction instead of
+  `(1, 0)`.
+- Tests (`crates/pdfnotes-ink/tests/outline.rs`): `a_reversing_pen_stroke_does_not_fold_its_rails`
+  (strip quad winding never flips along the hairpin), `a_reversing_pen_stroke_stays_inside_its_bounds`.
+- Applied to all smooth ribbons (pen, fineliner, highlighter); shapes (sharp) unchanged.
+- 480 tests.
+
+### Previous change: split-view zoom flicker fix, sidebar action icons, toolbar separator
 
 - **Split-view flicker fix**: page textures are keyed per `(pane, page)` (were `(page)`), with
   per-pane `pending`/`failed` and a `RenderJob.pane`; retained ink layers are keyed

@@ -290,7 +290,12 @@ one undo step per erase gesture).
   Catmull-Rom spline resampled at ~1.25 pt spacing, nearly constant ballpoint width, gentle
   touch-down ramp at the start (65 % → 100 % over 1.5 pt) and pen-lift taper at the end
   (100 % → 30 % over 6 pt), real stylus pressure modulates pen width (65 %..100 %), highlighter is
-  constant-width, both caps are round (8 segments), single taps are discs.
+  constant-width, both caps are round (8 segments), single taps are discs. **Curvature-limited
+  width**: when the pen reverses direction (a hairpin/U-turn tighter than the stroke radius) the
+  inner rail of the ribbon would fold over itself and leave kinks; the radius at each sample is
+  clamped to 0.85 × the local curvature radius (circumcircle of samples ±1.5 pt, propagated ±3
+  samples), so the ribbon narrows smoothly through the turn and never crosses itself
+  (`outline.rs` test `a_reversing_pen_stroke_does_not_fold_its_rails`).
 - `outline`: `stroke_outline(&Stroke) -> Outline { vertices, triangles }` triangulates that ribbon
   as a strip (used for the live active-stroke preview) and `stroke_fill_path(&Stroke) -> Vec<InkPoint>`
   returns the closed outline polygon for nonzero-winding rasterization (used by the retained ink

@@ -138,6 +138,61 @@ pub(crate) fn build_ribbon(stroke: &Stroke) -> RibbonShape {
         .collect();
 
     let count = samples.len();
+    // Curvature limit: the inner rail of a turn has radius `rho - r`, so when
+    // the local turn is tighter than the stroke radius the rail would fold
+    // over itself (visible kinks when the pen reverses direction). The
+    // effective radius is clamped to just below the local curvature radius.
+    //
+    // The curvature radius is measured over a window of samples (3 pt to each
+    // side, the circumscribed circle of the three points): a single-sample
+    // corner angle misses a smooth but very tight U-turn whose turning is
+    // spread over several samples. The minimum over the neighbourhood is
+    // propagated outwards so the radius shrinks smoothly into the turn.
+    let curvature_radius_at = |index: usize| -> f32 {
+        const CURVATURE_WINDOW_PT: f32 = 1.5;
+        let current = samples[index].point;
+        // Nearest sample at least the window length before/after.
+        let mut before = index;
+        while before > 0
+            && samples[index].point.distance_to(samples[before - 1].point) < CURVATURE_WINDOW_PT
+        {
+            before -= 1;
+        }
+        let mut after = index;
+        while after + 1 < count
+            && samples[index].point.distance_to(samples[after + 1].point) < CURVATURE_WINDOW_PT
+        {
+            after += 1;
+        }
+        if before == index || after == index {
+            return f32::INFINITY;
+        }
+        let a = samples[before].point;
+        let b = samples[after].point;
+        let ab = a.distance_to(b);
+        let bc = b.distance_to(current);
+        let ca = current.distance_to(a);
+        let cross = (b.x - a.x) * (current.y - a.y) - (b.y - a.y) * (current.x - a.x);
+        if cross.abs() <= 1e-6 {
+            return f32::INFINITY;
+        }
+        // Circumradius of the triangle a, current, b.
+        (ab * bc * ca) / (2.0 * cross.abs())
+    };
+    let raw_curvature: Vec<f32> = (0..count).map(curvature_radius_at).collect();
+    // Propagate the tightest turn over a small neighbourhood so the width
+    // narrows smoothly into the bend.
+    let curvature_limit: Vec<f32> = (0..count)
+        .map(|index| {
+            let from = index.saturating_sub(3);
+            let to = (index + 3).min(count - 1);
+            raw_curvature[from..=to]
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min)
+        })
+        .collect();
+
     let mut left = Vec::with_capacity(count);
     let mut right = Vec::with_capacity(count);
     let mut tangents = Vec::with_capacity(count);
@@ -152,17 +207,30 @@ pub(crate) fn build_ribbon(stroke: &Stroke) -> RibbonShape {
         let (tx, ty) = if length > 1e-6 {
             (dx / length, dy / length)
         } else {
-            (1.0, 0.0)
+            // Degenerate tangent (the pen reversed exactly on the spot): use
+            // the direction towards the next sample so the normal stays
+            // consistent with the travel direction.
+            let (ex, ey) = (
+                samples[(index + 1).min(count - 1)].point.x - samples[index].point.x,
+                samples[(index + 1).min(count - 1)].point.y - samples[index].point.y,
+            );
+            let e = ex.hypot(ey);
+            if e > 1e-6 {
+                (ex / e, ey / e)
+            } else {
+                (1.0, 0.0)
+            }
         };
         let (nx, ny) = (-ty, tx);
         let sample = &samples[index];
+        let radius = sample.radius.min(curvature_limit[index] * 0.85);
         left.push(InkPoint::new(
-            sample.point.x + nx * sample.radius,
-            sample.point.y + ny * sample.radius,
+            sample.point.x + nx * radius,
+            sample.point.y + ny * radius,
         ));
         right.push(InkPoint::new(
-            sample.point.x - nx * sample.radius,
-            sample.point.y - ny * sample.radius,
+            sample.point.x - nx * radius,
+            sample.point.y - ny * radius,
         ));
         tangents.push((tx, ty));
         normals.push((nx, ny));
