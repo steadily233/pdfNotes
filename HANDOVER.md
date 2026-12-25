@@ -219,9 +219,10 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
 ## 6. Known limitations / gotchas
 
 - **Desktop app is macOS/Windows/Linux only** — `notes-ffi` (UniFFI facade: Session + Viewer,
-  Kotlin/Swift bindings generate) and a **minimal Android Compose shell** (`apps/pdfnotes-android`,
-  built by `scripts/android-apk.sh` / `.github/workflows/android.yml`) exist; the iOS shell is not
-  written yet. No Android SDK/NDK or Xcode on this machine yet (the workflow installs them on CI).
+  Kotlin/Swift bindings generate), a **minimal Android Compose shell** (`apps/pdfnotes-android`,
+  built by `scripts/android-apk.sh` / `.github/workflows/android.yml`) and a **minimal iOS SwiftUI
+  shell** (`apps/pdfnotes-ios`, built by `.github/workflows/ios.yml` → unsigned IPA) exist. No
+  Android SDK/NDK or Xcode on this machine yet (the workflows install them on CI).
 - Highlighter text snap is a **line-box heuristic** for horizontal text; rotated/vertical text gives
   odd boxes; scanned pages have no text lines (no OCR). The live preview shows the snapped result
   while dragging.

@@ -15,7 +15,22 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: Android APK pipeline + Android shell
+### Latest change: iOS shell + IPA workflow
+
+- `apps/pdfnotes-ios/NotesApp/NotesApp/{NotesApp.swift,NotesScreen.swift}`: SwiftUI app (toolbar,
+  `fileImporter` picker, canvas painting `CGImage` from `Session.renderPageWithAnnotations`,
+  `DragGesture` → `PointerEvent`, undo/redo/save). XcodeGen spec `apps/pdfnotes-ios/project.yml`
+  (deployment target iOS 16, links the static `libnotes_ffi.a`, imports `notes_ffiFFI`).
+- `.github/workflows/ios.yml` (macos-15): builds the staticlib for `aarch64-apple-ios` and the
+  simulator, generates the Swift bindings + modulemap with `uniffi-bindgen`, `xcodegen generate`,
+  `xcodebuild` simulator build (unsigned check), device archive → `NotesApp.ipa` (unsigned unless
+  a signing identity is configured), uploads the artifact and attaches `pdfnotes-ios.ipa` to the
+  v0.1.0 release on main.
+- Not verifiable on this Mac (no Xcode / iOS SDKs) — CI does the first real build. The IPA is
+  unsigned (sideload via AltStore/Xcode); adding a personal team signing step needs Apple
+  credentials in CI secrets.
+
+### Previous change: Android APK pipeline + Android shell
 
 - `apps/pdfnotes-android/` (Kotlin/Compose, Gradle 8.10/AGP 8.7/Kotlin 2.0, minSdk 26, JNA):
   `MainActivity` (SAF VIEW intent) + `NotesScreen` (toolbar, `ActivityResultContracts.OpenDocument`

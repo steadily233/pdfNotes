@@ -1,0 +1,30 @@
+# XcodeGen specification for the iOS app. CI runs `xcodegen generate` to produce
+# NotesApp.xcodeproj (hand-written .pbxproj files are unmaintainable).
+name: NotesApp
+options:
+  bundleIdPrefix: com.pdfnotes
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+targets:
+  NotesApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: NotesApp
+      - path: NotesAppFFI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pdfnotes.NotesApp
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_CFBundleDisplayName: pdfnotes
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        # The UniFFI Swift bindings are compiled into the app; the Rust core is
+        # a static library linked into the binary (built by the CI workflow).
+        OTHER_LDFLAGS: -L$(SRCROOT)/../target/ios -lnotes_ffi
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/ios
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/NotesAppFFI
+    dependencies:
+      - sdk: libresolv.tbd

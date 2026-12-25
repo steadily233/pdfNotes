@@ -505,6 +505,11 @@ per ABI into `app/src/main/jniLibs/<abi>/libnotes_ffi.so` by `scripts/android-ap
 `cargo-ndk` + Android SDK/NDK + Gradle) and by `.github/workflows/android.yml`, which attaches the
 APK to the `v0.1.0` release on `main` (`pdfnotes-android.apk`).
 
+iOS shell (`apps/pdfnotes-ios/`): SwiftUI app (`NotesApp.swift`, `NotesScreen.swift`) with a
+`project.yml` XcodeGen spec; `.github/workflows/ios.yml` builds the static `libnotes_ffi.a` for
+device/simulator, generates the Swift bindings (`uniffi.notes_ffi` — `notes_ffi.swift`), generates
+the Xcode project and produces an (unsigned) `NotesApp.ipa` attached to `v0.1.0` on `main`.
+
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.
 

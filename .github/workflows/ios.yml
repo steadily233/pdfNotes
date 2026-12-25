@@ -1,0 +1,82 @@
+name: iOS IPA
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build Rust static library (device + simulator)
+        run: |
+          cargo build --release -p notes-ffi --lib --target aarch64-apple-ios
+          cargo build --release -p notes-ffi --lib --target aarch64-apple-ios-sim
+          mkdir -p target/ios
+          cp target/aarch64-apple-ios/release/libnotes_ffi.a target/ios/libnotes_ffi.a
+
+      - name: Generate Swift bindings
+        run: |
+          cargo run --release -p notes-ffi --bin uniffi-bindgen -- generate \
+            --library target/aarch64-apple-ios/release/libnotes_ffi.a \
+            --language swift --out-dir apps/pdfnotes-ios/NotesApp/NotesApp
+          # The C header + modulemap let the Swift bindings import the FFI
+          # module (module name `notes_ffiFFI`).
+          mkdir -p apps/pdfnotes-ios/NotesApp/NotesAppFFI
+          cp apps/pdfnotes-ios/NotesApp/NotesApp/notes_ffiFFI.h apps/pdfnotes-ios/NotesApp/NotesAppFFI/
+          cp apps/pdfnotes-ios/NotesApp/NotesApp/notes_ffiFFI.modulemap apps/pdfnotes-ios/NotesApp/NotesAppFFI/module.modulemap
+
+      - name: Generate Xcode project
+        working-directory: apps/pdfnotes-ios
+        run: xcodegen generate
+
+      - name: Build app (simulator, unsigned)
+        working-directory: apps/pdfnotes-ios
+        run: |
+          xcodebuild -project NotesApp.xcodeproj -scheme NotesApp \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -configuration Release -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build
+
+      # Device archive + export as an .ipa. Without a signing identity the
+      # archive is unsigned: installable through AltStore / Xcode / sideloading.
+      - name: Archive app (device, unsigned unless secrets provide signing)
+        working-directory: apps/pdfnotes-ios
+        run: |
+          xcodebuild -project NotesApp.xcodeproj -scheme NotesApp \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -configuration Release -archivePath build/NotesApp.xcarchive \
+            archive CODE_SIGNING_ALLOWED=NO build
+          mkdir -p build/Payload
+          cp -R build/NotesApp.xcarchive/Products/Applications/NotesApp.app build/Payload/
+          cd build && zip -r NotesApp.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: pdfnotes-ios-ipa
+          path: apps/pdfnotes-ios/build/NotesApp.ipa
+
+      - name: Attach IPA to the v0.1.0 release (only on push to main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp apps/pdfnotes-ios/build/NotesApp.ipa pdfnotes-ios.ipa
+          gh release view v0.1.0 >/dev/null 2>&1 || { echo "release v0.1.0 missing"; exit 0; }
+          gh release upload v0.1.0 pdfnotes-ios.ipa --clobber
+          echo "Attached pdfnotes-ios.ipa (unsigned — sideload via AltStore/Xcode)"
