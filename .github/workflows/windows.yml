@@ -29,12 +29,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $exe = "target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe"
+          $asset = "pdfnotes-desktop-windows-x64.exe"
           $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           gh release view v0.1.0 *> $null
           if ($LASTEXITCODE -ne 0) {
             Write-Host "Release v0.1.0 does not exist yet; keeping the workflow artifact only."
             exit 0
           }
-          gh release upload v0.1.0 $exe --name pdfnotes-desktop-windows-x64.exe --clobber
+          # The asset name is the uploaded file's name: copy to the wanted name.
+          Copy-Item $exe $asset
+          gh release upload v0.1.0 $asset --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "Attached pdfnotes-desktop-windows-x64.exe (SHA-256: $sha)"
+          Write-Host "Attached $asset (SHA-256: $sha)"
