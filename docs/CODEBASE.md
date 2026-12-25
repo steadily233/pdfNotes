@@ -367,6 +367,27 @@ Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Emp
 - **Lints**: `cargo clippy --workspace --all-targets` must be warning-free; `unsafe_code` forbidden.
 - **Fixture data**: never commit binary PDFs; build them with `pdfnotes-testkit`.
 
+## 4b. Building the Windows .exe (cross-compile from macOS)
+
+The desktop app cross-compiles on macOS without a Windows machine using
+[`cargo-xwin`](https://github.com/rust-cross/cargo-xwin) (it downloads the MSVC
+headers/libs and links with `lld`):
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo install cargo-xwin
+cargo xwin build --release -p pdfnotes-desktop --target x86_64-pc-windows-msvc
+# -> target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe (GUI subsystem, no console)
+```
+
+The exe links dynamically against the Microsoft C runtime (`VCRUNTIME140.dll` /
+`api-ms-win-crt-*`), which is present on Windows 10/11; a fully static CRT would
+need `-C target-feature=+crt-static`. A GitHub Actions workflow
+(`.github/workflows/windows.yml`) builds and uploads the exe on every push.
+The macOS/Linux binaries use the same command without `xwin`
+(`cargo build --release -p pdfnotes-desktop`). The release profile uses
+thin LTO + strip to keep the binary smaller.
+
 ## 5. Commands
 
 ```sh

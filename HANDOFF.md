@@ -55,6 +55,19 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: Windows .exe build
+
+- Added Windows GUI subsystem attribute (`#![cfg_attr(all(windows, not(debug_assertions)),
+  windows_subsystem = "windows")]`) so the exe starts without a console window, and a release
+  profile (thin LTO, one codegen unit, strip) for smaller binaries.
+- Cross-compiled the exe on macOS with **cargo-xwin** (`x86_64-pc-windows-msvc`):
+  `cargo xwin build --release -p pdfnotes-desktop --target x86_64-pc-windows-msvc` →
+  `target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe` (13.8 MB, PE32+ GUI x86-64);
+  copied to `dist/pdfnotes-desktop-windows-x64.exe`.
+- Added `.github/workflows/windows.yml` (windows-latest runner builds and uploads the exe).
+- Note: the exe links dynamically to the MSVC C runtime (VCRUNTIME140.dll, present on
+  Windows 10/11); not run-tested on Windows here.
+
 ### Latest change: insert images (screenshots)
 
 - `pdfnotes_ink::image`: `ImageElement` / `ImageFormat` / `centered_placement` / `image_dimensions`.
@@ -74,7 +87,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - Tests: 341 total (image geometry/placement, canvas integration, PDF roundtrip + render, session
   save/reopen/export, JPEG/PNG decoding).
 
-### Latest change: slim toolbar, modern settings screen, offwhite theme
+### Previous change: slim toolbar, modern settings screen, offwhite theme
 
 - **Toolbar slimmed**: only frequent actions remain (Pen · Marker · Eraser · Lasso · Shape, S/M/L
   sizes, colour swatches, Undo/Redo/Delete, Add page, page indicator, Settings). Open, New notebook,

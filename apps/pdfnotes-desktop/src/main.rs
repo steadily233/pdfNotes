@@ -23,6 +23,10 @@
 //! pans horizontally, pinch/Ctrl+scroll zooms, dragging on a page
 //! draws/erases/selects, dragging on the grey margin pans.
 
+// Windows: build as a GUI app (no console window flashing up when launched
+// from Explorer). Ignored on all other platforms.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod icons;
 mod image_decode;

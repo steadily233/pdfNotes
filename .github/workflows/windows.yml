@@ -1,0 +1,20 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (Windows x64)
+        run: cargo build --release -p pdfnotes-desktop --target x86_64-pc-windows-msvc
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdfnotes-desktop-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe
