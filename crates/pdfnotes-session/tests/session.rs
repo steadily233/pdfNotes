@@ -697,3 +697,25 @@ fn images_are_saved_into_the_pdf_and_loaded_again() {
         "the red image is visible in the PNG export: {red_pixels}"
     );
 }
+
+#[test]
+fn a_two_thousand_page_document_opens_draws_and_saves_quickly() {
+    // Synthetic scale test: 2,000 blank pages. Open, draw on the last page and
+    // save must all stay fast and linear (an accidental O(pages^2) would blow
+    // the generous limits).
+    let big = pdfnotes_pdf::new_notebook(2000, pdfnotes_pdf::PageTemplate::Blank).unwrap();
+    let start = std::time::Instant::now();
+    let mut session = Session::open(big).unwrap();
+    assert_eq!(session.page_count(), 2000);
+    let opened = start.elapsed();
+    assert!(opened.as_secs() < 10, "open took {opened:?}");
+
+    session.ink_mut().set_page(1999);
+    draw(session.ink_mut());
+    session.sync(1000);
+    let path = std::env::temp_dir().join("pdfnotes-large-test.pdf");
+    assert!(session.save_to_file(&path).unwrap());
+    let total = start.elapsed();
+    assert!(total.as_secs() < 15, "open+draw+save took {total:?}");
+    let _ = std::fs::remove_file(&path);
+}
