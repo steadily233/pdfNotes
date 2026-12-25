@@ -11,9 +11,12 @@ pub mod error;
 pub mod geometry;
 /// Rasterization request and result types.
 pub mod render;
+/// Text line boxes (page points) for highlighter snapping.
+pub mod text;
 
 pub use error::{Error, Result};
 pub use geometry::PageSize;
 pub use render::{
     MAX_DPI, MAX_PIXEL_SIDE, MAX_PIXELS, MIN_DPI, PixelSize, RenderSpec, RenderedPage,
 };
+pub use text::TextLine;

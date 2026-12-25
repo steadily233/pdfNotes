@@ -10,5 +10,7 @@
 pub mod policy;
 pub mod state;
 
-pub use policy::{DPI_STEP, RenderKey, dpi_for_zoom, needs_rerender, render_spec_for};
+pub use policy::{
+    DPI_STEP, RenderKey, dpi_for_zoom, needs_rerender, render_spec_for, render_spec_for_page,
+};
 pub use state::{MAX_ZOOM, MIN_ZOOM, PAGE_GAP_PT, ViewerState};

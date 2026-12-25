@@ -6,14 +6,25 @@ use std::thread;
 
 use eframe::egui;
 use pdfnotes_core::{RenderedPage, Result};
-use pdfnotes_render::PdfDocument;
+use pdfnotes_render::{PageRegion, PdfDocument};
 use pdfnotes_viewer::RenderKey;
+
+/// One render job: either a whole page (a scaled page texture) or a region of
+/// a page (a crisp viewport tile at deep zoom).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderJob {
+    /// Page + resolution of the raster.
+    pub key: RenderKey,
+    /// When set, only this region of the page is rasterized at the full
+    /// resolution of `key.spec` (see `PdfDocument::render_page_region`).
+    pub region: Option<PageRegion>,
+}
 
 /// Result of a render request, handed back to the UI thread.
 pub struct Completed {
-    /// Key the raster was produced for.
-    pub key: RenderKey,
-    /// Rasterized page or the error that occurred.
+    /// Job the raster was produced for.
+    pub job: RenderJob,
+    /// Rasterized page (or page region) or the error that occurred.
     pub result: Result<RenderedPage>,
 }
 
@@ -24,7 +35,7 @@ pub struct Completed {
 /// worker renders it and wakes the UI via `ctx.request_repaint()`. Dropping the
 /// handle ends the worker thread.
 pub struct RenderWorker {
-    jobs: Sender<RenderKey>,
+    jobs: Sender<RenderJob>,
     results: Receiver<Completed>,
 }
 
@@ -32,15 +43,18 @@ impl RenderWorker {
     /// Spawns the render thread for the given document. `ctx` is used to wake
     /// the UI whenever a result arrives.
     pub fn spawn(pdf: Arc<PdfDocument>, ctx: egui::Context) -> Self {
-        let (job_tx, job_rx) = channel::<RenderKey>();
+        let (job_tx, job_rx) = channel::<RenderJob>();
         let (res_tx, res_rx) = channel::<Completed>();
 
         let spawned = thread::Builder::new()
             .name("pdfnotes-render".to_string())
             .spawn(move || {
-                while let Ok(key) = job_rx.recv() {
-                    let result = pdf.render_page_content(key.page, key.spec);
-                    if res_tx.send(Completed { key, result }).is_err() {
+                while let Ok(job) = job_rx.recv() {
+                    let result = match job.region {
+                        Some(region) => pdf.render_page_region(job.key.page, job.key.spec, region),
+                        None => pdf.render_page_content(job.key.page, job.key.spec),
+                    };
+                    if res_tx.send(Completed { job, result }).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -58,8 +72,8 @@ impl RenderWorker {
     }
 
     /// Queues a render job. Returns `false` if the worker has shut down.
-    pub fn submit(&self, key: RenderKey) -> bool {
-        self.jobs.send(key).is_ok()
+    pub fn submit(&self, job: RenderJob) -> bool {
+        self.jobs.send(job).is_ok()
     }
 
     /// Returns the next finished job, if any.

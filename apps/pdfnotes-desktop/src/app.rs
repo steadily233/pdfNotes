@@ -13,21 +13,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use pdfnotes_core::PageSize;
+use pdfnotes_core::{PageSize, RenderSpec};
 use pdfnotes_ink::{
     ERASER_RADIUS_PT, EraserMode, ImageElement, InkCanvas, InkPoint, Outline, ShapeKind, StrokeId,
     StrokeSize, Tool, palettes, stroke_outline,
 };
+use pdfnotes_render::PageRegion;
 use pdfnotes_session::{PageTemplate, Session};
-use pdfnotes_viewer::{RenderKey, ViewerState, needs_rerender, render_spec_for};
+use pdfnotes_viewer::{
+    RenderKey, ViewerState, needs_rerender, render_spec_for, render_spec_for_page,
+};
 
 use crate::icons::{self, Icon};
 use crate::image_decode;
-use crate::ink_layer::{InkLayer, dark_ink_color};
+use crate::ink_layer::{InkLayer, dark_ink_color, fit_scale, should_use_vector_ink};
 use crate::prefs::{self, WorkspacePrefs};
 use crate::theme;
 use crate::thumbnails::{self, ThumbnailQueue, ThumbnailWorker};
-use crate::worker::RenderWorker;
+use crate::worker::{RenderJob, RenderWorker};
 
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
 /// Number of pages a newly created notebook starts with.
@@ -134,6 +137,21 @@ struct DocumentTab {
     thumb_in_flight: usize,
     /// Theme mode the thumbnails were rendered for.
     thumb_theme: crate::theme::Mode,
+    /// Crisp viewport tiles per `(pane index, page)` (deep zoom only): the
+    /// visible page region rasterized at the full desired resolution.
+    tiles: HashMap<(usize, usize), TileTexture>,
+    /// In-flight tile render job: `(pane index, key, region)`.
+    tile_pending: Option<(usize, RenderKey, PageRegion)>,
+    /// Tile job whose render failed; not retried until zoom/scroll changes.
+    tile_failed: Option<(RenderKey, PageRegion)>,
+}
+
+/// One rendered viewport tile texture (deep zoom).
+struct TileTexture {
+    key: RenderKey,
+    region: PageRegion,
+    texture: egui::TextureHandle,
+    mode: crate::theme::Mode,
 }
 
 impl DocumentTab {
@@ -161,6 +179,9 @@ impl DocumentTab {
             thumb_queue: ThumbnailQueue::default(),
             thumb_in_flight: 0,
             thumb_theme: theme::current(ctx),
+            tiles: HashMap::new(),
+            tile_pending: None,
+            tile_failed: None,
         }
     }
 
@@ -180,10 +201,50 @@ impl DocumentTab {
         let mut any_success = false;
         let mut error = None;
         for done in results {
+            let mode = theme::current(ctx);
+            if let Some(region) = done.job.region {
+                // A viewport tile for the pane that requested it.
+                let pane = self
+                    .tile_pending
+                    .filter(|(_, key, pending_region)| {
+                        *key == done.job.key && *pending_region == region
+                    })
+                    .map(|(pane, _, _)| pane);
+                self.tile_pending = None;
+                match done.result {
+                    Ok(page) => {
+                        let image = page_color_image(
+                            page.width() as usize,
+                            page.height() as usize,
+                            page.rgba(),
+                            mode,
+                        );
+                        let texture =
+                            ctx.load_texture("pdf-tile", image, egui::TextureOptions::LINEAR);
+                        if let Some(pane) = pane {
+                            self.tiles.insert(
+                                (pane, done.job.key.page),
+                                TileTexture {
+                                    key: done.job.key,
+                                    region,
+                                    texture,
+                                    mode,
+                                },
+                            );
+                        }
+                        self.tile_failed = None;
+                        any_success = true;
+                    }
+                    Err(err) => {
+                        error = Some(err.to_string());
+                        self.tile_failed = Some((done.job.key, region));
+                    }
+                }
+                continue;
+            }
             self.pending = None;
             match done.result {
                 Ok(page) => {
-                    let mode = theme::current(ctx);
                     let image = page_color_image(
                         page.width() as usize,
                         page.height() as usize,
@@ -192,9 +253,9 @@ impl DocumentTab {
                     );
                     let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
                     self.textures.insert(
-                        done.key.page,
+                        done.job.key.page,
                         PageTexture {
-                            key: done.key,
+                            key: done.job.key,
                             texture,
                             dark: mode == theme::Mode::Dark,
                             mode,
@@ -205,7 +266,7 @@ impl DocumentTab {
                 }
                 Err(err) => {
                     error = Some(err.to_string());
-                    self.failed = Some(done.key);
+                    self.failed = Some(done.job.key);
                 }
             }
         }
@@ -267,12 +328,18 @@ impl DocumentTab {
         if self.pending.is_some() {
             return None;
         }
-        let spec = render_spec_for(zoom, ctx.pixels_per_point());
+        let ppp = ctx.pixels_per_point();
         let mut candidates = visible.to_vec();
         candidates.sort_by_key(|page| (*page != current_page, page.abs_diff(current_page)));
         let dark = theme::is_dark(ctx);
         let mode = theme::current(ctx);
         for page in candidates {
+            // The full-page raster is capped to the pixel budget of the page
+            // size; at deep zoom the sharp detail comes from a viewport tile.
+            let Some(page_size) = self.session.pdf().page_size(page).ok() else {
+                continue;
+            };
+            let spec = render_spec_for_page(zoom, ppp, page_size);
             let wanted = RenderKey { page, spec };
             let up_to_date = self.textures.get(&page).is_some_and(|cached| {
                 !needs_rerender(Some(cached.key), wanted)
@@ -288,7 +355,11 @@ impl DocumentTab {
             if !allow_dpi_upgrade && self.textures.contains_key(&page) {
                 continue;
             }
-            if self.worker.submit(wanted) {
+            let job = RenderJob {
+                key: wanted,
+                region: None,
+            };
+            if self.worker.submit(job) {
                 self.pending = Some(wanted);
             } else {
                 return Some("render worker is not running".to_string());
@@ -1873,12 +1944,20 @@ impl PreviewApp {
     fn prune_textures_to_visible_panes(&mut self) {
         let pane_count = if self.split { 2 } else { 1 };
         let mut needed: HashMap<u64, std::collections::HashSet<usize>> = HashMap::new();
-        for pane in &self.panes[..pane_count] {
+        // Deep-zoom tiles are keyed by (pane, page) and only needed for pages
+        // visible in that pane.
+        let mut needed_tiles: HashMap<usize, (u64, std::collections::HashSet<usize>)> =
+            HashMap::new();
+        for (pane_index, pane) in self.panes[..pane_count].iter().enumerate() {
             if let Some(tab_id) = pane.tab {
                 needed
                     .entry(tab_id)
                     .or_default()
                     .extend(pane.state.visible_pages());
+                needed_tiles.insert(
+                    pane_index,
+                    (tab_id, pane.state.visible_pages().into_iter().collect()),
+                );
             }
         }
         for tab in &mut self.tabs {
@@ -1886,6 +1965,11 @@ impl PreviewApp {
                 Some(pages) => tab.textures.retain(|page, _| pages.contains(page)),
                 None => tab.textures.clear(),
             }
+            tab.tiles.retain(|(pane_index, page), _| {
+                needed_tiles
+                    .get(pane_index)
+                    .is_some_and(|(tab_id, pages)| *tab_id == tab.id && pages.contains(page))
+            });
         }
     }
 
@@ -2123,13 +2207,24 @@ impl PreviewApp {
 
         // Keep the retained ink layers of the visible pages up to date before
         // painting (scale changes only once zooming settled; ink edits update
-        // incrementally inside the layer).
+        // incrementally inside the layer). At deep zoom the texture resolution
+        // is far below the screen resolution: those pages skip the texture and
+        // paint the visible strokes as vector meshes instead.
         let desired_layer_scale = zoom * ctx.pixels_per_point();
         let dark = theme::is_dark(ctx);
+        let mut vector_ink_pages: Vec<usize> = Vec::new();
         for &page in &visible {
             let Some(page_size) = self.panes[pane_index].state.page_size(page) else {
                 continue;
             };
+            let texture_scale = fit_scale(page_size, desired_layer_scale).0;
+            if should_use_vector_ink(texture_scale, desired_layer_scale) {
+                // Keep any existing layer (another pane of a split screen may
+                // still show this page at normal zoom); it is synced again when
+                // this pane zooms back out.
+                vector_ink_pages.push(page);
+                continue;
+            }
             self.ensure_ink_layer(
                 ctx,
                 tab_id,
@@ -2138,6 +2233,45 @@ impl PreviewApp {
                 desired_layer_scale,
                 zoom_stable,
                 dark,
+            );
+        }
+
+        // Deep zoom: the full-page raster (capped to the pixel budget) is
+        // blurry, so request a crisp tile of the visible page region at the
+        // full desired resolution once zooming settles.
+        let ppp = ctx.pixels_per_point();
+        let mode = theme::current(ctx);
+        let mut tile_pages: Vec<usize> = Vec::new();
+        for &page in &visible {
+            let Some(page_size) = self.panes[pane_index].state.page_size(page) else {
+                continue;
+            };
+            let desired_spec = render_spec_for(zoom, ppp);
+            let full_spec = render_spec_for_page(zoom, ppp, page_size);
+            // Only when the full-page raster cannot reach the wanted resolution.
+            if desired_spec.dpi() <= full_spec.dpi() + 0.5 {
+                continue;
+            }
+            let Some((x, y, width, height)) = self.panes[pane_index].state.page_rect(page) else {
+                continue;
+            };
+            let page_rect =
+                egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(width, height));
+            if visible_page_region(page_rect, rect, zoom, page_size).is_none() {
+                continue;
+            }
+            tile_pages.push(page);
+            self.request_page_tile(
+                pane_index,
+                tab_id,
+                page,
+                page_size,
+                page_rect,
+                rect,
+                zoom,
+                zoom_stable,
+                desired_spec,
+                mode,
             );
         }
 
@@ -2167,8 +2301,38 @@ impl PreviewApp {
                     paint_loading_placeholder(&painter, page_rect, page, ctx);
                 }
             }
-            // Retained ink layer: one textured quad instead of all strokes.
-            if let Some(layer) = self.ink_layers.get(&(tab_id, page)) {
+            // Deep-zoom viewport tile: replaces the coarse page raster in its
+            // region (opaque, white background).
+            if tile_pages.contains(&page)
+                && let Some(page_size) = self.panes[pane_index].state.page_size(page)
+                && let Some(tile) = self
+                    .tab(tab_id)
+                    .and_then(|tab| tab.tiles.get(&(pane_index, page)))
+                && tile.mode == mode
+                && let Some((tx0, ty0, tx1, ty1)) =
+                    tile.region.pixel_bounds(page_size, tile.key.spec)
+            {
+                let scale = tile.key.spec.scale();
+                let min = egui::pos2(
+                    page_rect.min.x + (tx0 as f32 / scale) * zoom,
+                    page_rect.min.y + (ty0 as f32 / scale) * zoom,
+                );
+                let max = egui::pos2(
+                    page_rect.min.x + (tx1 as f32 / scale) * zoom,
+                    page_rect.min.y + (ty1 as f32 / scale) * zoom,
+                );
+                painter.image(
+                    tile.texture.id(),
+                    egui::Rect::from_min_max(min, max),
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            if vector_ink_pages.contains(&page) {
+                // Deep zoom: crisp vector meshes for the visible strokes.
+                self.paint_vector_ink(&painter, tab_id, page, page_rect, zoom, dark);
+            } else if let Some(layer) = self.ink_layers.get(&(tab_id, page)) {
+                // Retained ink layer: one textured quad instead of all strokes.
                 painter.image(
                     layer.texture_id(),
                     page_rect,
@@ -2182,6 +2346,71 @@ impl PreviewApp {
 
         self.paint_eraser_cursor(ctx, &painter, pane_index, rect);
         self.paint_scrollbar_bars(ui, pane_index, rect, &painter);
+    }
+
+    /// Paints the committed strokes of `page` as vector meshes (triangulated
+    /// [`stroke_outline`] ribbons mapped to screen coordinates).
+    ///
+    /// Used at deep zoom where the retained ink texture is too coarse (see
+    /// [`should_use_vector_ink`]): only strokes whose bounding box reaches the
+    /// visible part of the page are outlined, so off-screen strokes cost
+    /// nothing. Dark-mode colour inversion matches the raster ink layer.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_vector_ink(
+        &self,
+        painter: &egui::Painter,
+        tab_id: u64,
+        page: usize,
+        page_rect: egui::Rect,
+        zoom: f32,
+        dark: bool,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let clip = painter.clip_rect();
+        let visible = clip.intersect(page_rect);
+        if !visible.is_positive() {
+            return;
+        }
+        // Visible page rectangle in page points, padded generously for stroke
+        // widths and round caps so strokes ending just off-screen still show
+        // their caps.
+        const MARGIN_PT: f32 = 24.0;
+        let vis_x0 = (visible.min.x - page_rect.min.x) / zoom - MARGIN_PT;
+        let vis_y0 = (visible.min.y - page_rect.min.y) / zoom - MARGIN_PT;
+        let vis_x1 = (visible.max.x - page_rect.min.x) / zoom + MARGIN_PT;
+        let vis_y1 = (visible.max.y - page_rect.min.y) / zoom + MARGIN_PT;
+        let to_screen = |point: &InkPoint| -> egui::Pos2 {
+            egui::pos2(
+                page_rect.min.x + point.x * zoom,
+                page_rect.min.y + point.y * zoom,
+            )
+        };
+        let mut mesh = egui::Mesh::default();
+        for stroke in tab.session.ink().strokes_on_page(page) {
+            let Some((min_x, min_y, max_x, max_y)) = stroke.bounds() else {
+                continue;
+            };
+            let margin = stroke.style.width_pt * 0.5;
+            if max_x + margin < vis_x0
+                || min_x - margin > vis_x1
+                || max_y + margin < vis_y0
+                || min_y - margin > vis_y1
+            {
+                continue;
+            }
+            let outline = stroke_outline(stroke);
+            let color = if dark {
+                dark_ink_color(stroke.style.color)
+            } else {
+                stroke.style.color
+            };
+            append_outline(&mut mesh, &outline, color, &to_screen);
+        }
+        if !mesh.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
+        }
     }
 
     /// Subtle circle showing the eraser's radius while the eraser tool is
@@ -2384,8 +2613,19 @@ impl PreviewApp {
                 && let Some(size) = self.panes[pane_index].state.page_size(page)
                 && let Some(tab) = self.tab_mut(tab_id)
             {
+                // Highlighter over text: feed the page's text lines so the
+                // committed stroke snaps to the touched text line(s)
+                // (cached per page in the PDF document).
+                let text_lines = if tab.session.ink().tool() == Tool::Highlighter {
+                    tab.session.pdf().text_lines(page).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let ink = tab.session.ink_mut();
                 ink.set_page(page);
+                if !text_lines.is_empty() {
+                    ink.set_text_lines(text_lines);
+                }
                 ink.pointer_down_with_pressure(
                     InkPoint::new(page_x, page_y),
                     pointer_pressure(ctx),
@@ -2588,6 +2828,76 @@ impl PreviewApp {
             );
         } else if let Some(layer) = self.ink_layers.get_mut(&key) {
             layer.sync(strokes);
+        }
+    }
+
+    /// Requests a crisp viewport tile for `page` in `pane_index` when deep zoom
+    /// makes the full-page raster too blurry.
+    ///
+    /// A tile is requested once zooming has settled when the cached tile (if
+    /// any) does not cover the visible page region at the wanted resolution.
+    /// The region is the visible part of the page expanded by half its size on
+    /// every side (clamped to the page), so small scrolls reuse the cached tile.
+    #[allow(clippy::too_many_arguments)]
+    fn request_page_tile(
+        &mut self,
+        pane_index: usize,
+        tab_id: u64,
+        page: usize,
+        page_size: PageSize,
+        page_rect: egui::Rect,
+        pane_rect: egui::Rect,
+        zoom: f32,
+        zoom_stable: bool,
+        desired_spec: RenderSpec,
+        mode: theme::Mode,
+    ) {
+        if !zoom_stable {
+            return;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if tab.tile_pending.is_some() {
+            return;
+        }
+        let Some(visible) = visible_page_region(page_rect, pane_rect, zoom, page_size) else {
+            return;
+        };
+        let wanted = RenderKey {
+            page,
+            spec: desired_spec,
+        };
+        let up_to_date = tab.tiles.get(&(pane_index, page)).is_some_and(|tile| {
+            !needs_rerender(Some(tile.key), wanted)
+                && tile.mode == mode
+                && region_covers(tile.region, visible)
+        });
+        if up_to_date {
+            return;
+        }
+        let Some(region) = tile_request_region(page_rect, pane_rect, zoom, page_size) else {
+            return;
+        };
+        // A very large window at extreme zoom can make the expanded region
+        // exceed the rasterizer's pixel budget: fall back to the visible region
+        // only (which always fits: it is the viewport at screen resolution).
+        let region = if tile_fits(page_size, desired_spec, region) {
+            region
+        } else if tile_fits(page_size, desired_spec, visible) {
+            visible
+        } else {
+            return;
+        };
+        if tab.tile_failed.as_ref() == Some(&(wanted, region)) {
+            return;
+        }
+        let job = RenderJob {
+            key: wanted,
+            region: Some(region),
+        };
+        if tab.worker.submit(job) {
+            tab.tile_pending = Some((pane_index, wanted, region));
         }
     }
 
@@ -3171,6 +3481,71 @@ fn append_outline(
     }
 }
 
+/// Visible part of a page as a [`PageRegion`] in page points.
+///
+/// `page_rect` is the page's rectangle in screen coordinates and `pane_rect`
+/// the viewport of the pane; `zoom` is logical pixels per page point. Returns
+/// `None` when nothing of the page is visible.
+fn visible_page_region(
+    page_rect: egui::Rect,
+    pane_rect: egui::Rect,
+    zoom: f32,
+    page_size: PageSize,
+) -> Option<PageRegion> {
+    if zoom <= 0.0 || !zoom.is_finite() {
+        return None;
+    }
+    let visible = page_rect.intersect(pane_rect);
+    if !visible.is_positive() {
+        return None;
+    }
+    let x0 = (visible.min.x - page_rect.min.x) / zoom;
+    let y0 = (visible.min.y - page_rect.min.y) / zoom;
+    let x1 = (visible.max.x - page_rect.min.x) / zoom;
+    let y1 = (visible.max.y - page_rect.min.y) / zoom;
+    PageRegion::new(x0, y0, x1 - x0, y1 - y0).clamped(page_size)
+}
+
+/// Region to rasterize for a viewport tile: the visible part of the page
+/// expanded by half of its size on every side (so small scrolls reuse the
+/// same tile), clamped to the page.
+fn tile_request_region(
+    page_rect: egui::Rect,
+    pane_rect: egui::Rect,
+    zoom: f32,
+    page_size: PageSize,
+) -> Option<PageRegion> {
+    let visible = visible_page_region(page_rect, pane_rect, zoom, page_size)?;
+    let margin_x = visible.width_pt * 0.5;
+    let margin_y = visible.height_pt * 0.5;
+    PageRegion::new(
+        visible.x_pt - margin_x,
+        visible.y_pt - margin_y,
+        visible.width_pt + 2.0 * margin_x,
+        visible.height_pt + 2.0 * margin_y,
+    )
+    .clamped(page_size)
+}
+
+/// Whether a tile of `region` at `spec` fits within the rasterizer's pixel
+/// limits (`PixelSize::new` accepts the size).
+fn tile_fits(page_size: PageSize, spec: RenderSpec, region: PageRegion) -> bool {
+    region
+        .pixel_bounds(page_size, spec)
+        .and_then(|(x0, y0, x1, y1)| pdfnotes_core::PixelSize::new(x1 - x0, y1 - y0).ok())
+        .is_some()
+}
+
+/// Whether `outer` completely contains `inner` (with a tiny tolerance for
+/// rounding).
+fn region_covers(outer: PageRegion, inner: PageRegion) -> bool {
+    const EPS: f32 = 0.5;
+    outer.x_pt <= inner.x_pt + EPS
+        && outer.y_pt <= inner.y_pt + EPS
+        && outer.x_pt + outer.width_pt >= inner.x_pt + inner.width_pt - EPS
+        && outer.y_pt + outer.height_pt >= inner.y_pt + inner.height_pt - EPS
+}
+
 /// Parses an export page range ("1-3, 5, 8-9") into 1-based page numbers,
 /// validated against `page_count`.
 fn parse_export_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> {
@@ -3292,5 +3667,108 @@ mod page_image_tests {
             light.pixels[0],
             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 255)
         );
+    }
+}
+
+#[cfg(test)]
+mod tile_region_tests {
+    use super::*;
+
+    fn a4() -> PageSize {
+        PageSize::new(595.276, 841.89).unwrap()
+    }
+
+    #[test]
+    fn visible_region_maps_the_visible_page_part_to_page_points() {
+        // Page at x=100..695, y=50..892 (screen), pane from 0..800 x 0..600,
+        // zoom 2 logical px per pt.
+        let page_rect = egui::Rect::from_min_size(
+            egui::pos2(100.0, 50.0),
+            egui::vec2(595.276 * 2.0, 841.89 * 2.0),
+        );
+        let pane_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let region = visible_page_region(page_rect, pane_rect, 2.0, a4()).unwrap();
+        // Visible x: screen 100..800 -> page 0..350 pt.
+        assert!((region.x_pt - 0.0).abs() < 1e-3, "{region:?}");
+        assert!((region.width_pt - 350.0).abs() < 1e-3, "{region:?}");
+        // Visible y: screen 50..600 -> page 0..275 pt.
+        assert!((region.y_pt - 0.0).abs() < 1e-3, "{region:?}");
+        assert!((region.height_pt - 275.0).abs() < 1e-3, "{region:?}");
+    }
+
+    #[test]
+    fn visible_region_is_none_when_the_page_is_offscreen() {
+        let page_rect = egui::Rect::from_min_size(egui::pos2(900.0, 0.0), egui::vec2(200.0, 200.0));
+        let pane_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        assert!(visible_page_region(page_rect, pane_rect, 1.0, a4()).is_none());
+    }
+
+    #[test]
+    fn tile_region_expands_the_visible_part_and_is_clamped_to_the_page() {
+        // Deep zoom 16 px/pt with a 1600x1000 logical... use px = pt * 8.
+        let zoom = 8.0;
+        let page_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(595.276 * zoom, 841.89 * zoom),
+        );
+        let pane_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
+        let visible = visible_page_region(page_rect, pane_rect, zoom, a4()).unwrap();
+        let tile = tile_request_region(page_rect, pane_rect, zoom, a4()).unwrap();
+        // The tile covers the visible region plus a margin on every side...
+        assert!(region_covers(tile, visible), "{tile:?} vs {visible:?}");
+        assert!(tile.width_pt > visible.width_pt, "{tile:?}");
+        assert!(tile.height_pt > visible.height_pt, "{tile:?}");
+        // ...and never leaves the page.
+        assert!(tile.x_pt >= 0.0 && tile.y_pt >= 0.0, "{tile:?}");
+        assert!(tile.x_pt + tile.width_pt <= 595.276 + 1e-3, "{tile:?}");
+        assert!(tile.y_pt + tile.height_pt <= 841.89 + 1e-3, "{tile:?}");
+    }
+
+    #[test]
+    fn a_tile_around_the_centre_covers_scrolling_offsets() {
+        let zoom = 8.0;
+        // Page panned so that its centre is in view; visible part is middle.
+        let page_rect = egui::Rect::from_min_size(
+            egui::pos2(-200.0, 0.0),
+            egui::vec2(595.276 * zoom, 841.89 * zoom),
+        );
+        let pane_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
+        let visible = visible_page_region(page_rect, pane_rect, zoom, a4()).unwrap();
+        let tile = tile_request_region(page_rect, pane_rect, zoom, a4()).unwrap();
+        assert!(region_covers(tile, visible));
+        // Scrolling up/left by 20 % of the visible size is still covered
+        // (clamped to the page like the app does).
+        let shifted = PageRegion::new(
+            visible.x_pt - visible.width_pt * 0.2,
+            visible.y_pt - visible.height_pt * 0.2,
+            visible.width_pt,
+            visible.height_pt,
+        )
+        .clamped(a4())
+        .unwrap();
+        assert!(region_covers(tile, shifted), "{tile:?} vs {shifted:?}");
+        // Scrolling right (into the page) by 20 % is covered as well.
+        let shifted = PageRegion::new(
+            visible.x_pt + visible.width_pt * 0.2,
+            visible.y_pt + visible.height_pt * 0.2,
+            visible.width_pt,
+            visible.height_pt,
+        )
+        .clamped(a4())
+        .unwrap();
+        assert!(region_covers(tile, shifted), "{tile:?} vs {shifted:?}");
+    }
+
+    #[test]
+    fn tile_fits_checks_the_pixel_budget() {
+        let spec = RenderSpec::new(1152.0).unwrap(); // 16 px per pt
+        // A 300 x 250 pt tile is 4800 x 4000 px = 19.2M px (fits).
+        assert!(tile_fits(
+            a4(),
+            spec,
+            PageRegion::new(100.0, 200.0, 300.0, 250.0)
+        ));
+        // The whole A4 page at 1152 dpi is 139M px (does not fit).
+        assert!(!tile_fits(a4(), spec, PageRegion::full(a4())));
     }
 }

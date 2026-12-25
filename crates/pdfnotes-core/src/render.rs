@@ -4,10 +4,14 @@ use crate::geometry::PageSize;
 /// Lowest supported resolution in dots per inch.
 pub const MIN_DPI: f32 = 18.0;
 /// Highest supported resolution in dots per inch.
-pub const MAX_DPI: f32 = 600.0;
+pub const MAX_DPI: f32 = 1200.0;
 /// Hard upper bound for a single rendered pixel dimension.
 pub const MAX_PIXEL_SIDE: u32 = 16_384;
 /// Hard upper bound for the total pixel count of a rendered page (~128 MiB RGBA).
+///
+/// A full A4 page at [`MAX_DPI`] would need ~139M px, so full-page rasters are
+/// capped well below that on A4; high zoom levels rasterize only the visible
+/// page region at full resolution instead (see `PdfDocument::render_page_region`).
 pub const MAX_PIXELS: u64 = 32_000_000;
 
 /// Raster dimensions of a rendered page.

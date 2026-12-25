@@ -1,9 +1,18 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::page::Page;
+use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
-use pdfnotes_core::{Error, PageSize, PixelSize, RenderSpec, RenderedPage, Result};
+use hayro::vello_cpu::{RasterizerSettings, RenderContext, Resources, TargetInit};
+use hayro::{PixmapSettings, RenderCache, RenderSettings, render, render_into};
+use pdfnotes_core::{Error, PageSize, PixelSize, RenderSpec, RenderedPage, Result, TextLine};
+
+use crate::region::PageRegion;
+use crate::text::collect_text_lines;
 
 /// An opened PDF document that can report page metadata and rasterize pages.
 ///
@@ -13,6 +22,8 @@ use pdfnotes_core::{Error, PageSize, PixelSize, RenderSpec, RenderedPage, Result
 /// not contend on shared mutable state.
 pub struct PdfDocument {
     pdf: Pdf,
+    /// Extracted text lines per page, computed lazily on first use.
+    text_cache: Mutex<HashMap<usize, Arc<[TextLine]>>>,
 }
 
 impl PdfDocument {
@@ -22,7 +33,10 @@ impl PdfDocument {
     /// can be dropped after this call.
     pub fn open(bytes: Vec<u8>) -> Result<Self> {
         let pdf = Pdf::new(bytes).map_err(|err| Error::InvalidPdf(err.to_string()))?;
-        Ok(Self { pdf })
+        Ok(Self {
+            pdf,
+            text_cache: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Number of pages in the document.
@@ -51,6 +65,111 @@ impl PdfDocument {
     /// "burned into" the page.
     pub fn render_page_content(&self, page: usize, spec: RenderSpec) -> Result<RenderedPage> {
         self.render_page_inner(page, spec, false)
+    }
+
+    /// Rasterizes only `region` of a page (page content only, like
+    /// [`PdfDocument::render_page_content`], white background) at the full
+    /// resolution of `spec`.
+    ///
+    /// This is the viewport-tile path for deep zoom: a full A4 page cannot be
+    /// rasterized at high dpi because of the pixel budget
+    /// ([`pdfnotes_core::MAX_PIXELS`]), but the visible part of the page can.
+    /// The region is clamped to the page and snapped to the pixel grid of a
+    /// full-page raster at `spec` — see [`PageRegion::pixel_bounds`]; the
+    /// returned image has exactly that size and its top-left pixel corresponds
+    /// to page point `(x0 / spec.scale(), y0 / spec.scale())`.
+    ///
+    /// Returns `Error::InvalidSpec` when the region has no area inside the page
+    /// or its pixel size exceeds the pixel limits.
+    pub fn render_page_region(
+        &self,
+        page: usize,
+        spec: RenderSpec,
+        region: PageRegion,
+    ) -> Result<RenderedPage> {
+        let page_ref = self.page(page)?;
+        let page_size = self.page_size(page)?;
+        let (x0, y0, x1, y1) = region
+            .pixel_bounds(page_size, spec)
+            .ok_or_else(|| Error::InvalidSpec(format!("empty page region {region:?}")))?;
+        let size = PixelSize::new(x1 - x0, y1 - y0)?;
+
+        let cache = RenderCache::new();
+        let interpreter_settings = InterpreterSettings {
+            render_content: RenderContent::PAGE,
+            ..InterpreterSettings::default()
+        };
+        let render_settings = RenderSettings::default();
+        let mut ctx = RenderContext::new(size.width() as u16, size.height() as u16);
+        let transform = Affine::translate((-f64::from(x0), -f64::from(y0)))
+            * Affine::scale(f64::from(spec.scale()))
+            * page_ref.initial_transform(true).to_kurbo();
+        render_into(
+            page_ref,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &mut ctx,
+            transform,
+        );
+        ctx.flush();
+
+        let mut pixmap = hayro::vello_cpu::Pixmap::new(size.width() as u16, size.height() as u16);
+        ctx.render_with(
+            &mut pixmap,
+            &mut Resources::default(),
+            RasterizerSettings {
+                target_init: TargetInit::Clear(WHITE),
+                ..Default::default()
+            },
+        );
+        let rgba = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::Alpha);
+        RenderedPage::new(size, rgba)
+    }
+
+    /// Pixel bounds `(x0, y0, x1, y1)` that [`PdfDocument::render_page_region`]
+    /// renders for `region`, in the pixel grid of a full-page raster at `spec`.
+    pub fn region_pixel_bounds(
+        &self,
+        page: usize,
+        spec: RenderSpec,
+        region: PageRegion,
+    ) -> Result<(u32, u32, u32, u32)> {
+        let page_size = self.page_size(page)?;
+        region
+            .pixel_bounds(page_size, spec)
+            .ok_or_else(|| Error::InvalidSpec(format!("empty page region {region:?}")))
+    }
+
+    /// Text lines on a page, in page points (top-left origin, y down) and in
+    /// the displayed page orientation, ordered top to bottom and then left to
+    /// right.
+    ///
+    /// The lines are extracted from the page's actual text operators (via the
+    /// PDF interpreter's glyph runs): several glyphs with overlapping vertical
+    /// ranges and only small horizontal gaps form one line; a wide gap (e.g.
+    /// between table columns) starts a new box. The box spans the advance and
+    /// inked extent of the glyphs. Scanned pages (images, no text operators)
+    /// yield an empty list.
+    ///
+    /// The result is cached per page; calling this for the same page again
+    /// returns a copy of the cached list.
+    pub fn text_lines(&self, page: usize) -> Result<Vec<TextLine>> {
+        if let Some(cached) = self
+            .text_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&page).cloned())
+        {
+            return Ok(cached.to_vec());
+        }
+        let page_ref = self.page(page)?;
+        let lines = collect_text_lines(page_ref)?;
+        let shared: Arc<[TextLine]> = Arc::from(lines);
+        if let Ok(mut cache) = self.text_cache.lock() {
+            cache.insert(page, Arc::clone(&shared));
+        }
+        Ok(shared.to_vec())
     }
 
     fn render_page_inner(

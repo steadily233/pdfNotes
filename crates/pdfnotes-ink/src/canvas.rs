@@ -5,12 +5,13 @@
 //! [`InkCanvas::pointer_up`]) in page coordinates and reads back the strokes to
 //! paint. All behaviour is deterministic and unit-tested.
 
-use pdfnotes_core::PageSize;
+use pdfnotes_core::{PageSize, TextLine};
 
 use crate::geometry::{
     InkPoint, distance_between_segments, distance_to_polyline, point_in_polygon, polyline_bounds,
     polyline_hits_capsule, segments_intersect,
 };
+use crate::highlight::snap_highlighter_to_lines;
 use crate::image::{ImageElement, scale_rect};
 use crate::shapes::{ShapeKind, shape_points};
 use crate::smoothing::{DEFAULT_STABILIZER_STRENGTH, Stabilizer};
@@ -201,6 +202,9 @@ pub struct InkCanvas {
     scale_gesture: Option<ScaleGesture>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
+    /// Text lines of the current page (see [`InkCanvas::set_text_lines`]):
+    /// highlighter strokes drawn over them snap to the line on release.
+    text_lines: Vec<TextLine>,
     /// Monotonic counter bumped on every change to the stroke list; lets
     /// callers (autosave) detect edits cheaply.
     revision: u64,
@@ -227,6 +231,7 @@ impl InkCanvas {
             scale_gesture: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            text_lines: Vec::new(),
             revision: 0,
         }
     }
@@ -491,8 +496,8 @@ impl InkCanvas {
         !self.redo.is_empty()
     }
 
-    /// Switches the current page. Cancels the active gesture and clears the
-    /// selection.
+    /// Switches the current page. Cancels the active gesture, clears the
+    /// selection and drops the text lines of the previous page.
     pub fn set_page(&mut self, page: usize) {
         if self.page == page {
             return;
@@ -500,6 +505,24 @@ impl InkCanvas {
         self.cancel();
         self.page = page;
         self.selection.clear();
+        self.text_lines.clear();
+    }
+
+    /// Sets the text lines of the current page (page points, top-left origin,
+    /// y down; see `pdfnotes_render::PdfDocument::text_lines`).
+    ///
+    /// Highlighter strokes that touch one of these lines are snapped to the
+    /// line when the stroke is committed (see
+    /// [`crate::highlight::snap_highlighter_to_lines`]): they become straight
+    /// horizontal highlights centred on the text line and spanning its text
+    /// extent. Use an empty slice to disable snapping.
+    pub fn set_text_lines(&mut self, lines: Vec<TextLine>) {
+        self.text_lines = lines;
+    }
+
+    /// The text lines currently set for this page.
+    pub fn text_lines(&self) -> &[TextLine] {
+        &self.text_lines
     }
 
     /// Switches the tool. Cancels the active gesture; leaving the lasso tool
@@ -757,7 +780,24 @@ impl InkCanvas {
                     Vec::new()
                 };
                 stroke.sharp = false;
-                self.strokes.push(stroke);
+                // Highlighter over text: snap the stroke to the touched text
+                // line(s) — one straight highlight per line (GoodNotes-style).
+                // Strokes that touch no text line stay free.
+                let snapped = if stroke.style.kind == StrokeKind::Highlighter {
+                    snap_highlighter_to_lines(&stroke, &self.text_lines)
+                } else {
+                    Vec::new()
+                };
+                if snapped.is_empty() {
+                    self.strokes.push(stroke);
+                } else {
+                    for (index, mut snapped_stroke) in snapped.into_iter().enumerate() {
+                        if index > 0 {
+                            snapped_stroke.id = self.allocate_id();
+                        }
+                        self.strokes.push(snapped_stroke);
+                    }
+                }
                 self.revision += 1;
             }
             Interaction::Lasso { points } => {

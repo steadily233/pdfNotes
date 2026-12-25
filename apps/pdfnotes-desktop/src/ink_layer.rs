@@ -128,6 +128,27 @@ pub fn fit_scale(page_size: PageSize, desired_scale: f32) -> (f32, [usize; 2]) {
     (width as f32 / width_pt, [width, height])
 }
 
+/// Factor by which the desired screen resolution may exceed the ink texture's
+/// resolution before committed ink is drawn as vector meshes instead of the
+/// (too coarse) texture.
+const VECTOR_INK_FACTOR: f32 = 1.4;
+
+/// Whether committed ink should be drawn live as vector meshes instead of
+/// from the retained ink texture.
+///
+/// The ink texture is capped at [`MAX_TEXTURE_SIDE`] / [`MAX_TEXTURE_PIXELS`]
+/// pixels per page, so at deep zoom its resolution stays far below the displayed
+/// resolution and strokes would look blurry/pixelated. When the desired screen
+/// resolution (`desired_scale` = zoom × pixels_per_point, physical pixels per
+/// page point) is more than 1.4× the texture's scale, the page's visible
+/// strokes are painted as `stroke_outline` triangulations (crisp at any zoom).
+/// At normal zoom the texture stays in use for performance.
+pub fn should_use_vector_ink(texture_scale: f32, desired_scale: f32) -> bool {
+    !texture_scale.is_finite()
+        || !desired_scale.is_finite()
+        || desired_scale > texture_scale * VECTOR_INK_FACTOR
+}
+
 /// Converts a page-space box to a clamped pixel rectangle `(x, y, w, h)` inside
 /// the texture, or `None` when it is empty.
 fn dirty_pixel_rect(
@@ -461,6 +482,23 @@ mod tests {
         assert!(size[0] <= MAX_TEXTURE_SIDE && size[1] <= MAX_TEXTURE_SIDE);
         assert!(size[0] * size[1] <= MAX_TEXTURE_PIXELS);
         assert!(scale > 0.0 && scale < 4.0);
+    }
+
+    #[test]
+    fn vector_ink_kicks_in_when_the_texture_is_too_coarse() {
+        // Normal zoom: the texture resolution matches what the screen wants.
+        assert!(!should_use_vector_ink(2.0, 2.0));
+        assert!(!should_use_vector_ink(2.0, 2.8)); // up to 1.4x is fine
+        // Deep zoom: the texture is capped at ~2048 px (A4: ~3.4 px/pt), the
+        // screen wants zoom 8 * ppp 2 = 16 px/pt -> way beyond 1.4x.
+        let (texture_scale, _) = fit_scale(page(), 16.0);
+        assert!(texture_scale < 4.0, "{texture_scale}");
+        assert!(should_use_vector_ink(texture_scale, 16.0));
+        // Just past the 1.4 factor threshold.
+        assert!(should_use_vector_ink(2.0, 2.81));
+        // Non-finite values fall back to the crisp vector path.
+        assert!(should_use_vector_ink(f32::NAN, 2.0));
+        assert!(should_use_vector_ink(2.0, f32::INFINITY));
     }
 
     #[test]

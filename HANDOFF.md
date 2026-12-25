@@ -14,6 +14,68 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
+### Engine fixes (parallel agent)
+
+Scope: deep-zoom sharpness (ink + page content) and highlighter snapping to text lines. Files touched:
+`crates/pdfnotes-core/**`, `crates/pdfnotes-render/**`, `crates/pdfnotes-viewer/**`, `crates/pdfnotes-ink/**`,
+`apps/pdfnotes-desktop/src/{app.rs,worker.rs,ink_layer.rs}`, `docs/CODEBASE.md`, this section.
+
+**A1 — Ink sharpness at deep zoom (vector meshes).**
+- `apps/pdfnotes-desktop/src/ink_layer.rs`: new `should_use_vector_ink(texture_scale, desired_scale) -> bool`
+  (true when `desired_scale > texture_scale * 1.4`; `desired_scale` = zoom × `pixels_per_point`, texture
+  scale capped by `MAX_TEXTURE_SIDE=2048` / `MAX_TEXTURE_PIXELS=6M`).
+- `app.rs` `draw_pane`: when true for a visible page, the ink layer texture is not painted/synced; instead
+  `PreviewApp::paint_vector_ink` draws the committed strokes as `stroke_outline` + `egui::Mesh` (only
+  strokes whose bbox reaches the visible page region, dark-mode colours via `dark_ink_color`). Normal zoom
+  keeps the retained texture. Active stroke preview, selection overlays, hit tests unchanged.
+
+**A2 — Page sharpness at deep zoom (viewport tiles) — decision documented in CODEBASE.md §6.**
+- `pdfnotes-core`: `MAX_DPI` 600 → **1200** (zoom 8 on Retina = 1152 dpi is expressible); `MAX_PIXELS` stays
+  32M. A full A4 page at 1200 dpi (~139M px / 531 MB RGBA; measured hayro: ~150 ms, ~950 MB peak with a
+  copy) is too heavy → full-page rasters are capped (`render_spec_for_page`), deep zoom renders only the
+  visible page region at full dpi instead. Also new `TextLine` value type (`crates/pdfnotes-core/src/text.rs`).
+- `pdfnotes-viewer`: `render_spec_for_page(zoom, pp, page_size) -> RenderSpec` (desired dpi clamped down
+  to the highest `DPI_STEP` multiple whose `pixel_size(page_size)` fits the 32M px / 16 384 px budget;
+  A4 → ~566 dpi). `render_spec_for` unchanged (desired dpi clamped to `MAX_DPI`).
+- `pdfnotes-render`: `PageRegion { x_pt, y_pt, width_pt, height_pt }` (+ `new`, `full`, `clamped`,
+  `pixel_bounds(page_size, spec)` snapped to the page raster's pixel grid) and
+  `PdfDocument::render_page_region(page, spec, region) -> RenderedPage` (page content only, white bg,
+  hayro `render_into` with a translated transform) + `PdfDocument::region_pixel_bounds`. A 3200×2000 px
+  tile renders in ~8–14 ms (release) vs >500 MB for a full 1200 dpi A4 page.
+- `apps/pdfnotes-desktop/src/worker.rs`: `RenderJob { key, region: Option<PageRegion> }` (region = tile),
+  `Completed { job, result }`.
+- `app.rs`: `DocumentTab::request_renders` uses `render_spec_for_page`; when the desired dpi exceeds the
+  full-page cap, `draw_pane` requests a viewport tile (visible page region + 50 % margin, clamped; falls
+  back to the visible region if the expanded one exceeds the budget) once `zoom_stable`, cached per
+  `(pane, page)` in `DocumentTab::tiles` (pruned with the page textures), painted opaque over the page
+  raster at its exact pixel-grid rect. Helpers: `visible_page_region`, `tile_request_region`,
+  `region_covers`, `tile_fits` (unit-tested in `app.rs` `tile_region_tests`).
+
+**B — Highlighter snaps to text lines.**
+- `pdfnotes-render`: real text extraction via hayro's `Device::draw_glyph_run` (`src/text.rs`): glyph ink
+  outline boxes + advance boxes → grouped into line boxes (baseline-sorted; vertical overlap + gap ≤
+  2.5× line height; wide gaps start a new box, e.g. table columns). `PdfDocument::text_lines(page) ->
+  Result<Vec<TextLine>>` (page points, top-left origin, y down, displayed rotation, top→bottom; cached
+  per page in a `Mutex<HashMap>`, returns copies). Scanned pages yield empty.
+- `pdfnotes-ink`: new `highlight::snap_highlighter_to_lines(&Stroke, &[TextLine]) -> Vec<Stroke>` +
+  `HIGHLIGHT_LINE_PAD_PT = 2.0`. `InkCanvas::set_text_lines(Vec<TextLine>)` / `text_lines()`; `set_page`
+  clears them. On `pointer_up` a committed highlighter stroke is replaced by one straight `sharp`
+  highlighter stroke per touched line (2 points at `line.center_y()`, x = line extent ± 2 pt, no
+  pressures; first keeps the stroke id, extra lines get fresh ids, one undo step). A line is touched
+  when a stroke sample (every 1.5 pt) lies within the line box expanded by half line height + half
+  highlighter width vertically and 0.75× line height (min 6 pt) horizontally. Pen strokes / strokes
+  far from text stay free. This is a line-box snapping heuristic (documented honestly in CODEBASE.md).
+- `app.rs` `handle_pointer` press: for `Tool::Highlighter` feeds `PdfDocument::text_lines(page)` (cached)
+  into `ink.set_text_lines(...)` before `pointer_down_with_pressure`.
+
+Tests: `core_types.rs` (TextLine, MAX_DPI 1200, A4 at 1200 dpi exceeds MAX_PIXELS),
+`render_policy.rs` (render_spec_for_page), `tests/render_region.rs` (9), `tests/text_lines.rs` (8),
+`tests/highlight_snap.rs` (9), desktop unit tests `ink_layer::tests::vector_ink_kicks_in_when_the_texture_is_too_coarse`
+and `app::tile_region_tests` (5). Workspace: **381 tests**, clippy clean, fmt clean.
+Open: live highlighter preview shows the raw stroke until release; rotated/vertical text lines form
+odd boxes (horizontal text only); no OCR on scanned pages; tiles re-requested after >5 % zoom or when
+the visible region leaves the 50 % margin (coarse raster shown meanwhile).
+
 ## Repo
 
 - Location: `pdfnotes` (git repo, 12 commits, latest `21b3f15`)

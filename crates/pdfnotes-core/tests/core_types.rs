@@ -1,7 +1,8 @@
 //! Behavioural tests for the domain value types.
 
 use pdfnotes_core::{
-    Error, MAX_DPI, MAX_PIXEL_SIDE, MIN_DPI, PageSize, PixelSize, RenderSpec, RenderedPage,
+    Error, MAX_DPI, MAX_PIXEL_SIDE, MAX_PIXELS, MIN_DPI, PageSize, PixelSize, RenderSpec,
+    RenderedPage, TextLine,
 };
 
 fn a4() -> PageSize {
@@ -120,6 +121,50 @@ fn pixel_size_rejects_excessive_pixel_counts() {
         .unwrap_err();
 
     assert!(matches!(err, Error::InvalidSpec(_)), "{err}");
+}
+
+#[test]
+fn max_dpi_reaches_high_zoom_resolutions() {
+    // Deep zoom on a Retina display: zoom 8 * ppp 2 * 72 = 1152 dpi.
+    assert_eq!(MAX_DPI, 1200.0);
+    assert!(RenderSpec::new(1152.0).is_ok());
+    // A small page still fits at the maximum resolution.
+    let small = PageSize::new(100.0, 100.0).unwrap();
+    assert!(RenderSpec::new(MAX_DPI).unwrap().pixel_size(small).is_ok());
+}
+
+#[test]
+fn a_full_a4_page_at_max_dpi_exceeds_the_pixel_budget() {
+    // A4 at 1200 dpi is 9921 x 14031 = ~139M px, far above MAX_PIXELS (32M):
+    // full pages are capped to ~570 dpi on A4, higher zoom is handled by
+    // rendering only the visible page region (`PdfDocument::render_page_region`).
+    assert_eq!(MAX_PIXELS, 32_000_000);
+    let err = RenderSpec::new(MAX_DPI)
+        .unwrap()
+        .pixel_size(a4())
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidSpec(_)), "{err}");
+}
+
+// --- TextLine ---------------------------------------------------------------
+
+#[test]
+fn text_line_reports_its_geometry() {
+    let line = TextLine::new(10.0, 20.0, 110.0, 34.0);
+    assert_eq!(line.x0, 10.0);
+    assert_eq!(line.y0, 20.0);
+    assert_eq!(line.x1, 110.0);
+    assert_eq!(line.y1, 34.0);
+    assert_eq!(line.width(), 100.0);
+    assert_eq!(line.height(), 14.0);
+    assert_eq!(line.center_x(), 60.0);
+    assert_eq!(line.center_y(), 27.0);
+}
+
+#[test]
+fn text_line_expanded_grows_on_every_side() {
+    let line = TextLine::new(10.0, 20.0, 110.0, 34.0).expanded(2.0);
+    assert_eq!(line, TextLine::new(8.0, 18.0, 112.0, 36.0));
 }
 
 // --- PixelSize / RenderedPage ----------------------------------------------

@@ -6,5 +6,8 @@
 //! Linux, Windows, Android and iOS.
 
 mod document;
+mod region;
+mod text;
 
 pub use document::PdfDocument;
+pub use region::PageRegion;

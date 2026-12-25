@@ -28,9 +28,9 @@ Workspace layout:
 Cargo.toml                     workspace: members=crates/*, shared lints + deps
 crates/
   pdfnotes-core/               value types, errors (no I/O, no PDF code)
-    src/{lib,error,geometry,render}.rs
+    src/{lib,error,geometry,render,text}.rs   (text.rs: TextLine box for text lines)
   pdfnotes-render/             PDF backend (wraps `hayro`, pure Rust rasterizer)
-    src/{lib,document}.rs      -> PdfDocument
+    src/{lib,document,region,text}.rs  -> PdfDocument, PageRegion, text line extraction
   pdfnotes-preview/            preview CLI (binary `pdfnotes-preview`)
     src/cli.rs                 clap types (Cli, Command, RenderArgs)
     src/ops.rs                 file-level ops, 1-based page numbers
@@ -38,13 +38,14 @@ crates/
     src/lib.rs, main.rs        run(Cli) + thin binary
   pdfnotes-viewer/             headless view-model: continuous vertical scroll, zoom, projection, render policy
     src/state.rs               ViewerState (page stack, scroll, zoom anchor, page_at/page_rect)
-    src/policy.rs              RenderKey, dpi_for_zoom, render_spec_for, needs_rerender
+    src/policy.rs              RenderKey, dpi_for_zoom, render_spec_for, render_spec_for_page, needs_rerender
   pdfnotes-pdf/                PDF annotation writer/reader (lopdf): /Ink annotations, /AP, /PieceInfo, /OC
     src/lib.rs                 AnnotatedPdf, PdfInk
   pdfnotes-session/            headless document session: PDF + renderer + ink canvas + autosave
     src/lib.rs                 Session
   pdfnotes-ink/                ink model + tool state machine (no GUI deps)
     src/geometry.rs            InkPoint, distance/point-in-polygon/segment helpers
+    src/highlight.rs           snap_highlighter_to_lines (highlighter snaps to text lines)
     src/image.rs               ImageElement, ImageFormat, dimensions sniffing, placement/scale
     src/stroke.rs              Stroke, StrokeId, StrokeStyle, StrokeKind, StrokeSize, Rgba8
     src/ribbon.rs              GoodNotes-style ribbon geometry (Catmull-Rom centerline, pen taper, round caps)
@@ -61,24 +62,27 @@ apps/
     src/prefs.rs               workspace preferences (last open tabs/focus/split), unit-tested
     src/thumbnails.rs          sidebar page thumbnails (background ThumbnailWorker, ThumbnailQueue, spec/order helpers)
     src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
-    src/worker.rs              background render thread (mpsc)
-    src/ink_layer.rs           retained raster ink layer per page (vello_cpu, dirty-rect updates)
+    src/worker.rs              background render thread (mpsc): whole-page rasters + viewport tiles
+    src/ink_layer.rs           retained raster ink layer per page (vello_cpu, dirty-rect updates);
+                               should_use_vector_ink (= deep zoom switches to vector meshes)
     src/main.rs                window setup, optional `[file.pdf]` argument
 docs/CODEBASE.md               this file
 ```
 
 Tests live in `crates/*/tests/` (integration-style, public API only):
-`core_types.rs`, `render_document.rs`, `preview_cli.rs`, `ops.rs`, `png_encode.rs`, `pdf_builder.rs`,
-`viewer_scroll.rs`, `render_policy.rs`, `geometry.rs`, `outline.rs`, `smoothing.rs`, `tools.rs`,
-`roundtrip.rs`, `pages.rs`, `notebook.rs` (pdfnotes-pdf), `session.rs` (pdfnotes-session), `colors.rs`,
-`pressure.rs`, `partial_eraser.rs`, `lasso_scale.rs` (pdfnotes-ink).
+`core_types.rs`, `render_document.rs`, `render_region.rs`, `text_lines.rs`, `preview_cli.rs`, `ops.rs`,
+`png_encode.rs`, `pdf_builder.rs`, `viewer_scroll.rs`, `render_policy.rs`, `geometry.rs`, `outline.rs`,
+`smoothing.rs`, `tools.rs`, `roundtrip.rs`, `pages.rs`, `notebook.rs` (pdfnotes-pdf), `session.rs`
+(pdfnotes-session), `colors.rs`, `pressure.rs`, `partial_eraser.rs`, `lasso_scale.rs`,
+`highlight_snap.rs` (pdfnotes-ink).
 
 ## 3. Public API (what to call)
 
 `pdfnotes-core` — re-exported at crate root:
 - `Error`, `Result<T>` (`error.rs`): `InvalidPdf`, `PageOutOfRange{requested,count}`, `InvalidSpec`, `Render`, `Encode`, `Io`.
 - `PageSize::new(w_pt, h_pt)` — points, positive+finite, rotated as displayed.
-- `RenderSpec::new(dpi)` — 18..=600 dpi; `.scale()` = dpi/72; `.pixel_size(PageSize)` truncates and clamps to >=1 px, rejects >16 384 px side or >32M px. `DEFAULT_DPI = 144`.
+- `RenderSpec::new(dpi)` — 18..=1200 dpi; `.scale()` = dpi/72; `.pixel_size(PageSize)` truncates and clamps to >=1 px, rejects >16 384 px side or >32M px. `DEFAULT_DPI = 144`. (A full A4 page at 1200 dpi would be ~139M px, so full-page rasters are capped to ~566 dpi on A4; see viewport tiles below.)
+- `TextLine { x0, y0, x1, y1 }` (`text.rs`) — a text line box in page points (top-left origin, y down): `new`, `width()`, `height()`, `center_x()`, `center_y()`, `expanded(margin)`.
 - `PixelSize { width, height }`, `RenderedPage { rgba (straight RGBA8, row-major, top-left), pixel(x,y) }`.
 
 `pdfnotes-render`:
@@ -87,6 +91,22 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `.render_page_content(index0, RenderSpec)` (page content only, `RenderContent::PAGE`, skips `/AP`
   appearances — used by the editor so saved ink is never baked into the page background).
   Send+Sync; each render allocates its own scratch cache. White background, alpha always 255.
+- `.render_page_region(index0, RenderSpec, PageRegion) -> RenderedPage` — **viewport tile**: rasterizes
+  only the given rectangular region of the page (page content only, white background) at the full
+  resolution of `spec`. The region is clamped to the page and snapped outwards to the pixel grid of a
+  full-page raster at `spec` (`PageRegion::pixel_bounds(page_size, spec) -> Option<(x0,y0,x1,y1)>`;
+  `PdfDocument::region_pixel_bounds(page, spec, region)`); the returned image has exactly that pixel
+  size and its top-left pixel is page point `(x0/scale, y0/scale)`, so it blits sub-pixel-exact onto
+  the page raster. Empty/outside region -> `InvalidSpec`. Deep zoom (A4 at 1152 dpi = 139M px > 32M
+  budget) is handled this way instead of allocating huge full-page textures.
+- `.text_lines(index0) -> Result<Vec<TextLine>>` — real text extraction from the page's text operators
+  (hayro's interpreter delivers glyph runs to a `Device`; glyph ink boxes + advance boxes are grouped
+  into lines: vertically overlapping glyphs with small horizontal gaps form a line; a gap > 2.5x the
+  line height starts a new box, e.g. a table column; the box spans advance + inked extent). Page
+  points, top-left origin, y down, in displayed (rotated) orientation, sorted top to bottom / left to
+  right. Cached per page (internal `Mutex<HashMap<page, Arc<[TextLine]>>>`). Scanned pages (images,
+  no text operators) yield an empty list; vertical/rotated text is returned as boxes but the
+  highlighter snapping is tuned for horizontal text.
 
 `pdfnotes-preview`:
 - `run(Cli) -> Result<()>` (prints to stdout).
@@ -111,7 +131,9 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   AND horizontal overlap with the viewport, so a page panned sideways out of view is not rendered), `page_at(x, y) -> Option<(page, (px, pt)>`
   (`None` in gaps/outside), `page_to_screen(i, px, py)`, `screen_to_page(i, x, y)`.
 - `RenderKey { page, spec }`, `dpi_for_zoom(zoom, pixels_per_point)` (=`zoom*ppp*72`, clamped to
-  18..600, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
+  18..1200, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
+  `render_spec_for_page(zoom, pixels_per_point, page_size)` (same, but capped down to the highest dpi
+  whose `pixel_size(page_size)` fits the 16 384 px / 32M px budget — for the full-page raster),
   `needs_rerender(current, wanted)` (true on page change or >5 % dpi deviation).
 
 `pdfnotes-pdf` (pure Rust on top of `lopdf`, no `unsafe`):
@@ -255,6 +277,20 @@ one undo step per erase gesture).
   alpha 255 -> default 120, otherwise clamped to `MIN_HIGHLIGHTER_ALPHA=16..=MAX_HIGHLIGHTER_ALPHA=200`).
   `palettes::{PEN, HIGHLIGHTER, for_tool(Tool)}`: 5 presets each (pen: black, blue, red, green,
   purple; highlighter: yellow, green, pink, blue, orange), first entry = default.
+  **Highlighter snapping to text lines** (`pdfnotes_ink::highlight::snap_highlighter_to_lines`,
+  `InkCanvas::set_text_lines(Vec<TextLine>)` / `text_lines()`): the shell feeds the page's text
+  lines (from `PdfDocument::text_lines`) to the canvas; when a highlighter stroke is released over
+  text, it is replaced by one straight highlight per touched text line — two points at the line's
+  vertical centre (`TextLine::center_y`), spanning the line's text extent plus
+  `HIGHLIGHT_LINE_PAD_PT` (2 pt) on each side, `sharp = true` (butt caps) and no pressures
+  (`pressures` cleared). A line counts as touched when a sample of the stroke (sampled every 1.5 pt
+  along the polyline) lies within the line box expanded vertically by half the line height plus
+  half the highlighter width, and horizontally by 0.75x the line height (min 6 pt). Several touched
+  lines yield several strokes (top to bottom; one undo step for the whole gesture, fresh ids).
+  Strokes that touch no text line stay free, pen strokes are never snapped. `set_page` clears the
+  text lines. This is a **line-box snapping heuristic** (it follows the line when the stroke is
+  near enough), not semantic text editing — the highlight is a normal highlighter stroke in the
+  PDF. Live preview while dragging shows the raw stroke; snapping happens on release.
 - Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (default 0.35, adaptive
   catch-up above 14 pt), kept if >= `MIN_POINT_DISTANCE_PT` from the last sample; on `pointer_up`
   the last raw pointer position is appended (stroke ends at the pen). The centerline is stored
@@ -346,10 +382,30 @@ one undo step per erase gesture).
   per-pane scrollbars (ids `("h-scrollbar", pane)`, `("v-scrollbar", pane)`), requests renders for
   the visible pages (`DocumentTab::request_renders`, one in flight per tab) and paints page
   backgrounds, loading shimmer and ink (`stroke_outline` + `egui::Mesh`) clipped to the pane.
+- **Deep zoom sharpness**: (1) *Ink*: the retained ink layer texture is capped at 2048 px side / 6M px
+  (`ink_layer::fit_scale`), so at deep zoom its resolution is below the screen's. When the desired
+  scale (zoom × pixels_per_point, physical px per pt) exceeds the texture scale by more than 1.4×
+  (`ink_layer::should_use_vector_ink`), the ink layer texture is not used/painted; instead
+  `paint_vector_ink` draws the committed strokes of the page as vector meshes (`stroke_outline` +
+  `egui::Mesh`, dark-mode colours via `dark_ink_color`), only strokes whose bbox reaches the visible
+  page region — crisp at any zoom, same code path as the live active stroke. At normal zoom the
+  texture stays (one quad). (2) *Page content* (e.g. thin grid lines on squared paper):
+  `render_spec_for_page` caps the full-page raster to the pixel budget (~566 dpi on A4), and at
+  deep zoom `draw_pane` requests a **viewport tile** via `RenderJob { region: Some(region) }` →
+  `PdfDocument::render_page_region` at the full desired dpi (e.g. 1152 dpi for zoom 8 on Retina),
+  covering the visible page region plus 50 % margin (clamped to the page; falls back to the visible
+  region if the expanded one would exceed the budget), requested once zooming settled (`zoom_stable`) and
+  re-requested only when the cached tile does not cover the visible region or the zoom changed >5 %.
+  The tile texture (cached per `(pane, page)` in `DocumentTab::tiles`, pruned like page textures) is
+  painted opaque over the page raster at its region (sub-pixel exact, snapped to the page pixel grid).
+  All page content is handled generically (text, images, vector graphics); no special-casing of grids.
 - Pointer handling per pane: press → focus pane, close popover; lasso scale handle → `DragMode::Scale`;
   page hit (`state.page_at`) → `ink.set_page` + `pointer_down_with_pressure` (`DragMode::Ink`); else
-  `DragMode::Pan`. Gestures track `drag_pane`; one pane owns a drag at a time. Ink is committed and
-  `session.sync` runs on release; the session debounces autosave (15 s after the last edit).
+  `DragMode::Pan`. For the highlighter tool the press also feeds the page's text lines
+  (`PdfDocument::text_lines(page)`, cached) into `ink.set_text_lines` so committed highlighter
+  strokes snap to the touched text lines. Gestures track `drag_pane`; one pane owns a drag at a
+  time. Ink is committed and `session.sync` runs on release; the session debounces autosave (15 s
+  after the last edit).
 - Persistence: each tab's `Session` writes its own PDF (incremental, atomic temp+rename, no sidecar
   files) — Cmd/Ctrl+S, autosave, on quit and on window close (`close_requested` / `on_exit`).
   Short-lived status pill "Saved"/"Autosaved"/"Page added"/"Notebook created".
@@ -402,7 +458,7 @@ thin LTO + strip to keep the binary smaller.
 ## 5. Commands
 
 ```sh
-cargo test --workspace                 # all tests (currently 326)
+cargo test --workspace                 # all tests (currently 381)
 cargo clippy --workspace --all-targets # must be clean
 cargo fmt --all
 cargo run -p pdfnotes-preview -- info path/to/file.pdf
@@ -435,6 +491,27 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 - The egui app is a thin shell: all viewer logic is unit-tested in `pdfnotes-viewer`, so GUI code
   stays untested-but-trivial. Rendering happens off the UI thread; stale rasters are shown scaled
   until the sharp one arrives.
+- **Deep zoom: viewport tiles instead of huge full-page textures.** Raising `MAX_DPI` to 1200 would
+  allow a full A4 page at 1200 dpi = 9921 x 14031 px = ~139M px (531 MB RGBA, plus a copy in the
+  egui `ColorImage` and the GPU texture → >1 GB peak) — measured hayro cost ~150 ms render, ~950 MB
+  RSS peak for the raster + copy. That is too heavy for a routine zoom step and might exceed GPU
+  texture limits. Keeping `MAX_PIXELS = 32M` (full-page A4 capped at ~566 dpi, `render_spec_for_page`)
+  and rasterizing only the visible page region at the full desired dpi (`PdfDocument::render_page_region`,
+  ~8 ms for a 3200x2000 px tile in release, <20M px) gives the same sharpness with bounded memory and
+  works generically for all page content (grid lines, vector graphics, text, images) rather than
+  special-casing grids. `MAX_DPI` stays 1200 so `dpi_for_zoom` can express zoom 8 on Retina (1152 dpi).
+- **Ink at deep zoom: vector meshes instead of a larger texture.** The retained ink texture is capped
+  at 2048 px per side / 6M px; the same tile trick would be much more work for strokes (they are
+  re-drawn on every layer sync). Above 1.4x the texture scale (`should_use_vector_ink`) the committed
+  strokes are painted directly as `stroke_outline` triangle meshes for the visible part of the page
+  — crisp at any zoom, and fast because only visible strokes are outlined. At normal zoom the
+  one-quad texture keeps performance.
+- **Highlighter snapping to text lines** uses real text extraction from hayro's interpreter (`Device`
+  trait, glyph runs → ink/advance boxes → grouped lines, `PdfDocument::text_lines`, cached per page),
+  not a raster/darkness-projection heuristic. It is still a line-box snapping heuristic (tolerance =
+  half line height + half highlighter width): the highlight follows a line when drawn near it and
+  becomes a straight `sharp` highlighter stroke spanning the line's text extent; non-text areas and
+  scanned pages stay free. Snapping happens on release (live preview is the raw stroke).
 
 ## 7. Known limits / edge cases
 
@@ -444,6 +521,12 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
   alpha blending (no multiply), strokes have no pressure/smoothing, no eraser partial-stroke mode.
 - `render_page` rebuilds its `RenderCache` each call (fine for CLI; add a cache handle when the mobile canvas needs repeated renders).
 - No font fallback assets beyond hayro's built-in standard fonts (`InterpreterSettings::default()`).
+- Highlighter text snapping is horizontal-text oriented (a rotated text line becomes a tall box and is
+  not highlighted sensibly); the live stroke preview does not show the snapped result until release;
+  text lines of scanned pages (images) are not detected (no OCR).
+- Viewport tiles are re-requested when the visible page region leaves the cached tile (50 % margin)
+  and after zoom changes >5 %: during fast scrolling at extreme zoom the coarse page raster is shown
+  until the tile arrives.
 
 ## 8. Roadmap (next steps in order)
 
