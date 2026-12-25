@@ -11,13 +11,19 @@ same PDF as native `/Ink` annotations (with `/AP` appearance streams so other vi
 show them; no sidecar files). Works on macOS, Linux and Windows; the core crates are
 portable Rust shared with the future mobile shells.
 
-## Download (Windows)
+## Download
 
-The Windows build is published as a GitHub release asset:
-**[pdfnotes-desktop-windows-x64.exe (v0.1.0)](https://github.com/steadily233/pdfNotes/releases/download/v0.1.0/pdfnotes-desktop-windows-x64.exe)**
-(SHA-256 `a5c20c95ddcd8aabdf106ca0c1742ff5e75eeb4718fe01c4551d5d2ec7646803`). The repository is
-private, so sign in to GitHub to download. The exe is unsigned; if SmartScreen/Defender warns,
-choose "More info → Run anyway".
+Both builds are published as GitHub release assets on
+[v0.1.0](https://github.com/steadily233/pdfNotes/releases/tag/v0.1.0). The repository is private,
+so sign in to GitHub to download.
+
+**Windows** — `pdfnotes-desktop-windows-x64.exe` (x86-64, Windows 10/11, 14081024 bytes,
+SHA-256 `72c576fad2e28db1ebd6074c671c5ad1b912f6b6eb1c965b228fea6ffb13639d`). The exe is unsigned;
+if SmartScreen/Defender warns, choose "More info → Run anyway".
+
+**Android** — `pdfnotes-android.apk` (Android 8.0+, arm64-v8a / armeabi-v7a / x86_64,
+31410732 bytes, SHA-256 `6e3678373b5a6fc59864acb5f76e3ce01791f0d25b94152b26c871d18927013d`).
+Debug-signed: allow installing from unknown sources.
 
 ## Quick start
 
