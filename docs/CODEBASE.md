@@ -374,8 +374,7 @@ one undo step per erase gesture).
   scrollbars move to the outer edges while split); each pane has its own camera, and both panes may show the
   same tab (shared ink, independent scroll/zoom). Split can be enabled with a single tab (same
   document in both panes) and stays on across tab closes as long as any tab remains. The focused
-  pane gets a subtle accent frame (`theme::FOCUS_BORDER`) and receives toolbar actions, shortcuts
-  and ink input; pressing in a pane focuses it. Tab clicks assign the tab to the focused pane (in
+  pane receives toolbar actions, shortcuts and ink input; pressing in a pane focuses it. Tab clicks assign the tab to the focused pane (in
   split mode, if the other pane already shows that tab and this pane had one, the tabs swap).
   Closing a tab saves it if dirty and falls back to a neighbouring tab (`×` or Cmd/Ctrl+W). Opening
   a file that is already open focuses its tab. Every tab syncs/autosaves independently (`save_all`,
