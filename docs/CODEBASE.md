@@ -382,7 +382,15 @@ cargo xwin build --release -p pdfnotes-desktop --target x86_64-pc-windows-msvc
 
 The exe links dynamically against the Microsoft C runtime (`VCRUNTIME140.dll` /
 `api-ms-win-crt-*`), which is present on Windows 10/11; a fully static CRT would
-need `-C target-feature=+crt-static`. A GitHub Actions workflow
+need `-C target-feature=+crt-static`.
+
+**Windows resources** (`apps/pdfnotes-desktop/resources/` + `build.rs`): the exe embeds an
+application manifest (`asInvoker`, DPI awareness per-monitor v2, supported OS list, common
+controls v6), a version resource (`ProductName`/`FileDescription`/`FileVersion`) and an icon. The
+build script compiles `resources/app.rc` with `RC_<target>`/`RC`/`llvm-rc`/`rc`/`windres` (whichever
+is found; on macOS install LLVM via Homebrew for `llvm-rc`, then `PATH=/opt/homebrew/opt/llvm/bin:$PATH`)
+and links the `.res` into the exe. The manifest/version info/icon are important for SmartScreen and
+antivirus heuristics: an unsigned exe without them looks much more suspicious. A GitHub Actions workflow
 (`.github/workflows/windows.yml`) builds and uploads the exe on every push.
 The macOS/Linux binaries use the same command without `xwin`
 (`cargo build --release -p pdfnotes-desktop`). The release profile uses

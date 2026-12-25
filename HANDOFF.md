@@ -55,6 +55,18 @@ annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: Windows exe resources (AV false-positive mitigation)
+
+- Windows builds embed an application **manifest** (asInvoker, PerMonitorV2 DPI awareness, supported
+  OS list, Common-Controls v6), a **version resource** (ProductName, FileDescription, FileVersion,
+  ...) and an **icon** (`apps/pdfnotes-desktop/resources/{app.rc,app.manifest,app.ico}`) via
+  `build.rs` (compiles the .rc with `RC_<target>`/`RC`/`llvm-rc`/`rc`/`windres` and links the .res;
+  on macOS: `brew install llvm` and `PATH=/opt/homebrew/opt/llvm/bin:$PATH cargo xwin build ...`).
+- Rebuilt `dist/pdfnotes-desktop-windows-x64.exe` with resources embedded. An unsigned exe with
+  manifest + version info + icon is far less likely to be flagged by Windows Defender/SmartScreen
+  (which flags unknown, unsigned, metadata-less binaries). Still unsigned — full trust on other
+  machines needs code signing.
+
 ### Latest change: Windows .exe build
 
 - Added Windows GUI subsystem attribute (`#![cfg_attr(all(windows, not(debug_assertions)),
@@ -68,7 +80,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - Note: the exe links dynamically to the MSVC C runtime (VCRUNTIME140.dll, present on
   Windows 10/11); not run-tested on Windows here.
 
-### Latest change: insert images (screenshots)
+### Previous change: insert images (screenshots)
 
 - `pdfnotes_ink::image`: `ImageElement` / `ImageFormat` / `centered_placement` / `image_dimensions`.
   `InkCanvas` holds images next to strokes (`add_image`, `images()`, `images_on_page`, ...), the lasso
