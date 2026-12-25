@@ -3,6 +3,7 @@ name: Windows build
 on:
   push:
     branches: [main, master]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -21,14 +22,19 @@ jobs:
         with:
           name: pdfnotes-desktop-windows-x64
           path: target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe
-      - name: Attach exe to the release (if the tag exists)
+      - name: Attach exe to the v0.1.0 release (only on push to main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $exe = "target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe"
           $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          "### What changed" > /dev/null
-          try { gh release view v0.1.0 *> $null } catch { exit 0 }
+          gh release view v0.1.0 *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Release v0.1.0 does not exist yet; keeping the workflow artifact only."
+            exit 0
+          }
           gh release upload v0.1.0 $exe --name pdfnotes-desktop-windows-x64.exe --clobber
-          "new SHA-256: $sha"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Attached pdfnotes-desktop-windows-x64.exe (SHA-256: $sha)"

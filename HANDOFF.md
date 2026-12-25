@@ -117,6 +117,15 @@ the visible region leaves the 50 % margin (coarse raster shown meanwhile).
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Workflow fix
+
+- `Windows build` failed in its last step: a leftover `"### What changed" > /dev/null` in the
+  PowerShell script wrote to `D:\dev\null` on Windows (`Could not find a part of the path
+  'D:\dev\null'`). Removed; the release-attach step only runs on pushes to `main`, checks
+  `gh release view v0.1.0` via `$LASTEXITCODE` (not `try/catch`, which cannot catch native command
+  failures) and skips quietly when the release does not exist. The build and artifact upload worked
+  all along.
+
 ### Latest change: single split divider
 
 - The two split panes are now adjacent (no 6 px gap): exactly one 1 px divider line is drawn on the
