@@ -333,6 +333,35 @@ impl InkCanvas {
         }
     }
 
+    /// The colour used for new pen/fineliner/shape strokes (independent of
+    /// the active tool).
+    pub const fn pen_color(&self) -> Rgba8 {
+        self.pen_color
+    }
+
+    /// Sets the pen colour (pen, fineliner and shape strokes).
+    pub fn set_pen_color(&mut self, color: Rgba8) {
+        self.pen_color = color;
+    }
+
+    /// The colour used for new highlighter strokes (independent of the active
+    /// tool).
+    pub const fn highlighter_color(&self) -> Rgba8 {
+        self.highlighter_color
+    }
+
+    /// Sets the highlighter colour, with the same alpha normalisation as
+    /// [`InkCanvas::set_color`] (an opaque alpha gets the default translucent
+    /// alpha; others are clamped to the allowed range).
+    pub fn set_highlighter_color(&mut self, color: Rgba8) {
+        let alpha = if color.a == u8::MAX {
+            StrokeStyle::HIGHLIGHTER.color.a
+        } else {
+            color.a.clamp(MIN_HIGHLIGHTER_ALPHA, MAX_HIGHLIGHTER_ALPHA)
+        };
+        self.highlighter_color = Rgba8::new(color.r, color.g, color.b, alpha);
+    }
+
     /// The colour for strokes of the given kind.
     const fn color_for(&self, kind: StrokeKind) -> Rgba8 {
         match kind {

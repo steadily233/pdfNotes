@@ -46,6 +46,9 @@ pub struct ViewerState {
     mode: ZoomMode,
     scroll_pt: f32,
     pan_x: f32,
+    /// Whether fit-width mode fits each page to the viewport width on its own
+    /// (mixed page sizes) instead of using the widest page's zoom for all.
+    fit_width_per_page: bool,
 }
 
 impl ViewerState {
@@ -82,6 +85,7 @@ impl ViewerState {
             mode: ZoomMode::FitWidth,
             scroll_pt: 0.0,
             pan_x: 0.0,
+            fit_width_per_page: false,
         }
     }
 
@@ -142,16 +146,94 @@ impl ViewerState {
         matches!(self.mode, ZoomMode::FitWidth)
     }
 
+    /// Whether fit-width mode fits every page to the viewport width on its
+    /// own (mixed page sizes), instead of the widest page's zoom for all.
+    pub const fn fit_width_per_page(&self) -> bool {
+        self.fit_width_per_page
+    }
+
+    /// Switches between per-page fit-width and the default widest-page fit
+    /// (only matters while in fit-width mode). Clamps scroll/pan for the new
+    /// layout.
+    pub fn set_fit_width_per_page(&mut self, per_page: bool) {
+        if self.fit_width_per_page == per_page {
+            return;
+        }
+        let was_active = self.per_page_fit_active();
+        self.fit_width_per_page = per_page;
+        let now_active = self.per_page_fit_active();
+        if was_active != now_active {
+            // The scroll offset changes unit between "stack points" and
+            // "stack pixels": convert so the same page stays at the top.
+            if now_active {
+                self.scroll_pt *= self.scroll_zoom();
+            } else {
+                self.scroll_pt /= self.scroll_zoom().max(f32::EPSILON);
+            }
+        }
+        if !per_page && matches!(self.mode, ZoomMode::FitWidth) {
+            // Switching back to the single zoom: clear the horizontal pan so
+            // the widest page is centred again.
+            self.pan_x = 0.0;
+        }
+        self.clamp_scroll();
+        self.clamp_pan_x();
+    }
+
+    /// Zoom used for `page`: in per-page fit-width mode that page's own fit
+    /// zoom (`viewport_width / page_width`), otherwise the global [`Self::zoom`].
+    /// `None` for an out-of-range page index.
+    pub fn zoom_for_page(&self, page: usize) -> Option<f32> {
+        let size = *self.pages.get(page)?;
+        if self.per_page_fit_active() {
+            return Some((self.viewport.0 / size.width_pt().max(f32::EPSILON)).max(f32::EPSILON));
+        }
+        Some(self.zoom())
+    }
+
+    /// The zoom of the page that is currently at the top of the viewport (the
+    /// reference zoom for scroll deltas and content height in per-page mode).
+    ///
+    /// Uses the zoom-independent stack positions (`page_tops_pt`) to find
+    /// the page at `scroll_pt` — calling `current_page()`/`page_rect()` here
+    /// would recurse (they depend on the scroll zoom).
+    fn scroll_zoom(&self) -> f32 {
+        if self.fit_width_per_page && matches!(self.mode, ZoomMode::FitWidth) {
+            let mut top_page = 0usize;
+            for (index, &top) in self.page_tops_pt.iter().enumerate() {
+                if top <= self.scroll_pt {
+                    top_page = index;
+                } else {
+                    break;
+                }
+            }
+            self.zoom_for_page(top_page).unwrap_or(self.zoom())
+        } else {
+            self.zoom()
+        }
+    }
+
     /// Vertical scroll offset in PDF points from the top of the first page.
-    pub const fn scroll_pt(&self) -> f32 {
-        self.scroll_pt
+    pub fn scroll_pt(&self) -> f32 {
+        if self.per_page_fit_active() {
+            self.scroll_pt / self.scroll_zoom().max(f32::EPSILON)
+        } else {
+            self.scroll_pt
+        }
     }
 
     /// Scrolls vertically by `delta_px` logical pixels (positive = further down
     /// the document), clamped to the content bounds.
     pub fn scroll_by_px(&mut self, delta_px: f32) {
         if delta_px.is_finite() {
-            self.scroll_pt += delta_px / self.zoom();
+            if self.per_page_fit_active() {
+                // Per-page fit-width: the scroll offset is kept in stack
+                // pixels (pages have different zooms, so points would change
+                // meaning from page to page).
+                self.scroll_pt += delta_px;
+            } else {
+                self.scroll_pt += delta_px / self.zoom();
+            }
             self.clamp_scroll();
         }
     }
@@ -180,20 +262,53 @@ impl ViewerState {
     /// scrollable range (non-finite values are ignored).
     pub fn set_scroll_pt(&mut self, scroll_pt: f32) {
         if scroll_pt.is_finite() {
-            self.scroll_pt = scroll_pt;
+            self.scroll_pt = if self.per_page_fit_active() {
+                scroll_pt * self.scroll_zoom()
+            } else {
+                scroll_pt
+            };
             self.clamp_scroll();
         }
     }
 
     /// Largest valid vertical scroll offset in PDF points (0 when the content
     /// fits the viewport).
+    /// Largest valid vertical scroll offset: in PDF points in normal mode; in
+    /// per-page fit-width mode the scroll offset is in stack pixels, and this
+    /// returns that maximum in pixels too (see [`Self::per_page_fit_active`]).
     pub fn max_scroll_pt(&self) -> f32 {
+        if self.per_page_fit_active() {
+            return (self.content_height_px() - self.viewport.1).max(0.0);
+        }
         (self.content_height_pt - self.viewport.1 / self.zoom()).max(0.0)
+    }
+
+    /// Whether per-page fit-width is in effect (fit-width mode + toggle on).
+    fn per_page_fit_active(&self) -> bool {
+        self.fit_width_per_page && matches!(self.mode, ZoomMode::FitWidth)
+    }
+
+    /// Total stack height in pixels in per-page fit-width mode: every page at
+    /// its own zoom, gaps at the smaller of the neighbouring zooms.
+    fn content_height_px(&self) -> f32 {
+        let mut height = 0.0_f32;
+        for (index, size) in self.pages.iter().enumerate() {
+            let zoom = self.zoom_for_page(index).unwrap_or(1.0);
+            height += size.height_pt() * zoom;
+            if index + 1 < self.pages.len() {
+                let next = self.zoom_for_page(index + 1).unwrap_or(zoom);
+                height += zoom.min(next) * PAGE_GAP_PT;
+            }
+        }
+        height
     }
 
     /// Largest valid horizontal pan offset in logical pixels (0 when the
     /// widest page fits the viewport).
     pub fn max_pan_x(&self) -> f32 {
+        if self.fit_width_per_page && matches!(self.mode, ZoomMode::FitWidth) {
+            return 0.0;
+        }
         ((self.max_page_width_pt * self.zoom()) - self.viewport.0).max(0.0) / 2.0
     }
 
@@ -290,10 +405,14 @@ impl ViewerState {
     /// at the end of the document). Resets the horizontal pan.
     /// Returns `false` for an out-of-range index.
     pub fn goto_page(&mut self, page: usize) -> bool {
-        let Some(&top) = self.page_tops_pt.get(page) else {
+        if page >= self.pages.len() {
             return false;
+        }
+        self.scroll_pt = if self.per_page_fit_active() {
+            self.page_top_px(page)
+        } else {
+            self.page_tops_pt[page]
         };
-        self.scroll_pt = top;
         self.pan_x = 0.0;
         self.clamp_scroll();
         true
@@ -436,12 +555,32 @@ impl ViewerState {
     /// `(x, y, width, height)`, or `None` for an out-of-range index.
     pub fn page_rect(&self, page: usize) -> Option<(f32, f32, f32, f32)> {
         let size = *self.pages.get(page)?;
-        let zoom = self.zoom();
+        let zoom = self.zoom_for_page(page)?;
         let width = size.width_pt() * zoom;
         let height = size.height_pt() * zoom;
         let x = (self.viewport.0 - width) / 2.0 + self.pan_x;
-        let y = (self.page_tops_pt[page] - self.scroll_pt) * zoom;
+        let y = if self.per_page_fit_active() {
+            // Per-page zoom: position in pixels from the stack top, minus the
+            // scroll offset (which is in stack pixels in this mode).
+            self.page_top_px(page) - self.scroll_pt
+        } else {
+            (self.page_tops_pt[page] - self.scroll_pt) * zoom
+        };
         Some((x, y, width, height))
+    }
+
+    /// Vertical position of `page`'s top edge in pixels from the stack top in
+    /// per-page fit-width mode (each page's height at its own zoom, gaps at
+    /// the smaller of the neighbouring zooms).
+    fn page_top_px(&self, page: usize) -> f32 {
+        let mut top = 0.0_f32;
+        for index in 0..page.min(self.pages.len()) {
+            let zoom = self.zoom_for_page(index).unwrap_or(1.0);
+            top += self.pages[index].height_pt() * zoom;
+            let next_zoom = self.zoom_for_page(index + 1).unwrap_or(zoom);
+            top += zoom.min(next_zoom) * PAGE_GAP_PT;
+        }
+        top
     }
 
     /// Maps a viewport-local point (logical pixels) to the page under it and
@@ -452,7 +591,7 @@ impl ViewerState {
         for page in self.visible_pages() {
             let (left, top, width, height) = self.page_rect(page)?;
             if x >= left && x <= left + width && y >= top && y <= top + height {
-                let zoom = self.zoom();
+                let zoom = self.zoom_for_page(page)?;
                 return Some((page, ((x - left) / zoom, (y - top) / zoom)));
             }
         }
@@ -463,7 +602,7 @@ impl ViewerState {
     /// viewport-local logical pixels.
     pub fn page_to_screen(&self, page: usize, page_x: f32, page_y: f32) -> Option<(f32, f32)> {
         let (left, top, _, _) = self.page_rect(page)?;
-        let zoom = self.zoom();
+        let zoom = self.zoom_for_page(page)?;
         Some((left + page_x * zoom, top + page_y * zoom))
     }
 
@@ -472,7 +611,7 @@ impl ViewerState {
     /// `None` only for an out-of-range page index.
     pub fn screen_to_page(&self, page: usize, x: f32, y: f32) -> Option<(f32, f32)> {
         let (left, top, _, _) = self.page_rect(page)?;
-        let zoom = self.zoom();
+        let zoom = self.zoom_for_page(page)?;
         Some(((x - left) / zoom, (y - top) / zoom))
     }
 

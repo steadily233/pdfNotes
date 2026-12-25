@@ -15,7 +15,26 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: mobile shells use the new FFI (multi-page, hand scroll, pressure, SAF save)
+### Latest change: colour picker toggle, page overview overlay, per-page fit-width, per-document settings
+
+- **Colour picker (togglable)**: Settings → Toolbar "Colour picker On/Off" (persisted
+  `color_picker`); when on, an `Icon::ColorPicker` button after the swatches opens `Popover::Color`
+  (R/G/B sliders, alpha for the highlighter, hex field, preview). `InkCanvas` gained
+  `pen_color()/set_pen_color` and `highlighter_color()/set_highlighter_color` (alpha normalised).
+- **Page overview overlay**: `Icon::PageOverlay` in the tab bar → scrollable grid of page
+  thumbnails over the canvas; click jumps to the page and closes, backdrop click or Esc closes.
+- **Per-page fit-width** (`pdfnotes-viewer`): `ViewerState::{fit_width_per_page,
+  set_fit_width_per_page, zoom_for_page}` — in fit-width mode each page fills the viewport width
+  at its own zoom; scroll is kept in stack px in that mode (`goto_page`/`scroll_by_px` convert).
+  Desktop: Settings → Toolbar "Fit width per page On/Off" (persisted `fit_width_per_page`).
+  Tests: `crates/pdfnotes-viewer/tests/fit_width_pages.rs`.
+- **Per-document settings** (`prefs.rs`): `WorkspacePrefs::documents: Vec<DocumentPrefs>` (tool,
+  size, pen/highlighter colour, stabiliser, eraser mode, shape kind, keyed by path) captured on
+  close/snapshot and applied on open/restore (`apply_doc_prefs`, with key/hex helpers + tests).
+- No text tool (user decision).
+- 478 tests.
+
+### Previous change: mobile shells use the new FFI (multi-page, hand scroll, pressure, SAF save)
 
 - **Android** (`apps/pdfnotes-android/.../NotesScreen.kt`): `Viewer` drives the canvas — visible
   pages from `visiblePages()/pageRect()` painted as bitmaps, Hand toggle (or touch outside a page)

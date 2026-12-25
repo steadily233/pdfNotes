@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use pdfnotes_core::{PageSize, RenderSpec};
 use pdfnotes_ink::{
-    ERASER_RADIUS_PT, EraserMode, ImageElement, InkCanvas, InkPoint, Outline, ShapeKind, StrokeId,
-    StrokeSize, Tool, palettes, stroke_outline,
+    ERASER_RADIUS_PT, EraserMode, ImageElement, InkCanvas, InkPoint, Outline, Rgba8, ShapeKind,
+    StrokeId, StrokeSize, StrokeStyle, Tool, palettes, stroke_outline,
 };
 use pdfnotes_render::PageRegion;
 use pdfnotes_session::{PageTemplate, Session};
@@ -27,7 +27,7 @@ use pdfnotes_viewer::{
 use crate::icons::{self, Icon};
 use crate::image_decode;
 use crate::ink_layer::{InkLayer, dark_ink_color, fit_scale, should_use_vector_ink};
-use crate::prefs::{self, ToolbarPosition, WorkspacePrefs};
+use crate::prefs::{self, DocumentPrefs, ToolbarPosition, WorkspacePrefs};
 use crate::theme;
 use crate::thumbnails::{self, ThumbnailQueue, ThumbnailWorker};
 use crate::worker::{RenderJob, RenderWorker};
@@ -85,6 +85,7 @@ enum Popover {
     NewNotebook,
     Shape,
     Export,
+    Color,
 }
 
 /// Output format of the page export.
@@ -436,6 +437,18 @@ pub struct PreviewApp {
     sidebar_open: bool,
     /// Where the floating toolbar is shown (Top/Bottom). Persisted.
     toolbar_position: ToolbarPosition,
+    /// Whether the free colour picker button is shown in the toolbar (togglable
+    /// in Settings → Toolbar). Persisted in the workspace prefs.
+    color_picker: bool,
+    /// Whether the page overview overlay (thumbnails grid) is open. Persisted.
+    page_overlay: bool,
+    /// Whether fit-width uses the per-page zoom (mixed page sizes). Persisted.
+    fit_width_per_page: bool,
+    /// Per-document drawing settings saved in the workspace prefs, keyed by
+    /// the document path; captured on close/exit and applied on open.
+    documents: Vec<DocumentPrefs>,
+    /// Hex text of the free colour picker popover (kept while it is open).
+    color_picker_hex: String,
     /// Scroll the sidebar to the current page on the next frame.
     sidebar_scroll_to_current: bool,
     /// Last observed current page per pane (to detect page changes from
@@ -484,6 +497,11 @@ impl PreviewApp {
             export_format: ExportFormat::Pdf,
             sidebar_open: true,
             toolbar_position: ToolbarPosition::Top,
+            color_picker: false,
+            page_overlay: false,
+            fit_width_per_page: false,
+            documents: Vec::new(),
+            color_picker_hex: String::new(),
             sidebar_scroll_to_current: false,
             last_page: [usize::MAX; 2],
             ink_layers: HashMap::new(),
@@ -525,6 +543,24 @@ impl PreviewApp {
         }
         self.sidebar_open = saved.sidebar_open;
         self.toolbar_position = saved.toolbar_position;
+        self.color_picker = saved.color_picker;
+        self.page_overlay = saved.page_overlay;
+        self.fit_width_per_page = saved.fit_width_per_page;
+        for pane in &mut self.panes {
+            pane.state.set_fit_width_per_page(self.fit_width_per_page);
+        }
+        self.documents = saved.documents.clone();
+        // Apply the per-document drawing settings to the restored tabs.
+        let saved_docs = self.documents.clone();
+        for tab in &mut self.tabs {
+            let canonical = fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone());
+            if let Some(doc) = saved_docs
+                .iter()
+                .find(|doc| doc.path == tab.path || doc.path == canonical)
+            {
+                apply_doc_prefs(doc, tab.session.ink_mut());
+            }
+        }
         if opened.is_empty() {
             return;
         }
@@ -537,6 +573,53 @@ impl PreviewApp {
             let state = self.viewer_for_tab(Some(secondary));
             self.panes[1].tab = Some(secondary);
             self.panes[1].state = state;
+        }
+    }
+
+    /// Per-document drawing settings for every open tab (plus any remembered
+    /// entries for documents that are not open right now — kept from the
+    /// loaded prefs so closing a tab does not lose its settings).
+    fn documents_snapshot(&self) -> Vec<DocumentPrefs> {
+        let mut documents: Vec<DocumentPrefs> = self.documents.clone();
+        for tab in &self.tabs {
+            let ink = tab.session.ink();
+            let entry = DocumentPrefs {
+                path: tab.path.clone(),
+                tool: tool_key(ink.tool()).to_string(),
+                size: size_key(ink.size()).to_string(),
+                pen_color: hex_color(ink.pen_color()),
+                highlighter_color: hex_color(ink.highlighter_color()),
+                stabilizer: (ink.stabilizer_strength().clamp(0.0, 0.9) * 100.0).round() as u8,
+                eraser_mode: match ink.eraser_mode() {
+                    EraserMode::Object => "whole",
+                    EraserMode::Partial => "split",
+                }
+                .to_string(),
+                shape_kind: shape_key(ink.shape_kind()).to_string(),
+            };
+            if let Some(existing) = documents.iter_mut().find(|doc| doc.path == tab.path) {
+                *existing = entry;
+            } else {
+                documents.push(entry);
+            }
+        }
+        documents
+    }
+
+    /// The stored drawing settings of a document path, if any.
+    fn document_prefs(&self, path: &std::path::Path) -> Option<&DocumentPrefs> {
+        // Canonical paths differ from what was stored sometimes (symlinks);
+        // try the exact path first and fall back to the canonical form.
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.documents
+            .iter()
+            .find(|doc| doc.path == path || doc.path == canonical)
+    }
+
+    /// Applies the stored drawing settings of `path` to its ink canvas.
+    fn apply_document_prefs(&self, path: &std::path::Path, ink: &mut InkCanvas) {
+        if let Some(doc) = self.document_prefs(path) {
+            apply_doc_prefs(doc, ink);
         }
     }
 
@@ -554,6 +637,10 @@ impl PreviewApp {
             split: self.split,
             sidebar_open: self.sidebar_open,
             toolbar_position: self.toolbar_position,
+            color_picker: self.color_picker,
+            page_overlay: self.page_overlay,
+            fit_width_per_page: self.fit_width_per_page,
+            documents: self.documents_snapshot(),
         }
     }
 
@@ -609,10 +696,12 @@ impl PreviewApp {
     }
 
     fn viewer_for_tab(&self, tab_id: Option<u64>) -> ViewerState {
-        match tab_id.and_then(|id| self.tab(id)) {
+        let mut state = match tab_id.and_then(|id| self.tab(id)) {
             Some(tab) => ViewerState::new(tab.page_sizes()),
             None => ViewerState::new(Vec::new()),
-        }
+        };
+        state.set_fit_width_per_page(self.fit_width_per_page);
+        state
     }
 
     /// Shows `tab_id` in `pane`. In split mode the other pane swaps to the
@@ -691,9 +780,13 @@ impl PreviewApp {
             Ok((session, page_sizes)) => {
                 let id = self.next_tab_id;
                 self.next_tab_id += 1;
-                self.tabs.push(DocumentTab::open(id, path, session, ctx));
+                let mut tab = DocumentTab::open(id, path.clone(), session, ctx);
+                self.apply_document_prefs(&path, tab.session.ink_mut());
+                self.tabs.push(tab);
                 self.panes[self.focused_pane].tab = Some(id);
-                self.panes[self.focused_pane].state = ViewerState::new(page_sizes);
+                let mut state = ViewerState::new(page_sizes);
+                state.set_fit_width_per_page(self.fit_width_per_page);
+                self.panes[self.focused_pane].state = state;
                 self.drag_mode = DragMode::None;
                 self.last_pointer = None;
                 self.error = None;
@@ -780,7 +873,28 @@ impl PreviewApp {
                 return;
             }
         }
-        self.tabs.remove(index);
+        // Remember the document's drawing settings so reopening restores them.
+        let closed = self.tabs.remove(index);
+        let ink = closed.session.ink();
+        let entry = DocumentPrefs {
+            path: closed.path.clone(),
+            tool: tool_key(ink.tool()).to_string(),
+            size: size_key(ink.size()).to_string(),
+            pen_color: hex_color(ink.pen_color()),
+            highlighter_color: hex_color(ink.highlighter_color()),
+            stabilizer: (ink.stabilizer_strength().clamp(0.0, 0.9) * 100.0).round() as u8,
+            eraser_mode: match ink.eraser_mode() {
+                EraserMode::Object => "whole",
+                EraserMode::Partial => "split",
+            }
+            .to_string(),
+            shape_kind: shape_key(ink.shape_kind()).to_string(),
+        };
+        if let Some(existing) = self.documents.iter_mut().find(|doc| doc.path == entry.path) {
+            *existing = entry;
+        } else {
+            self.documents.push(entry);
+        }
         let remaining: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
 
         if remaining.is_empty() {
@@ -1041,6 +1155,10 @@ impl PreviewApp {
     /// docked tab bar, or 0 when no document is open).
     fn overlay(&mut self, ctx: &egui::Context, canvas_top: f32) {
         let p = theme::c(ctx);
+        // The page overview (thumbnails grid) covers the canvas when open.
+        if self.page_overlay && self.focused_tab().is_some() {
+            self.page_overlay_ui(ctx, canvas_top);
+        }
         const STATUS_TTL_SECS: f64 = 1.5;
         if let Some((message, shown_at)) = self.status.clone() {
             if self.now_secs - shown_at < STATUS_TTL_SECS {
@@ -1112,9 +1230,149 @@ impl PreviewApp {
                         Popover::NewNotebook => self.new_notebook_popover(ctx, ui),
                         Popover::Shape => self.shape_popover(ui),
                         Popover::Export => self.export_popover(ctx, ui),
+                        Popover::Color => self.color_popover(ctx, ui),
                     });
                 });
         }
+    }
+
+    /// The page overview overlay: a scrollable grid of page thumbnails over
+    /// the whole canvas (`self.page_overlay`). Clicking a page jumps to it and
+    /// closes the overlay; a click on the dark backdrop does too.
+    fn page_overlay_ui(&mut self, ctx: &egui::Context, canvas_top: f32) {
+        let p = theme::c(ctx);
+        let Some(tab_id) = self.panes[self.focused_pane].tab else {
+            return;
+        };
+        let current = self.focused_state().current_page();
+        let page_count = self.focused_state().page_count();
+        let screen = ctx.content_rect();
+        let area_rect = egui::Rect::from_min_max(egui::pos2(screen.min.x, canvas_top), screen.max);
+        egui::Area::new(egui::Id::new("page-overlay"))
+            .order(egui::Order::Middle)
+            .fixed_pos(area_rect.min)
+            .show(ctx, |ui| {
+                // Dark backdrop; a click (not on a cell) closes the overlay.
+                let (backdrop, response) =
+                    ui.allocate_exact_size(area_rect.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(backdrop, egui::CornerRadius::ZERO, p.canvas_background);
+                let mut jump_to: Option<usize> = None;
+                let mut visible: Vec<usize> = Vec::new();
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(backdrop.shrink2(egui::vec2(16.0, 12.0))),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let columns =
+                                    ((ui.available_width() / 150.0).floor() as usize).max(2);
+                                let cell_w = 128.0_f32;
+                                let gap = 14.0_f32;
+                                for row_start in (0..page_count).step_by(columns) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                                        for page in row_start..(row_start + columns).min(page_count)
+                                        {
+                                            let page_size =
+                                                self.panes[self.focused_pane].state.page_size(page);
+                                            let aspect = page_size.map_or(1.414, |size| {
+                                                size.height_pt() / size.width_pt().max(1.0)
+                                            });
+                                            let cell =
+                                                egui::vec2(cell_w, (cell_w * aspect).min(180.0));
+                                            let (thumb_rect, response) =
+                                                ui.allocate_exact_size(cell, egui::Sense::click());
+                                            let texture = self
+                                                .tab(tab_id)
+                                                .and_then(|tab| tab.thumbnails.get(page))
+                                                .and_then(|thumb| thumb.clone());
+                                            match texture {
+                                                Some(texture) => {
+                                                    ui.painter().image(
+                                                        texture.id(),
+                                                        thumb_rect,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                }
+                                                None => {
+                                                    ui.painter().rect_filled(
+                                                        thumb_rect,
+                                                        egui::CornerRadius::same(2),
+                                                        p.toolbar_border,
+                                                    );
+                                                }
+                                            }
+                                            let stroke = if page == current {
+                                                egui::Stroke::new(2.0, p.accent)
+                                            } else if response.hovered() {
+                                                egui::Stroke::new(1.5, p.accent_soft)
+                                            } else {
+                                                egui::Stroke::new(1.0, p.toolbar_border)
+                                            };
+                                            ui.painter().rect_stroke(
+                                                thumb_rect,
+                                                egui::CornerRadius::same(2),
+                                                stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(
+                                                    thumb_rect.center().x,
+                                                    thumb_rect.max.y + 2.0,
+                                                ),
+                                                egui::Align2::CENTER_TOP,
+                                                format!("{}", page + 1),
+                                                egui::FontId::proportional(11.0),
+                                                if page == current {
+                                                    p.accent
+                                                } else {
+                                                    p.text_weak
+                                                },
+                                            );
+                                            if response.clicked() {
+                                                jump_to = Some(page);
+                                            }
+                                            if thumb_rect.intersects(ui.clip_rect()) {
+                                                visible.push(page);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(12.0);
+                                }
+                                // Request missing thumbnails of the visible cells.
+                                if let Some(tab) = self.tab_mut(tab_id) {
+                                    let mut order = thumbnails::thumbnail_request_order(
+                                        page_count, current, &visible,
+                                    );
+                                    let rendered: Vec<bool> =
+                                        (0..page_count).map(|p| tab.has_thumbnail(p)).collect();
+                                    order.retain(|page| {
+                                        !rendered.get(*page).copied().unwrap_or(true)
+                                    });
+                                    order.truncate(48);
+                                    for page in order {
+                                        let ready = rendered.get(page).copied().unwrap_or(false);
+                                        tab.thumb_queue.push(page, |_| ready);
+                                    }
+                                }
+                            });
+                    },
+                );
+                if let Some(page) = jump_to {
+                    self.focused_state_mut().goto_page(page);
+                    self.page_overlay = false;
+                } else if response.clicked() {
+                    self.page_overlay = false;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.page_overlay = false;
+                }
+            });
     }
 
     fn floating_toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -1199,6 +1457,19 @@ impl PreviewApp {
                 if clicked && let Some(ink) = self.ink_mut() {
                     ink.set_color(*swatch);
                 }
+            }
+            // Free colour picker: only shown when enabled in Settings →
+            // Toolbar (off by default).
+            if self.color_picker
+                && icons::icon_button(
+                    ui,
+                    Icon::ColorPicker,
+                    self.popover == Popover::Color,
+                    has_document,
+                    "Custom colour…",
+                )
+            {
+                self.popover = toggle_popover(self.popover, Popover::Color);
             }
             toolbar_separator(ui);
 
@@ -1296,6 +1567,96 @@ impl PreviewApp {
     }
 
     /// Content of the shape picker popover: rectangle, ellipse, line, arrow.
+    /// Free colour picker popover (toolbar, enabled in Settings → Toolbar):
+    /// RGB sliders, an alpha slider for the highlighter, and a hex field.
+    /// Writes the chosen colour to the active tool's colour of the focused
+    /// document.
+    fn color_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let p = theme::c(ctx);
+        let has_document = self.focused_tab().is_some();
+        ui.set_min_width(240.0);
+        ui.label(
+            egui::RichText::new("Custom colour")
+                .size(12.5)
+                .color(p.text_weak),
+        );
+        ui.add_space(2.0);
+        let current = self.ink().map_or(StrokeStyle::PEN.color, InkCanvas::color);
+        let mut rgb = [current.r, current.g, current.b];
+        let mut alpha = current.a;
+        if self.color_picker_hex.is_empty() {
+            self.color_picker_hex = hex_color(current);
+        }
+        ui.add_enabled_ui(has_document, |ui| {
+            for (label, channel) in ["R", "G", "B"].iter().zip(rgb.iter_mut()) {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(*label).color(p.text));
+                    ui.add(egui::Slider::new(channel, 0..=255).show_value(true));
+                });
+            }
+            let highlighter = self
+                .ink()
+                .is_some_and(|ink| ink.tool() == Tool::Highlighter);
+            if highlighter {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("A").color(p.text));
+                    ui.add(egui::Slider::new(&mut alpha, 16..=200).show_value(true));
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Hex").color(p.text));
+                let mut hex = self.color_picker_hex.clone();
+                let edit = ui.add(egui::TextEdit::singleline(&mut hex).desired_width(80.0));
+                if edit.changed() {
+                    self.color_picker_hex = hex.trim().to_string();
+                }
+            });
+        });
+        // Preview swatch.
+        let preview = egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), preview);
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0, p.toolbar_border),
+            egui::StrokeKind::Inside,
+        );
+        ui.add_space(2.0);
+        let changed = self.ink().map_or(current, InkCanvas::color)
+            != Rgba8::new(rgb[0], rgb[1], rgb[2], alpha);
+        // The hex field entry overrides the sliders.
+        let parsed = parse_hex_color(&self.color_picker_hex);
+        let from_hex = parsed.is_some() && parsed != Some(current);
+        if let Some(parsed_color) = parsed
+            && (changed || from_hex)
+        {
+            let color = if from_hex {
+                parsed_color
+            } else {
+                Rgba8::new(rgb[0], rgb[1], rgb[2], alpha)
+            };
+            if let Some(ink) = self.ink_mut() {
+                ink.set_color(color);
+            }
+            self.color_picker_hex = hex_color(color);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Apply").clicked()
+                && let Some(color) = parsed
+                && let Some(ink) = self.ink_mut()
+            {
+                ink.set_color(color);
+                self.color_picker_hex = hex_color(color);
+            }
+            if ui.button("Close").clicked() {
+                self.popover = Popover::None;
+            }
+        });
+    }
+
     fn shape_popover(&mut self, ui: &mut egui::Ui) {
         let current = self
             .ink()
@@ -1352,6 +1713,15 @@ impl PreviewApp {
                 "Toggle the page sidebar",
             ) {
                 self.sidebar_open = !self.sidebar_open;
+            }
+            if icons::icon_button(
+                ui,
+                Icon::PageOverlay,
+                self.page_overlay,
+                !self.tabs.is_empty(),
+                "Page overview (all pages as thumbnails)",
+            ) {
+                self.page_overlay = !self.page_overlay;
             }
             ui.add_space(2.0);
             for tab in &self.tabs {
@@ -1592,6 +1962,45 @@ impl PreviewApp {
             {
                 self.toolbar_position = ToolbarPosition::Bottom;
             }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Colour picker").color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if settings_choice(ui, "On", self.color_picker, p)
+                    .on_hover_text("Show the free colour picker button in the toolbar")
+                    .clicked()
+                {
+                    self.color_picker = true;
+                } else if settings_choice(ui, "Off", !self.color_picker, p)
+                    .on_hover_text("Only the palette swatches, no custom colour button")
+                    .clicked()
+                {
+                    self.color_picker = false;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Fit width per page").color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if settings_choice(ui, "On", self.fit_width_per_page, p)
+                    .on_hover_text(
+                        "Every page fills the viewport width on its own (mixed page sizes)",
+                    )
+                    .clicked()
+                {
+                    self.fit_width_per_page = true;
+                } else if settings_choice(ui, "Off", !self.fit_width_per_page, p)
+                    .on_hover_text("Fit width uses the widest page's zoom for all pages")
+                    .clicked()
+                {
+                    self.fit_width_per_page = false;
+                }
+                for pane in &mut self.panes {
+                    pane.state.set_fit_width_per_page(self.fit_width_per_page);
+                }
+            });
         });
 
         // --- Drawing --------------------------------------------------------
@@ -1914,6 +2323,7 @@ impl PreviewApp {
             let (viewport_width, viewport_height) = self.panes[pane_index].state.viewport_size();
             let old_current = self.panes[pane_index].state.current_page();
             let mut state = ViewerState::new(pages.clone());
+            state.set_fit_width_per_page(self.fit_width_per_page);
             state.set_viewport_size(viewport_width, viewport_height);
             if !was_fit {
                 state.set_zoom(old_zoom);
@@ -2062,6 +2472,7 @@ impl PreviewApp {
                         self.panes[pane_index].state.viewport_size();
                     let old_current = self.panes[pane_index].state.current_page();
                     let mut state = ViewerState::new(pages.clone());
+                    state.set_fit_width_per_page(self.fit_width_per_page);
                     state.set_viewport_size(viewport_width, viewport_height);
                     if !was_fit {
                         state.set_zoom(old_zoom);
@@ -4071,6 +4482,106 @@ mod page_image_tests {
     }
 }
 
+// --- per-document prefs key helpers ------------------------------------------
+
+fn tool_key(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Pen => "pen",
+        Tool::FixedPen => "fineliner",
+        Tool::Highlighter => "highlighter",
+        Tool::Eraser => "eraser",
+        Tool::Lasso => "lasso",
+        Tool::Shape => "shape",
+    }
+}
+
+fn parse_tool_key(key: &str) -> Option<Tool> {
+    Some(match key {
+        "pen" => Tool::Pen,
+        "fineliner" => Tool::FixedPen,
+        "highlighter" => Tool::Highlighter,
+        "eraser" => Tool::Eraser,
+        "lasso" => Tool::Lasso,
+        "shape" => Tool::Shape,
+        _ => return None,
+    })
+}
+
+fn size_key(size: StrokeSize) -> &'static str {
+    match size {
+        StrokeSize::Small => "small",
+        StrokeSize::Medium => "medium",
+        StrokeSize::Large => "large",
+    }
+}
+
+fn parse_size_key(key: &str) -> Option<StrokeSize> {
+    Some(match key {
+        "small" => StrokeSize::Small,
+        "medium" => StrokeSize::Medium,
+        "large" => StrokeSize::Large,
+        _ => return None,
+    })
+}
+
+fn shape_key(kind: ShapeKind) -> &'static str {
+    match kind {
+        ShapeKind::Rectangle => "rectangle",
+        ShapeKind::Ellipse => "ellipse",
+        ShapeKind::Line => "line",
+        ShapeKind::Arrow => "arrow",
+    }
+}
+
+fn parse_shape_key(key: &str) -> Option<ShapeKind> {
+    Some(match key {
+        "rectangle" => ShapeKind::Rectangle,
+        "ellipse" => ShapeKind::Ellipse,
+        "line" => ShapeKind::Line,
+        "arrow" => ShapeKind::Arrow,
+        _ => return None,
+    })
+}
+
+fn hex_color(color: Rgba8) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+}
+
+fn parse_hex_color(hex: &str) -> Option<Rgba8> {
+    let hex = hex.trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Rgba8::new(r, g, b, 255))
+}
+
+/// Applies one stored document's drawing settings to an ink canvas.
+fn apply_doc_prefs(doc: &DocumentPrefs, ink: &mut InkCanvas) {
+    if let Some(tool) = parse_tool_key(&doc.tool) {
+        ink.set_tool(tool);
+    }
+    if let Some(size) = parse_size_key(&doc.size) {
+        ink.set_size(size);
+    }
+    if let Some(color) = parse_hex_color(&doc.pen_color) {
+        ink.set_pen_color(color);
+    }
+    if let Some(color) = parse_hex_color(&doc.highlighter_color) {
+        ink.set_highlighter_color(color);
+    }
+    ink.set_stabilizer_strength(doc.stabilizer as f32 / 100.0);
+    ink.set_eraser_mode(match doc.eraser_mode.as_str() {
+        "split" | "partial" => EraserMode::Partial,
+        _ => EraserMode::Object,
+    });
+    if let Some(kind) = parse_shape_key(&doc.shape_kind) {
+        ink.set_shape_kind(kind);
+    }
+}
+
 #[cfg(test)]
 mod tile_region_tests {
     use super::*;
@@ -4171,5 +4682,93 @@ mod tile_region_tests {
         ));
         // The whole A4 page at 1152 dpi is 139M px (does not fit).
         assert!(!tile_fits(a4(), spec, PageRegion::full(a4())));
+    }
+}
+
+#[cfg(test)]
+mod document_prefs_tests {
+    use super::*;
+
+    #[test]
+    fn document_pref_keys_roundtrip() {
+        for tool in [
+            Tool::Pen,
+            Tool::FixedPen,
+            Tool::Highlighter,
+            Tool::Eraser,
+            Tool::Lasso,
+            Tool::Shape,
+        ] {
+            assert_eq!(parse_tool_key(tool_key(tool)), Some(tool));
+        }
+        for size in [StrokeSize::Small, StrokeSize::Medium, StrokeSize::Large] {
+            assert_eq!(parse_size_key(size_key(size)), Some(size));
+        }
+        for kind in [
+            ShapeKind::Rectangle,
+            ShapeKind::Ellipse,
+            ShapeKind::Line,
+            ShapeKind::Arrow,
+        ] {
+            assert_eq!(parse_shape_key(shape_key(kind)), Some(kind));
+        }
+    }
+
+    #[test]
+    fn hex_colours_roundtrip_and_reject_garbage() {
+        let color = Rgba8::new(0x12, 0x34, 0xab, 255);
+        assert_eq!(hex_color(color), "#1234ab");
+        assert_eq!(parse_hex_color("#1234ab"), Some(color));
+        assert_eq!(parse_hex_color("1234ab"), Some(color));
+        assert_eq!(parse_hex_color("#1234"), None);
+        assert_eq!(parse_hex_color("zzzzzz"), None);
+        assert_eq!(parse_hex_color(""), None);
+    }
+
+    #[test]
+    fn apply_doc_prefs_restores_the_drawing_settings() {
+        let doc = DocumentPrefs {
+            path: PathBuf::from("/tmp/a.pdf"),
+            tool: "highlighter".to_string(),
+            size: "large".to_string(),
+            pen_color: "#102030".to_string(),
+            highlighter_color: "#ffe84d".to_string(),
+            stabilizer: 35,
+            eraser_mode: "split".to_string(),
+            shape_kind: "arrow".to_string(),
+        };
+        let mut ink = InkCanvas::new(0);
+        apply_doc_prefs(&doc, &mut ink);
+        assert_eq!(ink.tool(), Tool::Highlighter);
+        assert_eq!(ink.size(), StrokeSize::Large);
+        assert_eq!(ink.pen_color(), Rgba8::new(0x10, 0x20, 0x30, 255));
+        // Highlighter colour gets the translucent alpha normalisation.
+        let marker = ink.highlighter_color();
+        assert_eq!((marker.r, marker.g, marker.b), (0xff, 0xe8, 0x4d));
+        assert!(marker.a > 0 && marker.a < 255);
+        assert!((ink.stabilizer_strength() - 0.35).abs() < 1e-4);
+        assert_eq!(ink.eraser_mode(), EraserMode::Partial);
+        assert_eq!(ink.shape_kind(), ShapeKind::Arrow);
+    }
+
+    #[test]
+    fn apply_doc_prefs_ignores_unknown_values() {
+        let doc = DocumentPrefs {
+            path: PathBuf::from("/tmp/b.pdf"),
+            tool: "laser".to_string(),
+            size: "huge".to_string(),
+            pen_color: "nope".to_string(),
+            highlighter_color: "nope".to_string(),
+            stabilizer: 200,
+            eraser_mode: "melt".to_string(),
+            shape_kind: "blob".to_string(),
+        };
+        let mut ink = InkCanvas::new(0);
+        apply_doc_prefs(&doc, &mut ink);
+        assert_eq!(ink.tool(), Tool::Pen);
+        assert_eq!(ink.size(), StrokeSize::Medium);
+        assert_eq!(ink.pen_color(), StrokeStyle::PEN.color);
+        assert_eq!(ink.eraser_mode(), EraserMode::Object);
+        assert_eq!(ink.shape_kind(), ShapeKind::Rectangle);
     }
 }

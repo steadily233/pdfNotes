@@ -82,6 +82,13 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 
 ## 3. Public API (what to call)
 
+Desktop preferences (`apps/pdfnotes-desktop/src/prefs.rs`): `WorkspacePrefs { tabs, focused, split,
+sidebar_open, toolbar_position, color_picker, page_overlay, fit_width_per_page, documents:
+Vec<DocumentPrefs> }`; `DocumentPrefs { path, tool, size, pen_color, highlighter_color,
+stabilizer, eraser_mode, shape_kind }` (one `doc path|tool|size|pen|highlighter|stabilizer|eraser|shape`
+line per document). `color_picker` = free colour picker button in the toolbar (Settings → Toolbar),
+`page_overlay` = page overview overlay, `fit_width_per_page` = per-page fit-width.
+
 `pdfnotes-core` — re-exported at crate root:
 - `Error`, `Result<T>` (`error.rs`): `InvalidPdf`, `PageOutOfRange{requested,count}`, `InvalidSpec`, `Render`, `Encode`, `Io`.
 - `PageSize::new(w_pt, h_pt)` — points, positive+finite, rotated as displayed.
@@ -469,6 +476,26 @@ one undo step per erase gesture).
   page under the pointer (and the current page). Deleting the only page is disabled. Each action
   rebuilds the viewer states (`rebuild_pane_viewers`), clears render textures/tiles and thumbnails,
   respawns the tab's render worker and saves the change immediately ("Page deleted"/"Page moved").
+- **Colour picker (togglable)**: Settings → Toolbar → "Colour picker On/Off" (persisted) shows a
+  `ColorPicker` icon button after the palette swatches; it opens `Popover::Color` with R/G/B
+  sliders, an alpha slider for the highlighter, a hex field and a preview swatch. Writes to the
+  active tool's colour (`InkCanvas::set_color`). Off by default (palette swatches only).
+  `InkCanvas::pen_color()/set_pen_color(color)` and `highlighter_color()/set_highlighter_color(color)`
+  give independent access to both colours (used by per-document settings; highlighter alpha is
+  normalised like `set_color`).
+- **Page overview overlay**: `Icon::PageOverlay` in the tab bar toggles a scrollable thumbnail
+  grid over the canvas (`page_overlay_ui`): every page as a thumbnail (same `thumbnails` cache /
+  `thumbnail_request_order`), current page outlined, click → `goto_page` + close; click on the
+  backdrop or Esc closes.
+- **Fit width per page**: Settings → Toolbar → "Fit width per page On/Off" (persisted) sets
+  `ViewerState::set_fit_width_per_page(true)`: in fit-width mode every page fills the viewport
+  width at its own zoom (`zoom_for_page(page)`), so mixed page sizes all fit. Scroll offsets are
+  kept in stack pixels in that mode (`goto_page`, `scroll_by_px` convert); the default (widest
+  page) is unchanged.
+- **Per-document settings**: the desktop captures tool, size, pen/highlighter colour, stabiliser,
+  eraser mode and shape kind for each open document (on close and in `workspace_snapshot`) into
+  `WorkspacePrefs::documents` and re-applies them when the document is opened/restored
+  (`apply_doc_prefs`).
 - **Lasso rotation**: the selection has two handles — the bottom-right scale handle and a ring
   handle above the top edge (offset `ROTATE_HANDLE_OFFSET_PT` 26 pt, joined to the selection centre
   by a thin stem). Dragging the ring rotates the selection around its centre (`DragMode::Rotate`

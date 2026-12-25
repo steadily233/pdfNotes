@@ -137,3 +137,42 @@ fn the_canvas_reports_the_color_of_the_current_tool() {
     canvas.set_tool(Tool::Eraser);
     assert_eq!(canvas.color(), StrokeStyle::PEN.color);
 }
+
+#[test]
+fn pen_and_highlighter_colours_are_independently_settable() {
+    let mut canvas = InkCanvas::new(0);
+    // Both colours can be read and written regardless of the active tool (a
+    // document remembers its pen and highlighter colour).
+    let pen = Rgba8::new(10, 20, 30, 255);
+    let marker = Rgba8::new(250, 230, 80, 120);
+    canvas.set_pen_color(pen);
+    canvas.set_highlighter_color(marker);
+    assert_eq!(canvas.pen_color(), pen);
+    assert_eq!(canvas.highlighter_color(), marker);
+
+    // The active-tool colour is derived from them.
+    canvas.set_tool(Tool::Pen);
+    assert_eq!(canvas.color(), pen);
+    canvas.set_tool(Tool::Highlighter);
+    assert_eq!(canvas.color(), marker);
+
+    // New strokes use the stored colours without switching tools.
+    stroke_once(&mut canvas);
+    assert_eq!(canvas.strokes()[0].style.color, marker);
+    canvas.set_tool(Tool::Pen);
+    stroke_once(&mut canvas);
+    assert_eq!(canvas.strokes()[1].style.color, pen);
+}
+
+#[test]
+fn set_highlighter_color_normalises_alpha_like_set_color() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_highlighter_color(Rgba8::new(255, 200, 0, 255));
+    let stored = canvas.highlighter_color();
+    assert_eq!((stored.r, stored.g, stored.b), (255, 200, 0));
+    assert!(
+        stored.a > 0 && stored.a < 255,
+        "opaque highlighter alpha becomes translucent: {}",
+        stored.a
+    );
+}

@@ -61,6 +61,10 @@ pub enum Icon {
     Image,
     /// Sidebar layout icon (toggle the page sidebar).
     Sidebar,
+    /// Colour wheel (free colour picker).
+    ColorPicker,
+    /// Grid of pages (page overview overlay).
+    PageOverlay,
     /// Empty page (blank page template).
     PageBlank,
     /// Squared page (grid page template).
@@ -396,6 +400,25 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             painter.line_segment([norm(rect, 0.36, 0.62), norm(rect, 0.66, 0.62)], stroke);
             painter.line_segment([norm(rect, 0.51, 0.47), norm(rect, 0.51, 0.77)], stroke);
+        }
+        Icon::ColorPicker => {
+            // A colour wheel: a ring with three inner dots.
+            painter.circle_stroke(rect.center(), rect.width() * 0.36, stroke);
+            painter.circle_filled(norm(rect, 0.50, 0.28), 2.0, color);
+            painter.circle_filled(norm(rect, 0.36, 0.60), 2.0, color);
+            painter.circle_filled(norm(rect, 0.64, 0.60), 2.0, color);
+        }
+        Icon::PageOverlay => {
+            // A 2x2 grid of page rectangles.
+            for (x, y) in [(0.14, 0.14), (0.54, 0.14), (0.14, 0.54), (0.54, 0.54)] {
+                let cell = Rect::from_min_max(norm(rect, x, y), norm(rect, x + 0.32, y + 0.32));
+                painter.rect_stroke(
+                    cell,
+                    egui::CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
         Icon::Image => {
             let frame = Rect::from_min_max(norm(rect, 0.12, 0.20), norm(rect, 0.88, 0.80));

@@ -253,8 +253,9 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
    polish the Android shell (multi-page scroll via `Viewer`, pressure from `MotionEvent`, page
    indicator, save back to the picked SAF `DocumentFile`), write the iOS SwiftUI shell (same FFI,
    `uniffi-bindgen --language swift`), then per-release APK/IPA assets on GitHub (no stores).
-2. **Polish**: per-document settings persistence; colour picker; text tool (free text
-   annotations) — only if it fits the one-file-format rule; page overlay/thumbnails polish.
+2. **Polish**: per-document settings, colour picker (togglable), page overview overlay and
+   per-page fit-width are DONE. No text tool by decision (user opted out). Left: mobile shell
+   polish (thumbnails, pinch zoom), iOS first CI build.
 3. **Release**: regenerate release notes/SHA; maybe sign the Windows exe; test the exe on a real
    Windows machine; add a macOS/Linux release workflow. CI: `.github/workflows/ci.yml` runs
    fmt + clippy + tests on ubuntu/macos/windows (with the Linux X11/GL packages for eframe);

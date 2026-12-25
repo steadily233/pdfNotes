@@ -46,6 +46,27 @@ impl ToolbarPosition {
     }
 }
 
+/// Per-document drawing preferences, restored when that document is reopened.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DocumentPrefs {
+    /// Path of the document (the key).
+    pub path: PathBuf,
+    /// Active tool ("pen", "fineliner", "highlighter", "eraser", "lasso", "shape").
+    pub tool: String,
+    /// Stroke size preset ("small", "medium", "large").
+    pub size: String,
+    /// Pen colour as `#rrggbb`.
+    pub pen_color: String,
+    /// Highlighter colour as `#rrggbb`.
+    pub highlighter_color: String,
+    /// Stabiliser strength in percent (0..=90).
+    pub stabilizer: u8,
+    /// Eraser mode ("whole" or "split").
+    pub eraser_mode: String,
+    /// Shape kind ("rectangle", "ellipse", "line", "arrow").
+    pub shape_kind: String,
+}
+
 /// The workspace state restored on the next launch.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkspacePrefs {
@@ -59,6 +80,16 @@ pub struct WorkspacePrefs {
     pub sidebar_open: bool,
     /// Where the floating toolbar is shown.
     pub toolbar_position: ToolbarPosition,
+    /// Whether the free colour picker is shown in the toolbar (togglable in
+    /// Settings → Toolbar). Off by default: only the palette swatches show.
+    pub color_picker: bool,
+    /// Whether the page overview overlay (thumbnails grid) is open.
+    pub page_overlay: bool,
+    /// Whether fit-width fits each page to the viewport on its own (mixed page
+    /// sizes) instead of the widest page's zoom for all.
+    pub fit_width_per_page: bool,
+    /// Per-document drawing settings, keyed by the document path.
+    pub documents: Vec<DocumentPrefs>,
 }
 
 /// Serializes `prefs` into its line-based text format.
@@ -73,8 +104,27 @@ pub fn encode(prefs: &WorkspacePrefs) -> String {
     out.push_str(&format!("split {}\n", u8::from(prefs.split)));
     out.push_str(&format!("sidebar {}\n", u8::from(prefs.sidebar_open)));
     out.push_str(&format!("toolbar {}\n", prefs.toolbar_position.as_str()));
+    out.push_str(&format!("color_picker {}\n", u8::from(prefs.color_picker)));
+    out.push_str(&format!("page_overlay {}\n", u8::from(prefs.page_overlay)));
+    out.push_str(&format!(
+        "fit_width_per_page {}\n",
+        u8::from(prefs.fit_width_per_page)
+    ));
     for path in &prefs.tabs {
         out.push_str(&format!("tab {}\n", path.display()));
+    }
+    for doc in &prefs.documents {
+        out.push_str(&format!(
+            "doc {}|{}|{}|{}|{}|{}|{}|{}\n",
+            doc.path.display(),
+            doc.tool,
+            doc.size,
+            doc.pen_color,
+            doc.highlighter_color,
+            doc.stabilizer,
+            doc.eraser_mode,
+            doc.shape_kind
+        ));
     }
     out
 }
@@ -97,6 +147,26 @@ pub fn decode(text: &str) -> Option<WorkspacePrefs> {
         } else if let Some(rest) = line.strip_prefix("toolbar ") {
             if let Some(position) = ToolbarPosition::parse(rest.trim()) {
                 prefs.toolbar_position = position;
+            }
+        } else if let Some(rest) = line.strip_prefix("color_picker ") {
+            prefs.color_picker = rest.trim() == "1";
+        } else if let Some(rest) = line.strip_prefix("page_overlay ") {
+            prefs.page_overlay = rest.trim() == "1";
+        } else if let Some(rest) = line.strip_prefix("fit_width_per_page ") {
+            prefs.fit_width_per_page = rest.trim() == "1";
+        } else if let Some(rest) = line.strip_prefix("doc ") {
+            let fields: Vec<&str> = rest.split('|').collect();
+            if fields.len() == 8 && !fields[0].is_empty() {
+                prefs.documents.push(DocumentPrefs {
+                    path: PathBuf::from(fields[0]),
+                    tool: fields[1].to_string(),
+                    size: fields[2].to_string(),
+                    pen_color: fields[3].to_string(),
+                    highlighter_color: fields[4].to_string(),
+                    stabilizer: fields[5].parse().unwrap_or(50),
+                    eraser_mode: fields[6].to_string(),
+                    shape_kind: fields[7].to_string(),
+                });
             }
         } else if let Some(rest) = line.strip_prefix("tab ")
             && !rest.is_empty()
@@ -185,6 +255,19 @@ mod tests {
             split: true,
             sidebar_open: true,
             toolbar_position: ToolbarPosition::Bottom,
+            color_picker: true,
+            page_overlay: false,
+            fit_width_per_page: true,
+            documents: vec![DocumentPrefs {
+                path: PathBuf::from("/tmp/Notebook.pdf"),
+                tool: "highlighter".to_string(),
+                size: "large".to_string(),
+                pen_color: "#112233".to_string(),
+                highlighter_color: "#ffe84d".to_string(),
+                stabilizer: 35,
+                eraser_mode: "split".to_string(),
+                shape_kind: "arrow".to_string(),
+            }],
         };
 
         let decoded = decode(&encode(&prefs)).unwrap();
@@ -227,6 +310,7 @@ mod tests {
             split: false,
             sidebar_open: true,
             toolbar_position: ToolbarPosition::Top,
+            ..WorkspacePrefs::default()
         };
 
         save_to(&path, &prefs);
@@ -248,6 +332,7 @@ mod toolbar_position_tests {
             split: false,
             sidebar_open: true,
             toolbar_position: ToolbarPosition::Bottom,
+            ..WorkspacePrefs::default()
         };
         let decoded = decode(&encode(&prefs)).unwrap();
         assert_eq!(decoded.toolbar_position, ToolbarPosition::Bottom);
