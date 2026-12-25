@@ -52,14 +52,60 @@ pub const A4_HEIGHT_PT: f32 = 841.89;
 pub const GRID_STEP_PT: f32 = 14.173_228;
 /// Stroke width of the grid lines in PDF points.
 pub const GRID_LINE_WIDTH_PT: f32 = 0.4;
+/// Distance between the lines of a ruled page in PDF points (8 mm).
+pub const RULED_STEP_PT: f32 = 22.677_167;
+/// Distance between the dots of a dotted page in PDF points (5 mm).
+pub const DOT_STEP_PT: f32 = 14.173_228;
+/// Radius of a dot on a dotted page in PDF points (0.45 pt ≈ 0.16 mm).
+pub const DOT_RADIUS_PT: f32 = 0.45;
+/// Distance between the grid lines of an isometric page in PDF points
+/// (vertical spacing of the ±30° lines: 5 mm).
+pub const ISOMETRIC_STEP_PT: f32 = 14.173_228;
+/// Distance between the grid lines of a hexagonal page in PDF points (7 mm).
+pub const HEX_STEP_PT: f32 = 19.842_52;
 
-/// Template of a page inserted via [`AnnotatedPdf::insert_page_after`].
+/// Template of a page inserted via [`AnnotatedPdf::insert_page_after`] or of
+/// the pages of a new notebook ([`new_notebook`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageTemplate {
     /// Empty white page.
     Blank,
     /// White page with a light 5 mm square grid ("karriert").
     Grid,
+    /// Ruled page: light 8 mm horizontal lines ("liniert").
+    Ruled,
+    /// Dot grid: small grey dots on a 5 mm lattice ("Punktkariert").
+    Dotted,
+    /// Isometric grid: light lines at ±30° to the horizontal on a 5 mm step
+    /// ("isometrisch").
+    Isometric,
+    /// Hexagonal grid: light honeycomb (pointy-top hexagons) on a 7 mm step
+    /// ("hexagonal").
+    Hexagonal,
+}
+
+impl PageTemplate {
+    /// Every template, in the order they are offered to the user.
+    pub const ALL: [Self; 6] = [
+        Self::Blank,
+        Self::Grid,
+        Self::Ruled,
+        Self::Dotted,
+        Self::Isometric,
+        Self::Hexagonal,
+    ];
+
+    /// Short human-readable name of the template (English UI label).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Blank => "Blank",
+            Self::Grid => "Grid",
+            Self::Ruled => "Ruled",
+            Self::Dotted => "Dotted",
+            Self::Isometric => "Isometric",
+            Self::Hexagonal => "Hexagonal",
+        }
+    }
 }
 
 /// One ink annotation read from (or written to) a PDF page.
@@ -498,6 +544,12 @@ impl AnnotatedPdf {
         if let Some(xref_start) = find_startxref(&out) {
             next_state.xref_start = xref_start;
         }
+        // The skeleton is the previous revision of the next incremental
+        // update. Carry forward everything `Document::new_from_prev` reads
+        // from it (trailer, xref type, ids, counts) and the new `xref_start`
+        // computed above; otherwise the next `/Prev` chain would point at the
+        // wrong xref section.
+        next_state.xref_section_count = incremental.new_document.xref_section_count;
         self.save_state = Some(next_state);
         self.original = out.clone();
         Ok(out)
@@ -521,11 +573,6 @@ impl AnnotatedPdf {
         let media_box = page_media_box(&self.doc, reference_id);
 
         let before_max = self.doc.max_id;
-        let content = match template {
-            PageTemplate::Blank => Vec::new(),
-            PageTemplate::Grid => grid_content(media_box),
-        };
-        let content_id = self.doc.add_object(Stream::new(Dictionary::new(), content));
 
         // The new page becomes a sibling of the reference page: it is inserted
         // right after it in the reference page's own /Pages node. Inserting at
@@ -539,13 +586,7 @@ impl AnnotatedPdf {
             .and_then(|parent| parent.as_reference().ok())
             .unwrap_or(self.root_pages_id()?);
 
-        let new_page_id = self.doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => Object::Reference(parent_id),
-            "MediaBox" => Object::Array(real_array(&media_box)),
-            "Resources" => Dictionary::new(),
-            "Contents" => Object::Reference(content_id),
-        });
+        let new_page_id = build_template_page(&mut self.doc, parent_id, media_box, template);
 
         let (mut kids, old_count) = self.node_entry(parent_id)?;
         let insert_at = kids
@@ -1785,23 +1826,12 @@ pub fn new_notebook_with_size(
         ));
     }
     let media_box = [0.0, 0.0, size.width_pt(), size.height_pt()];
-    let content = match template {
-        PageTemplate::Blank => Vec::new(),
-        PageTemplate::Grid => grid_content(media_box),
-    };
 
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
     let mut kids = Vec::with_capacity(pages);
     for _ in 0..pages {
-        let content_id = doc.add_object(Stream::new(Dictionary::new(), content.clone()));
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => Object::Reference(pages_id),
-            "MediaBox" => Object::Array(real_array(&media_box)),
-            "Resources" => Dictionary::new(),
-            "Contents" => Object::Reference(content_id),
-        });
+        let page_id = build_template_page(&mut doc, pages_id, media_box, template);
         kids.push(Object::Reference(page_id));
     }
     doc.objects.insert(
@@ -1869,11 +1899,94 @@ fn insertion_index(doc: &Document, kids: &[Object], after: usize) -> usize {
 
 /// Builds the content stream of a squared grid page (light 5 mm grid covering
 /// the whole media box).
+/// Content stream of the given page template: the page content a new page is
+/// created with (empty for [`PageTemplate::Blank`]), plus an optional tiling
+/// pattern cell the content paints via `/Pattern cs /P0 scn`.
+struct TemplateContent {
+    /// The page content stream bytes.
+    content: Vec<u8>,
+    /// Optional tiling pattern: the cell content stream and its BBox
+    /// (`[0, 0, cell_w, cell_h]`). The page resources get `/Pattern /P0`.
+    pattern: Option<(Vec<u8>, [f32; 4])>,
+}
+
+fn template_content(template: PageTemplate, media_box: [f32; 4]) -> TemplateContent {
+    let plain = |content: Vec<u8>| TemplateContent {
+        content,
+        pattern: None,
+    };
+    match template {
+        PageTemplate::Blank => plain(Vec::new()),
+        PageTemplate::Grid => plain(grid_content(media_box)),
+        PageTemplate::Ruled => plain(ruled_content(media_box)),
+        PageTemplate::Dotted => plain(dotted_content(media_box)),
+        PageTemplate::Isometric => plain(isometric_content(media_box)),
+        PageTemplate::Hexagonal => {
+            let (content, cell) = hexagonal_content(media_box);
+            let step = HEX_STEP_PT;
+            let height = step * 3.0;
+            TemplateContent {
+                content,
+                pattern: Some((cell, [0.0, 0.0, step, height])),
+            }
+        }
+    }
+}
+
+/// Builds a page dictionary for `template` inside `doc`: the content stream
+/// plus (for the hexagonal template) the tiling pattern cell registered in
+/// the page resources as `/Pattern /P0`. Returns the page object id.
+fn build_template_page(
+    doc: &mut Document,
+    parent: ObjectId,
+    media_box: [f32; 4],
+    template: PageTemplate,
+) -> ObjectId {
+    let built = template_content(template, media_box);
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), built.content));
+    let mut resources = Dictionary::new();
+    if let Some((cell, bbox)) = built.pattern {
+        // Tiling pattern: a small cell painted repeatedly inside the clip of
+        // the filled rectangle the page content draws (`/Pattern cs /P0 scn`).
+        let cell_w = bbox[2] - bbox[0];
+        let cell_h = bbox[3] - bbox[1];
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => real_array(&bbox),
+                "XStep" => cell_w,
+                "YStep" => cell_h,
+                "Resources" => Dictionary::new(),
+            },
+            cell,
+        ));
+        resources.set(
+            "Pattern",
+            Object::Dictionary(dictionary! { "P0" => Object::Reference(pattern_id) }),
+        );
+    }
+    doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => Object::Reference(parent),
+        "MediaBox" => Object::Array(real_array(&media_box)),
+        "Resources" => Object::Dictionary(resources),
+        "Contents" => Object::Reference(content_id),
+    })
+}
+
+/// Light grid/page-line colour shared by all templates (light grey-blue so
+/// it stays subtle on white paper and reads in both themes).
+const TEMPLATE_LINE_RGB: &str = "0.86 0.87 0.90 RG";
+const TEMPLATE_FILL_RGB: &str = "0.80 0.82 0.87 rg";
+
 fn grid_content(media_box: [f32; 4]) -> Vec<u8> {
     let [x0, y0, x1, y1] = media_box;
     let mut out = String::new();
     let _ = writeln!(out, "q");
-    let _ = writeln!(out, "0.86 0.87 0.90 RG");
+    let _ = writeln!(out, "{TEMPLATE_LINE_RGB}");
     let _ = writeln!(out, "{GRID_LINE_WIDTH_PT} w");
     let mut x = x0 + GRID_STEP_PT;
     while x < x1 - 0.01 {
@@ -1887,6 +2000,177 @@ fn grid_content(media_box: [f32; 4]) -> Vec<u8> {
     }
     let _ = writeln!(out, "Q");
     out.into_bytes()
+}
+
+/// Ruled ("liniert") page: horizontal lines every [`RULED_STEP_PT`] (8 mm),
+/// starting a bit below the top edge like a school exercise book.
+fn ruled_content(media_box: [f32; 4]) -> Vec<u8> {
+    let [x0, y0, x1, y1] = media_box;
+    let mut out = String::new();
+    let _ = writeln!(out, "q");
+    let _ = writeln!(out, "{TEMPLATE_LINE_RGB}");
+    let _ = writeln!(out, "{GRID_LINE_WIDTH_PT} w");
+    let mut y = y0 + RULED_STEP_PT;
+    while y < y1 - 0.01 {
+        let _ = writeln!(out, "{x0:.2} {y:.2} m {x1:.2} {y:.2} l S");
+        y += RULED_STEP_PT;
+    }
+    let _ = writeln!(out, "Q");
+    out.into_bytes()
+}
+
+/// Dotted page: small filled dots on a 5 mm square lattice.
+fn dotted_content(media_box: [f32; 4]) -> Vec<u8> {
+    let [x0, y0, x1, y1] = media_box;
+    let mut out = String::new();
+    let _ = writeln!(out, "q");
+    let _ = writeln!(out, "{TEMPLATE_FILL_RGB}");
+    // Dots are drawn as one path per *row band*: a row of dots is a sequence
+    // of `m ... l l l f` diamonds; at 0.45 pt radius a diamond is
+    // indistinguishable from a circle and the stream stays small.
+    let radius = DOT_RADIUS_PT;
+    let mut y = y0 + DOT_STEP_PT;
+    while y < y1 - 0.01 {
+        let mut x = x0 + DOT_STEP_PT;
+        while x < x1 - 0.01 {
+            let _ = writeln!(
+                out,
+                "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l f",
+                x + radius,
+                y,
+                x,
+                y + radius,
+                x - radius,
+                y,
+                x,
+                y - radius,
+            );
+            x += DOT_STEP_PT;
+        }
+        y += DOT_STEP_PT;
+    }
+    let _ = writeln!(out, "Q");
+    out.into_bytes()
+}
+
+/// Isometric page: two families of evenly spaced lines at +30° and −30° to
+/// the horizontal (and, optionally, vertical lines), forming the classic
+/// isometric paper grid.
+fn isometric_content(media_box: [f32; 4]) -> Vec<u8> {
+    let [x0, y0, x1, y1] = media_box;
+    let mut out = String::new();
+    let _ = writeln!(out, "q");
+    let _ = writeln!(out, "{TEMPLATE_LINE_RGB}");
+    let _ = writeln!(out, "{GRID_LINE_WIDTH_PT} w");
+    // Lines at ±30°: a family of parallel lines `y = tan(30°)·x + c` clipped
+    // to the page box. The step is measured along the vertical axis so the
+    // perpendicular distance between lines is `step·cos(30°)` ≈ 6 mm for the
+    // 5 mm step (an isometric lattice).
+    let slope = (std::f32::consts::PI / 6.0).tan(); // tan 30° ≈ 0.5774
+    let mut c = y0 - (x1 - x0) * slope;
+    let c_max = y1 + (x1 - x0) * slope;
+    while c <= c_max + 0.01 {
+        // y = slope*x + c  ->  at x0 and x1
+        let (ax, ay) = (x0, slope * x0 + c);
+        let (bx, by) = (x1, slope * x1 + c);
+        // Clip a segment to the page box (Liang–Barsky).
+        if let Some((p0, p1)) = clip_segment((ax, ay), (bx, by), [x0, y0, x1, y1]) {
+            let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l S", p0.0, p0.1, p1.0, p1.1);
+        }
+        c += ISOMETRIC_STEP_PT;
+    }
+    // The mirrored family: y = -slope·x + c
+    let mut c = y0 + slope * x0;
+    let c_max = y1 + slope * x1;
+    while c <= c_max + 0.01 {
+        let (ax, ay) = (x0, -slope * x0 + c);
+        let (bx, by) = (x1, -slope * x1 + c);
+        if let Some((p0, p1)) = clip_segment((ax, ay), (bx, by), [x0, y0, x1, y1]) {
+            let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l S", p0.0, p0.1, p1.0, p1.1);
+        }
+        c += ISOMETRIC_STEP_PT;
+    }
+    let _ = writeln!(out, "Q");
+    out.into_bytes()
+}
+
+/// Hexagonal page: a pointy-top honeycomb, built from a small tiling
+/// *pattern* (a tiling-pattern cell holding two staggered hexagon outlines)
+/// so the page content stream is just one filled rectangle — the file does
+/// not grow with the page size.
+///
+/// The function returns `(page content, pattern cell content)`.
+fn hexagonal_content(media_box: [f32; 4]) -> (Vec<u8>, Vec<u8>) {
+    let [x0, y0, x1, y1] = media_box;
+    let size = HEX_STEP_PT;
+    let half_width = size * 0.5;
+    // The pattern cell is `size` × `3·size` with the hexagon centres
+    // (half_width, 0.5·size) and (size, 2·size); `build_template_page` sets
+    // the cell's XStep/YStep from the returned bbox.
+    let mut cell = String::new();
+    let _ = writeln!(cell, "{TEMPLATE_LINE_RGB}");
+    let _ = writeln!(cell, "{GRID_LINE_WIDTH_PT} w");
+    let hex = |cx: f32, cy: f32, out: &mut String| {
+        let v = [
+            (cx, cy - size),
+            (cx + half_width, cy - size * 0.5),
+            (cx + half_width, cy + size * 0.5),
+            (cx, cy + size),
+            (cx - half_width, cy + size * 0.5),
+            (cx - half_width, cy - size * 0.5),
+        ];
+        let _ = write!(out, "{:.2} {:.2} m", v[0].0, v[0].1);
+        for point in &v[1..] {
+            let _ = write!(out, " {:.2} {:.2} l", point.0, point.1);
+        }
+        let _ = writeln!(out, " S");
+    };
+    hex(half_width, size * 0.5, &mut cell);
+    hex(size, size * 2.0, &mut cell);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "q");
+    let _ = writeln!(out, "/Pattern cs /P0 scn");
+    let _ = writeln!(out, "{x0:.2} {y0:.2} {:.2} {:.2} re f", x1 - x0, y1 - y0);
+    let _ = writeln!(out, "Q");
+    (out.into_bytes(), cell.into_bytes())
+}
+
+/// Clips the segment `a → b` to the axis-aligned box `[bx0, by0, bx1, by1]`
+/// (Liang–Barsky). Returns the clipped endpoints, or `None` when the segment
+/// does not intersect the box.
+fn clip_segment(a: (f32, f32), b: (f32, f32), box_: [f32; 4]) -> Option<((f32, f32), (f32, f32))> {
+    let [bx0, by0, bx1, by1] = box_;
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let checks = [
+        (-dx, a.0 - bx0),
+        (dx, bx1 - a.0),
+        (-dy, a.1 - by0),
+        (dy, by1 - a.1),
+    ];
+    for (p, q) in checks {
+        if p.abs() <= f32::EPSILON {
+            if q < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            t0 = t0.max(r);
+        } else {
+            t1 = t1.min(r);
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((
+        (a.0 + dx * t0, a.1 + dy * t0),
+        (a.0 + dx * t1, a.1 + dy * t1),
+    ))
 }
 
 // --- page export plumbing ---------------------------------------------------

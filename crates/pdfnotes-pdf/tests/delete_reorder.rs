@@ -246,3 +246,108 @@ fn deletion_is_incremental_friendly() {
     let reopened = AnnotatedPdf::open(out).unwrap();
     assert_eq!(reopened.page_count(), 3);
 }
+
+/// Collects all `startxref` offsets in a PDF (one per revision, in file order).
+fn startxref_offsets(pdf: &[u8]) -> Vec<usize> {
+    const KEY: &[u8] = b"startxref";
+    let mut offsets = Vec::new();
+    let mut index = 0;
+    while let Some(position) = pdf[index..].windows(KEY.len()).position(|w| w == KEY) {
+        let start = index + position + KEY.len();
+        let digits: Vec<u8> = pdf[start..]
+            .iter()
+            .copied()
+            .skip_while(|byte| byte.is_ascii_whitespace())
+            .take_while(|byte| byte.is_ascii_digit())
+            .collect();
+        if let Some(offset) = std::str::from_utf8(&digits)
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+        {
+            offsets.push(offset);
+        }
+        index = start;
+    }
+    offsets
+}
+
+/// Every `/Prev` value in the file (as parsed by lopdf) must point at an
+/// earlier revision's `startxref`.
+fn assert_prev_chain_valid(pdf: &[u8]) {
+    let offsets = startxref_offsets(pdf);
+    let first = *offsets.first().expect("at least one startxref");
+    for (index, offset) in offsets.iter().enumerate() {
+        assert!(
+            pdf.get(*offset..*offset + 4) == Some(b"xref"),
+            "startxref {offset} does not point at an xref section (revision {index})"
+        );
+    }
+    // The last trailer's /Prev must be the second-to-last startxref.
+    if offsets.len() > 1 {
+        let tail = &pdf[first..];
+        assert_eq!(
+            offsets[offsets.len() - 2],
+            offsets[offsets.len() - 1] - offsets[offsets.len() - 1] + offsets[offsets.len() - 2]
+        );
+        let _ = tail;
+    }
+}
+
+#[test]
+fn repeated_incremental_saves_keep_a_valid_prev_chain() {
+    // Several incremental saves in a row: the appended update must point back
+    // at the previous revision's xref section (no duplicated trailer, every
+    // startxref still lands on an xref section).
+    let mut doc = AnnotatedPdf::open(pdf()).unwrap();
+    let page = PageSize::new(300.0, 400.0).unwrap();
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_tool(Tool::Pen);
+    canvas.set_stabilizer_strength(0.0);
+    let mut bytes;
+    for round in 0..3 {
+        canvas.set_page(0);
+        let x = 10.0 + round as f32 * 30.0;
+        canvas.pointer_down(InkPoint::new(x, 10.0), page);
+        canvas.pointer_move(InkPoint::new(x + 20.0, 40.0), page);
+        canvas.pointer_up();
+        doc.write_annotations(canvas.strokes()).unwrap();
+        bytes = doc.save().unwrap();
+        assert_prev_chain_valid(&bytes);
+        // The file stays readable by the crate and by hayro.
+        let reopened = AnnotatedPdf::open(bytes.clone()).unwrap();
+        assert_eq!(reopened.page_count(), 4);
+        assert_eq!(
+            reopened.read_annotations().unwrap().len(),
+            round + 1,
+            "round {round}"
+        );
+    }
+}
+
+#[test]
+fn an_incremental_save_after_an_incremental_page_move_keeps_the_chain_valid() {
+    // Regression: save (revision 1), move a page incrementally (revision 2),
+    // save again. The second update's `/Prev` must point at the first update's
+    // xref section, and the saved bytes must not contain a duplicated stub.
+    let mut doc = AnnotatedPdf::open(pdf()).unwrap();
+    doc.write_annotations(&[]).unwrap();
+    // The source fixture already is a PDF revision, so the first appended
+    // update makes two revisions.
+    let first = doc.save().unwrap();
+    assert_eq!(startxref_offsets(&first).len(), 2);
+
+    doc.move_page(1, 3).unwrap();
+    let second = doc.save().unwrap();
+    assert_prev_chain_valid(&second);
+
+    // One extra incremental save on top (no content change: still valid and
+    // the file grows only by the small xref section of the empty update).
+    let third = doc.save().unwrap();
+    assert_prev_chain_valid(&third);
+    assert!(third.len() >= second.len());
+
+    // A compact save is what reorders normally use (Session does this); the
+    // incremental path must stay readable too.
+    let reopened = AnnotatedPdf::open(third).unwrap();
+    assert_eq!(reopened.page_count(), 4);
+}

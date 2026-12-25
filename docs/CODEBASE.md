@@ -181,7 +181,20 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   after the move) rebuilds the page tree as one flat `/Pages` node in the new order — page
   objects, content streams and annotations are kept (no copying). Session-level `delete_page` /
   `move_page` write a compact revision so the document stays one clean revision.
-- Page insertion: `PageTemplate { Blank, Grid }`, `GRID_STEP_PT = 14.173228` (5 mm),
+- Page templates: `PageTemplate { Blank, Grid, Ruled, Dotted, Isometric, Hexagonal }` with
+  `PageTemplate::ALL` and `label()` (UI names). `Blank` = no content; `Grid` = 5 mm square grid
+  (`GRID_STEP_PT = 14.173228`, `GRID_LINE_WIDTH_PT = 0.4`, light grey-blue 0.86/0.87/0.90);
+  `Ruled` = horizontal lines every `RULED_STEP_PT = 22.677167` (8 mm); `Dotted` = filled dots of
+  `DOT_RADIUS_PT = 0.45` on a `DOT_STEP_PT = 14.173228` (5 mm) lattice; `Isometric` = two line
+  families at ±30° on `ISOMETRIC_STEP_PT = 14.173228` (clipped to the page, Liang–Barsky);
+  `Hexagonal` = pointy-top honeycomb with circumradius `HEX_STEP_PT = 19.84252` (7 mm), rows
+  staggered by half a cell. All templates share the light line/fill colours and only add PDF
+  path operators (`m`/`l`/`c`/`f`/`S`) to the page content stream (no fonts);
+  the hexagonal template uses a tiling pattern (`/Pattern /P0`, cell `size` × `3·size`
+  with two staggered hexagon outlines; the page content is one `re f` inside `/Pattern cs /P0 scn`) so
+  the page stream stays tiny. `build_template_page` creates the page dict (content stream + optional
+  pattern resource) for both `new_notebook_with_size` and `insert_page_after`.
+- Page insertion: `PageTemplate`, `GRID_STEP_PT = 14.173228` (5 mm),
   `GRID_LINE_WIDTH_PT = 0.4`. `insert_page_after(after, template) -> Result<usize>`:
   new page with the reference page's `/MediaBox`, inserted as a **sibling of the reference page in
   its own `/Pages` node**, directly behind it in that node's `/Kids` (works for nested page trees;
@@ -378,7 +391,8 @@ one undo step per erase gesture).
   end, one tab chip per open document (`×` closes / Cmd/Ctrl+W), **split-screen** toggle pinned to the
   right end.
 - Popovers (`Popover { None, Settings, AddPage, NewNotebook, Shape, Export }`, `theme::popup_frame`):
-  **AddPage** = Blank/Grid page (`Session::insert_page_after`); **NewNotebook** = Blank/Grid notebook
+  **AddPage** = one entry per `PageTemplate` (Blank, Grid, Ruled, Dotted, Isometric, Hexagonal)
+  → `Session::insert_page_after`; **NewNotebook** = one entry per template → `Session::create_notebook_at`
   → save dialog → `Session::create_notebook_at`; **Shape** = shape picker; **Export** = page range
   text + PDF/PNG + Export…. Popovers close on canvas press, Escape or toggling the button. The file
   name lives in the window title (focused tab).

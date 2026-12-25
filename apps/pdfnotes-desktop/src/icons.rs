@@ -65,6 +65,14 @@ pub enum Icon {
     PageBlank,
     /// Squared page (grid page template).
     PageGrid,
+    /// Ruled page (ruled page template).
+    PageRuled,
+    /// Dotted page (dotted page template).
+    PageDotted,
+    /// Isometric page (isometric page template).
+    PageIsometric,
+    /// Hexagonal page (hexagonal page template).
+    PageHexagonal,
     /// Filled dot in one of the three stroke sizes.
     SizeDot(StrokeSize),
 }
@@ -446,7 +454,12 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 painter.line_segment([inner, outer], Stroke::new(1.5, color));
             }
         }
-        Icon::PageBlank | Icon::PageGrid => {
+        Icon::PageBlank
+        | Icon::PageGrid
+        | Icon::PageRuled
+        | Icon::PageDotted
+        | Icon::PageIsometric
+        | Icon::PageHexagonal => {
             let page = Rect::from_min_max(norm(rect, 0.22, 0.12), norm(rect, 0.78, 0.88));
             painter.rect_stroke(
                 page,
@@ -454,20 +467,77 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            if matches!(icon, Icon::PageGrid) {
-                let grid = Stroke::new(1.0, color);
-                for fraction in [0.38, 0.62] {
-                    painter.line_segment(
-                        [norm(rect, fraction, 0.12), norm(rect, fraction, 0.88)],
-                        grid,
-                    );
+            let lines = Stroke::new(1.0, color);
+            match icon {
+                Icon::PageGrid => {
+                    for fraction in [0.38, 0.62] {
+                        painter.line_segment(
+                            [norm(rect, fraction, 0.12), norm(rect, fraction, 0.88)],
+                            lines,
+                        );
+                    }
+                    for fraction in [0.37, 0.63] {
+                        painter.line_segment(
+                            [norm(rect, 0.22, fraction), norm(rect, 0.78, fraction)],
+                            lines,
+                        );
+                    }
                 }
-                for fraction in [0.37, 0.63] {
-                    painter.line_segment(
-                        [norm(rect, 0.22, fraction), norm(rect, 0.78, fraction)],
-                        grid,
-                    );
+                Icon::PageRuled => {
+                    for fraction in [0.32, 0.50, 0.68] {
+                        painter.line_segment(
+                            [norm(rect, 0.22, fraction), norm(rect, 0.78, fraction)],
+                            lines,
+                        );
+                    }
                 }
+                Icon::PageDotted => {
+                    for y in [0.32, 0.50, 0.68] {
+                        for x in [0.38, 0.62] {
+                            painter.circle_filled(norm(rect, x, y), 1.5, color);
+                        }
+                    }
+                }
+                Icon::PageIsometric => {
+                    for offset in [0.0, 0.30, 0.60] {
+                        painter.line_segment(
+                            [
+                                norm(rect, 0.22 + offset * 0.4, 0.88 - offset),
+                                norm(rect, 0.60 + offset * 0.4, 0.88 - offset - 0.30),
+                            ],
+                            lines,
+                        );
+                    }
+                    for offset in [0.0, 0.30, 0.60] {
+                        painter.line_segment(
+                            [
+                                norm(rect, 0.22 + offset * 0.4, 0.30 + offset),
+                                norm(rect, 0.60 + offset * 0.4, 0.60 + offset),
+                            ],
+                            lines,
+                        );
+                    }
+                }
+                Icon::PageHexagonal => {
+                    for (cx, cy) in [(0.50, 0.36), (0.50, 0.64), (0.34, 0.50), (0.66, 0.50)] {
+                        let vertices: Vec<Pos2> = (0..6)
+                            .map(|index| {
+                                let angle = std::f32::consts::TAU * index as f32 / 6.0
+                                    - std::f32::consts::FRAC_PI_2;
+                                pos2(
+                                    rect.min.x
+                                        + rect.width() * cx
+                                        + rect.width() * 0.10 * angle.cos(),
+                                    rect.min.y
+                                        + rect.height() * cy
+                                        + rect.height() * 0.085 * angle.sin(),
+                                )
+                            })
+                            .collect();
+                        painter.add(Shape::closed_line(vertices, lines));
+                    }
+                }
+                _ => {}
             }
         }
         Icon::SizeDot(size) => {

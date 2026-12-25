@@ -1646,7 +1646,7 @@ impl PreviewApp {
         });
     }
 
-    /// Content of the add-page popover: blank or squared grid page.
+    /// Content of the add-page popover: one entry per page template.
     fn add_page_popover(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let has_document = self.focused_tab().is_some();
         ui.label(
@@ -1655,13 +1655,12 @@ impl PreviewApp {
                 .color(theme::c(ctx).text_weak),
         );
         ui.add_space(4.0);
-        if icons::menu_item(ui, Icon::PageBlank, "Blank page", has_document) {
-            self.popover = Popover::None;
-            self.insert_page(PageTemplate::Blank, ctx);
-        }
-        if icons::menu_item(ui, Icon::PageGrid, "Grid page", has_document) {
-            self.popover = Popover::None;
-            self.insert_page(PageTemplate::Grid, ctx);
+        for template in PageTemplate::ALL {
+            let label = format!("{} page", template.label());
+            if icons::menu_item(ui, template_icon(template), &label, has_document) {
+                self.popover = Popover::None;
+                self.insert_page(template, ctx);
+            }
         }
     }
 
@@ -1807,13 +1806,12 @@ impl PreviewApp {
                 .color(theme::c(ctx).text_weak),
         );
         ui.add_space(4.0);
-        if icons::menu_item(ui, Icon::PageBlank, "Blank notebook", true) {
-            self.popover = Popover::None;
-            self.create_notebook(PageTemplate::Blank, ctx);
-        }
-        if icons::menu_item(ui, Icon::PageGrid, "Grid notebook", true) {
-            self.popover = Popover::None;
-            self.create_notebook(PageTemplate::Grid, ctx);
+        for template in PageTemplate::ALL {
+            let label = format!("{} notebook", template.label());
+            if icons::menu_item(ui, template_icon(template), &label, true) {
+                self.popover = Popover::None;
+                self.create_notebook(template, ctx);
+            }
         }
     }
 
@@ -3933,6 +3931,17 @@ fn region_covers(outer: PageRegion, inner: PageRegion) -> bool {
 
 /// Parses an export page range ("1-3, 5, 8-9") into 1-based page numbers,
 /// validated against `page_count`.
+fn template_icon(template: PageTemplate) -> Icon {
+    match template {
+        PageTemplate::Blank => Icon::PageBlank,
+        PageTemplate::Grid => Icon::PageGrid,
+        PageTemplate::Ruled => Icon::PageRuled,
+        PageTemplate::Dotted => Icon::PageDotted,
+        PageTemplate::Isometric => Icon::PageIsometric,
+        PageTemplate::Hexagonal => Icon::PageHexagonal,
+    }
+}
+
 fn parse_export_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> {
     let mut pages = Vec::new();
     for part in text.split([',', ';', ' ']) {

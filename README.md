@@ -43,8 +43,8 @@ eraser, lasso, three sizes, colour swatches, undo/redo/delete, add page, setting
 indicator). Settings (stabiliser strength, split eraser) and "add page" (blank or 5 mm grid)
 live in small popovers under the toolbar; zooming works with pinch/Ctrl+scroll at the cursor.
 Every document opens in a **tab** (tab strip under the toolbar), and the **split-screen**
-toggle shows two documents side by side. The notebook button creates a new blank or
-squared A4 PDF via a save dialog — no existing PDF needed. Strokes are rendered with a
+toggle shows two documents side by side. The notebook button creates a new A4 PDF in one of the page templates
+(Blank, Grid, Ruled, Dotted, Isometric, Hexagonal) via a save dialog — no existing PDF needed. Strokes are rendered with a
 GoodNotes-style ink engine: Catmull-Rom smoothed centerlines, near-constant ballpoint width
 with gentle touch-down/lift-off taper, real stylus pressure when available, constant-width
 highlighter, round caps. Committed ink is rasterized into a per-page texture (vello_cpu)

@@ -17,7 +17,7 @@ Repo: `pdfnotes` (git, branch `main`, remote
 `https://github.com/steadily233/pdfNotes.git`, **private repo**). Latest commit: `54dc6a7`
 (Windows workflow fix). 62 commits.
 
-State: **429 tests green**, `cargo clippy --workspace --all-targets` warning-free, `cargo fmt --all`
+State: **438 tests green**, `cargo clippy --workspace --all-targets` warning-free, `cargo fmt --all`
 clean. Headless build works on macOS; Windows x64 cross-build works via `cargo-xwin` (see §5).
 
 ## 2. What exists (features)
@@ -32,8 +32,11 @@ clean. Headless build works on macOS; Windows x64 cross-build works via `cargo-x
   scroll). Focused pane = the one that receives toolbar/shortcuts/ink input (click to focus).
 - **New notebook** (Settings → New notebook): blank or 5 mm grid A4 PDF created from scratch via a
   save dialog (`Session::create_notebook_at`).
-- **Insert page** (blank / grid) after the current page (Settings → Insert page, or the +page
-  toolbar button; `Session::insert_page_after`).
+- **Page templates**: Blank, Grid (5 mm), Ruled (8 mm), Dotted (5 mm lattice), Isometric (±30°
+  lines) and Hexagonal (7 mm honeycomb); every template is available for **Insert page** (Settings →
+  Insert page or the +page toolbar button; `Session::insert_page_after`) and for **New notebook**
+  (`Session::create_notebook_at`). Templates are pure page content streams (no fonts); the
+  hexagonal template uses a tiling pattern (`/Pattern /P0`) so its stream stays tiny.
 - **Insert image** (Settings → Insert image… or Cmd/Ctrl+I): PNG/JPEG file dialog → placed centred
   at 60 % page width (aspect kept), switches to the lasso tool; stored as an image annotation.
 - **Export pages** (Settings → Export pages…): page-range text (`1-3, 5`), format PDF or PNG; PDF

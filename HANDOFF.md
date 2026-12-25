@@ -15,7 +15,25 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: page management, lasso rotation, highlighter live preview, CI
+### Latest change: page templates (ruled, dotted, isometric, hexagonal)
+
+- `PageTemplate` gained `Ruled`, `Dotted`, `Isometric`, `Hexagonal` (plus `ALL` and `label()`);
+  `template_content(template, media_box)` builds the content stream (`ruled_content`,
+  `dotted_content`, `isometric_content`, `hexagonal_content`, `grid_content`); constants
+  `RULED_STEP_PT` = 22.677167 (8 mm), `DOT_STEP_PT` = 14.173228, `DOT_RADIUS_PT` = 0.45,
+  `ISOMETRIC_STEP_PT` = 14.173228, `HEX_STEP_PT` = 19.84252 (7 mm). Insert page and New notebook
+  both list all six templates. The hexagonal page is a tiling pattern (`/Pattern /P0`, cell
+  `size × 3·size`, two staggered hexagon outlines) painted with one `re f` — ~900 bytes for a page.
+- Desktop: per-template icons (`Icon::PageRuled/PageDotted/PageIsometric/PageHexagonal`), the
+  Add-page and New-notebook popovers iterate `PageTemplate::ALL`.
+- Tests (`crates/pdfnotes-pdf/tests/notebook.rs`): ruled lines render horizontally with white gaps,
+  dots are sparse, isometric lines are diagonal, the honeycomb has many edge crossings, all
+  templates work for new notebooks and inserted pages.
+- Also fixed: `AnnotatedPdf::save` now carries `xref_section_count` into the next revision skeleton
+  (`HANDOFF`), keeping repeated incremental saves' `/Prev` chain valid (regression tests in
+  `delete_reorder.rs`).
+
+### Page management, lasso rotation, highlighter live preview, CI
 
 - **Lasso rotation**: `InkCanvas::rotate_selection(angle, PageSize)` + interactive
   `begin_rotate/rotate_gesture/end_rotate/cancel_rotate` (rotation around the selection centre,
