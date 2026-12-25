@@ -15,7 +15,19 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: colour picker toggle, page overview overlay, per-page fit-width, per-document settings
+### Latest change: split-view zoom flicker fix, sidebar action icons, toolbar separator
+
+- **Split-view flicker fix**: page textures are keyed per `(pane, page)` (were `(page)`), with
+  per-pane `pending`/`failed` and a `RenderJob.pane`; retained ink layers are keyed
+  `(tab, pane, page)`. Showing the same page in two panes at very different zooms no longer makes
+  the panes fight over one shared texture scale (which made the other pane blurry and flicker).
+  Pruning (`prune_textures_to_visible_panes`, ink-layer retain) follows the per-pane keys.
+- **Sidebar action icons**: `Icon::MoveUp`, `Icon::MoveDown` (with `Icon::DeletePage`) via
+  `icons::icon_button_small` in the sidebar rows instead of text arrows.
+- **Toolbar separator** between the size dots and the colour swatches.
+- 478 tests.
+
+### Previous change: colour picker toggle, page overview overlay, per-page fit-width, per-document settings
 
 - **Colour picker (togglable)**: Settings → Toolbar "Colour picker On/Off" (persisted
   `color_picker`); when on, an `Icon::ColorPicker` button after the swatches opens `Popover::Color`

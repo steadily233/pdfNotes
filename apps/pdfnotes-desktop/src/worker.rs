@@ -18,6 +18,9 @@ pub struct RenderJob {
     /// When set, only this region of the page is rasterized at the full
     /// resolution of `key.spec` (see `PdfDocument::render_page_region`).
     pub region: Option<PageRegion>,
+    /// Pane that asked for the raster (0 or 1): a split view can show the same
+    /// page at two different zooms, so each pane gets its own texture.
+    pub pane: usize,
 }
 
 /// Result of a render request, handed back to the UI thread.

@@ -128,11 +128,15 @@ struct DocumentTab {
     path: PathBuf,
     session: Session,
     worker: RenderWorker,
-    textures: HashMap<usize, PageTexture>,
-    /// Render request currently being processed by the worker.
-    pending: Option<RenderKey>,
-    /// Key whose render failed; not retried until the zoom/page changes.
-    failed: Option<RenderKey>,
+    /// Page rasters per `(pane index, page)`: a split view may show the same
+    /// document at two different zooms, so each pane needs its own resolution
+    /// (a shared texture would make the two panes fight over the DPI and
+    /// flicker).
+    textures: HashMap<(usize, usize), PageTexture>,
+    /// Render request currently being processed by the worker, per pane.
+    pending: [Option<RenderKey>; 2],
+    /// Keys whose render failed, per pane; not retried until zoom/page change.
+    failed: [Option<RenderKey>; 2],
     /// Ink revision at which the last autosave failed; autosave is not retried
     /// for the same revision (manual save and new edits retry again).
     failed_save_revision: Option<u64>,
@@ -182,8 +186,8 @@ impl DocumentTab {
             session,
             worker,
             textures: HashMap::new(),
-            pending: None,
-            failed: None,
+            pending: [None, None],
+            failed: [None, None],
             failed_save_revision: None,
             thumbnails: vec![None; thumb_page_count],
             thumb_page_count,
@@ -254,7 +258,8 @@ impl DocumentTab {
                 }
                 continue;
             }
-            self.pending = None;
+            let pane = done.job.pane.min(1);
+            self.pending[pane] = None;
             match done.result {
                 Ok(page) => {
                     let image = page_color_image(
@@ -265,7 +270,7 @@ impl DocumentTab {
                     );
                     let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
                     self.textures.insert(
-                        done.job.key.page,
+                        (pane, done.job.key.page),
                         PageTexture {
                             key: done.job.key,
                             texture,
@@ -273,12 +278,12 @@ impl DocumentTab {
                             mode,
                         },
                     );
-                    self.failed = None;
+                    self.failed[pane] = None;
                     any_success = true;
                 }
                 Err(err) => {
                     error = Some(err.to_string());
-                    self.failed = Some(done.job.key);
+                    self.failed[pane] = Some(done.job.key);
                 }
             }
         }
@@ -328,16 +333,18 @@ impl DocumentTab {
     }
     fn request_renders(
         &mut self,
+        pane: usize,
         ctx: &egui::Context,
         zoom: f32,
         current_page: usize,
         visible: &[usize],
         allow_dpi_upgrade: bool,
     ) -> Option<String> {
-        // Textures are evicted centrally (after all panes were drawn) so that
-        // two panes showing the same document do not discard each other's
-        // pages; a page already rendered for another pane is reused as-is.
-        if self.pending.is_some() {
+        // Textures are per (pane, page): a split view may show the same
+        // document in both panes at different zooms, and each pane needs its
+        // own resolution (sharing one texture made the panes fight over the
+        // DPI — the other pane got blurry and flickered).
+        if self.pending[pane.min(1)].is_some() {
             return None;
         }
         let ppp = ctx.pixels_per_point();
@@ -353,26 +360,27 @@ impl DocumentTab {
             };
             let spec = render_spec_for_page(zoom, ppp, page_size);
             let wanted = RenderKey { page, spec };
-            let up_to_date = self.textures.get(&page).is_some_and(|cached| {
+            let up_to_date = self.textures.get(&(pane, page)).is_some_and(|cached| {
                 !needs_rerender(Some(cached.key), wanted)
                     && cached.dark == dark
                     && cached.mode == mode
             });
-            if up_to_date || self.failed == Some(wanted) {
+            if up_to_date || self.failed[pane] == Some(wanted) {
                 continue;
             }
             // While a zoom gesture is in progress keep showing the existing
             // texture scaled instead of uploading freshly rasterized pages on
             // every zoom step (pages without any texture are still rendered).
-            if !allow_dpi_upgrade && self.textures.contains_key(&page) {
+            if !allow_dpi_upgrade && self.textures.contains_key(&(pane, page)) {
                 continue;
             }
             let job = RenderJob {
                 key: wanted,
                 region: None,
+                pane,
             };
             if self.worker.submit(job) {
-                self.pending = Some(wanted);
+                self.pending[pane.min(1)] = Some(wanted);
             } else {
                 return Some("render worker is not running".to_string());
             }
@@ -454,9 +462,11 @@ pub struct PreviewApp {
     /// Last observed current page per pane (to detect page changes from
     /// scrolling/shortcuts and scroll the sidebar along).
     last_page: [usize; 2],
-    /// Retained rasterized ink layer per `(tab, page)`: committed strokes are
-    /// rasterized once and updated incrementally; each frame draws one quad.
-    ink_layers: HashMap<(u64, usize), InkLayer>,
+    /// Retained rasterized ink layer per `(tab, pane, page)`: committed
+    /// strokes are rasterized once and updated incrementally; each frame
+    /// draws one quad. Per pane because a split view can show the same page
+    /// at two different zooms, and a shared layer would flip its scale.
+    ink_layers: HashMap<(u64, usize, usize), InkLayer>,
     /// Cached GPU textures for image elements: `(tab id, image id)` -> (data
     /// pointer-ish signature, texture). Loaded once per image, drawn as a quad.
     image_textures: HashMap<(u64, StrokeId), (u64, egui::TextureHandle)>,
@@ -1446,6 +1456,9 @@ impl PreviewApp {
                     }
                 }
             });
+            // Separator between the stroke-size presets and the colour
+            // swatches (they are different groups of controls).
+            toolbar_separator(ui);
 
             let palette = palettes::for_tool(tool);
             let current_color = self.ink().map(InkCanvas::color);
@@ -2340,8 +2353,8 @@ impl PreviewApp {
             tab.worker = RenderWorker::spawn(tab.session.pdf_arc(), ctx.clone());
             tab.textures.clear();
             tab.tiles.clear();
-            tab.pending = None;
-            tab.failed = None;
+            tab.pending = [None, None];
+            tab.failed = [None, None];
             tab.tile_pending = None;
             tab.tile_failed = None;
             // Thumbnails: the page list changed, rebuild them lazily.
@@ -2492,8 +2505,8 @@ impl PreviewApp {
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.worker = RenderWorker::spawn(pdf, ctx.clone());
                     tab.textures.clear();
-                    tab.pending = None;
-                    tab.failed = None;
+                    tab.pending = [None, None];
+                    tab.failed = [None, None];
                     tab.session.ink_mut().set_page(new_index);
                 }
                 self.status = Some(("Page added".to_string(), self.now_secs));
@@ -2604,11 +2617,23 @@ impl PreviewApp {
                 );
             }
         }
-        for tab in &mut self.tabs {
-            match needed.get(&tab.id) {
-                Some(pages) => tab.textures.retain(|page, _| pages.contains(page)),
-                None => tab.textures.clear(),
+        // Page textures are keyed (pane, page): keep the pages each pane shows.
+        let mut needed_by_pane: HashMap<(usize, u64), std::collections::HashSet<usize>> =
+            HashMap::new();
+        for (pane_index, pane) in self.panes[..pane_count].iter().enumerate() {
+            if let Some(tab_id) = pane.tab {
+                needed_by_pane.insert(
+                    (pane_index, tab_id),
+                    pane.state.visible_pages().into_iter().collect(),
+                );
             }
+        }
+        for tab in &mut self.tabs {
+            tab.textures.retain(|(pane_index, page), _| {
+                needed_by_pane
+                    .get(&(*pane_index, tab.id))
+                    .is_some_and(|pages| pages.contains(page))
+            });
             tab.tiles.retain(|(pane_index, page), _| {
                 needed_tiles
                     .get(pane_index)
@@ -2740,28 +2765,28 @@ impl PreviewApp {
                                 // button line) so hover does not shift the list.
                                 ui.set_min_height(18.0);
                                 if show_actions {
-                                    if ui
-                                        .add_enabled(page > 0, egui::Button::new("↑").small())
-                                        .on_hover_text("Move this page up")
-                                        .clicked()
-                                    {
+                                    if icons::icon_button_small(
+                                        ui,
+                                        Icon::MoveUp,
+                                        page > 0,
+                                        "Move this page up",
+                                    ) {
                                         move_page = Some((page, -1));
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            page + 1 < page_count,
-                                            egui::Button::new("↓").small(),
-                                        )
-                                        .on_hover_text("Move this page down")
-                                        .clicked()
-                                    {
+                                    if icons::icon_button_small(
+                                        ui,
+                                        Icon::MoveDown,
+                                        page + 1 < page_count,
+                                        "Move this page down",
+                                    ) {
                                         move_page = Some((page, 1));
                                     }
-                                    if ui
-                                        .add_enabled(page_count > 1, egui::Button::new("✕").small())
-                                        .on_hover_text("Delete this page")
-                                        .clicked()
-                                    {
+                                    if icons::icon_button_small(
+                                        ui,
+                                        Icon::DeletePage,
+                                        page_count > 1,
+                                        "Delete this page",
+                                    ) {
                                         delete_page = Some(page);
                                     }
                                 }
@@ -2892,7 +2917,9 @@ impl PreviewApp {
         let zoom = self.panes[pane_index].state.zoom();
         let current_page = self.panes[pane_index].state.current_page();
         let request_error = match self.tab_mut(tab_id) {
-            Some(tab) => tab.request_renders(ctx, zoom, current_page, &visible, zoom_stable),
+            Some(tab) => {
+                tab.request_renders(pane_index, ctx, zoom, current_page, &visible, zoom_stable)
+            }
             None => None,
         };
         if let Some(err) = request_error {
@@ -2922,6 +2949,7 @@ impl PreviewApp {
             self.ensure_ink_layer(
                 ctx,
                 tab_id,
+                pane_index,
                 page,
                 page_size,
                 desired_layer_scale,
@@ -2980,7 +3008,7 @@ impl PreviewApp {
             painter.rect_filled(page_rect, egui::CornerRadius::ZERO, look.background);
             let texture = self
                 .tab(tab_id)
-                .and_then(|tab| tab.textures.get(&page))
+                .and_then(|tab| tab.textures.get(&(pane_index, page)))
                 .map(|cached| cached.texture.clone());
             match texture {
                 Some(texture) => {
@@ -3025,7 +3053,7 @@ impl PreviewApp {
             if vector_ink_pages.contains(&page) {
                 // Deep zoom: crisp vector meshes for the visible strokes.
                 self.paint_vector_ink(&painter, tab_id, page, page_rect, zoom, dark);
-            } else if let Some(layer) = self.ink_layers.get(&(tab_id, page)) {
+            } else if let Some(layer) = self.ink_layers.get(&(tab_id, pane_index, page)) {
                 // Retained ink layer: one textured quad instead of all strokes.
                 painter.image(
                     layer.texture_id(),
@@ -3578,6 +3606,7 @@ impl PreviewApp {
         &mut self,
         ctx: &egui::Context,
         tab_id: u64,
+        pane_index: usize,
         page: usize,
         page_size: PageSize,
         desired_scale: f32,
@@ -3588,7 +3617,7 @@ impl PreviewApp {
             return;
         };
         let strokes = tab.session.ink().strokes();
-        let key = (tab_id, page);
+        let key = (tab_id, pane_index, page);
         let recreate = match self.ink_layers.get(&key) {
             None => true,
             Some(layer) => {
@@ -3675,6 +3704,7 @@ impl PreviewApp {
         let job = RenderJob {
             key: wanted,
             region: Some(region),
+            pane: pane_index,
         };
         if tab.worker.submit(job) {
             tab.tile_pending = Some((pane_index, wanted, region));
@@ -3964,17 +3994,19 @@ impl eframe::App for PreviewApp {
                 self.workspace(ctx, ui);
             });
 
-        // Drop ink layers of pages that are no longer visible in any pane.
+        // Drop ink layers of pages that are no longer visible in any pane
+        // (layers are per (tab, pane, page): a split view has its own layers).
         let pane_count = if self.split { 2 } else { 1 };
-        let mut needed: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
-        for pane in &self.panes[..pane_count] {
+        let mut needed_layers: std::collections::HashSet<(u64, usize, usize)> =
+            std::collections::HashSet::new();
+        for (pane_index, pane) in self.panes[..pane_count].iter().enumerate() {
             if let Some(tab_id) = pane.tab {
                 for page in pane.state.visible_pages() {
-                    needed.insert((tab_id, page));
+                    needed_layers.insert((tab_id, pane_index, page));
                 }
             }
         }
-        self.ink_layers.retain(|key, _| needed.contains(key));
+        self.ink_layers.retain(|key, _| needed_layers.contains(key));
         // Image textures are small and belong to the document; keep them for
         // all open tabs and drop only those of closed tabs.
         let live_tabs: std::collections::HashSet<u64> =

@@ -53,6 +53,10 @@ pub enum Icon {
     AddPage,
     /// Page with a minus (delete the current page).
     DeletePage,
+    /// Arrow up (move the page up in the list).
+    MoveUp,
+    /// Arrow down (move the page down in the list).
+    MoveDown,
     /// Gear (settings menu).
     Settings,
     /// Tray with an up arrow (export).
@@ -116,6 +120,24 @@ pub fn icon_button(
         }
         draw_icon(painter, rect.shrink(ICON_INSET), icon, color);
     }
+    let response = response.on_hover_text(tooltip);
+    enabled && response.clicked()
+}
+
+/// A small square icon button for tight rows (the page sidebar actions):
+/// same look as [`icon_button`] at 20 x 20 px with an 4 px icon inset.
+/// Returns `true` when clicked.
+pub fn icon_button_small(ui: &mut egui::Ui, icon: Icon, enabled: bool, tooltip: &str) -> bool {
+    const SIZE: f32 = 20.0;
+    let p = theme::c(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(vec2(SIZE, SIZE), egui::Sense::click());
+    let hovered = enabled && response.hovered();
+    let color = if !enabled { p.icon_disabled } else { p.text };
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(5), p.accent_soft);
+    }
+    draw_icon(painter, rect.shrink(4.0), icon, color);
     let response = response.on_hover_text(tooltip);
     enabled && response.clicked()
 }
@@ -367,6 +389,29 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             painter.line_segment([norm(rect, 0.43, 0.42), norm(rect, 0.43, 0.72)], stroke);
             painter.line_segment([norm(rect, 0.57, 0.42), norm(rect, 0.57, 0.72)], stroke);
+        }
+        Icon::MoveUp => {
+            // A simple upward arrow with a shaft.
+            painter.line_segment([norm(rect, 0.50, 0.82), norm(rect, 0.50, 0.20)], stroke);
+            painter.add(Shape::line(
+                vec![
+                    norm(rect, 0.26, 0.44),
+                    norm(rect, 0.50, 0.20),
+                    norm(rect, 0.74, 0.44),
+                ],
+                stroke,
+            ));
+        }
+        Icon::MoveDown => {
+            painter.line_segment([norm(rect, 0.50, 0.18), norm(rect, 0.50, 0.80)], stroke);
+            painter.add(Shape::line(
+                vec![
+                    norm(rect, 0.26, 0.56),
+                    norm(rect, 0.50, 0.80),
+                    norm(rect, 0.74, 0.56),
+                ],
+                stroke,
+            ));
         }
         Icon::DeletePage => {
             // A small page with a minus badge at its leader corner.

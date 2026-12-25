@@ -427,8 +427,12 @@ one undo step per erase gesture).
   (`thumbnail_request_order`), deduplicated in a `ThumbnailQueue`, at most 2 in flight. The
   thumbnail cache is invalidated when the page count changes (page inserted) or the theme flips.
 - **Tabs & panes**: `tabs: Vec<DocumentTab>` where `DocumentTab { id, title, path, session, worker,
-  textures, pending, failed, failed_save_revision }` (one session + renderer + texture cache per
-  tab) and `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. `split: bool`
+  textures, pending, failed, failed_save_revision }` (one session + renderer per tab) and
+  `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. Page textures are keyed
+  per `(pane, page)` (`textures: HashMap<(usize, usize), PageTexture>`, `pending`/`failed` are
+  per-pane arrays; `RenderJob.pane` routes results) and retained ink layers per
+  `(tab, pane, page)`: a split view can show the same page at two zooms, and a shared texture/layer
+  made the panes fight over the resolution (the other pane went blurry and flickered). `split: bool`
   shows pane 0 (left) and pane 1 (right) adjacent, separated by a single 1 px draggable divider line on
   the seam (3 px accent while hovered/dragged; `split_ratio`, clamped 0.15..=0.85; the vertical
   scrollbars move to the outer edges while split); each pane has its own camera, and both panes may show the
@@ -483,6 +487,9 @@ one undo step per erase gesture).
   `InkCanvas::pen_color()/set_pen_color(color)` and `highlighter_color()/set_highlighter_color(color)`
   give independent access to both colours (used by per-document settings; highlighter alpha is
   normalised like `set_color`).
+- **Toolbar layout**: a separator (`toolbar_separator`) sits between the stroke-size dots and the
+  colour swatches; the sidebar row actions (move up, move down, delete) are small icon buttons
+  (`icons::icon_button_small` with `Icon::MoveUp/MoveDown/DeletePage`).
 - **Page overview overlay**: `Icon::PageOverlay` in the tab bar toggles a scrollable thumbnail
   grid over the canvas (`page_overlay_ui`): every page as a thumbnail (same `thumbnails` cache /
   `thumbnail_request_order`), current page outlined, click → `goto_page` + close; click on the
