@@ -321,19 +321,20 @@ one undo step per erase gesture).
 
 `pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`/`ink`/`session`/`pdf`):
 - `pdfnotes-desktop [file.pdf]`. UI: full-window canvas (pages with soft shadows), floating rounded
-  toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) with custom-painted vector icons
-  (`icons::icon_button`): Pen/Marker/Eraser/Lasso, the **shape** tool (button shows the current
-  shape; clicking again while active — or pressing `S` — opens the "Shape" popover with
-  Rectangle/Ellipse/Line/Arrow), S/M/L size dots, colour swatches
-  (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage, the page
-  indicator (`n / m`, click or `G` to jump) and **Settings** (gear). Rarely used actions live in the
-  settings screen: Theme (segmented Dark / Offwhite / Light), New notebook, Open PDF…, Export
-  pages…, Insert page, **Insert image…** (Cmd/Ctrl+I, PNG/JPEG placed centred at 60 % page width,
-  switches to the lasso tool); Drawing (Stabiliser slider with a numeric value + hint, Eraser mode
-  Whole / Split). Images are painted as one cached texture quad each (`image_decode.rs`: PNG via
-  `png`, JPEG via `jpeg-decoder`; `paint_images`), i.e. outside the ink layer and with no per-frame
-  work. The
-  size presets are disabled while a non-drawing tool is active.
+  toolbar at the top centre (`egui::Area` + `theme::toolbar_frame`) — the **position is a setting**
+  (Settings → Toolbar: Top/Bottom, persisted in `WorkspacePrefs::toolbar_position`) — with
+  custom-painted vector icons (`icons::icon_button`): Pen, **Fineliner** (constant-width pen, `F`),
+  Marker, Eraser, Lasso, the **shape** tool (button shows the current shape; clicking again while
+  active — or pressing `S` — opens the "Shape" popover with Rectangle/Ellipse/Line/Arrow), S/M/L
+  size dots, colour swatches (`icons::color_swatch_button`, `pdfnotes_ink::palettes`),
+  Undo/Redo/Trash, AddPage, the page indicator (`n / m`, click or `G` to jump) and **Settings**
+  (gear). Rarely used actions live in the settings screen: Theme (segmented Dark / Offwhite /
+  Light), Toolbar position (Top / Bottom), New notebook, Open PDF…, Export pages…, Insert page,
+  **Insert image…** (Cmd/Ctrl+I, PNG/JPEG placed centred at 60 % page width, switches to the lasso
+  tool); Drawing (Stabiliser slider with a numeric value + hint, Eraser mode Whole / Split). Images
+  are painted as one cached texture quad each (`image_decode.rs`: PNG via `png`, JPEG via
+  `jpeg-decoder`; `paint_images`), i.e. outside the ink layer and with no per-frame work. The size
+  presets are disabled while a non-drawing tool is active.
 - **Themes** (`theme::Mode::{Light, Offwhite, Dark}`, stored in egui context data; **Dark is the
   default**; the toggle cycles Light → Offwhite → Dark; `Cmd/Ctrl+Shift+D`): Dark follows the Tokyo
   Night palette (canvas #1A1B26, tab bar #16161E, toolbar #1F2335, border #292E42, text #C0CAF5,
