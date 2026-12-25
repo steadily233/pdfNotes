@@ -707,8 +707,10 @@ fn a_two_thousand_page_document_opens_draws_and_saves_quickly() {
     let start = std::time::Instant::now();
     let mut session = Session::open(big).unwrap();
     assert_eq!(session.page_count(), 2000);
+    // Generous limits: debug builds are ~20x slower than release, this only
+    // catches accidental quadratic behaviour.
     let opened = start.elapsed();
-    assert!(opened.as_secs() < 10, "open took {opened:?}");
+    assert!(opened.as_secs() < 60, "open took {opened:?}");
 
     session.ink_mut().set_page(1999);
     draw(session.ink_mut());
@@ -716,7 +718,7 @@ fn a_two_thousand_page_document_opens_draws_and_saves_quickly() {
     let path = std::env::temp_dir().join("pdfnotes-large-test.pdf");
     assert!(session.save_to_file(&path).unwrap());
     let total = start.elapsed();
-    assert!(total.as_secs() < 15, "open+draw+save took {total:?}");
+    assert!(total.as_secs() < 90, "open+draw+save took {total:?}");
     let _ = std::fs::remove_file(&path);
 }
 

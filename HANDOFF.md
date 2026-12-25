@@ -15,7 +15,26 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
-### Latest change: shared document bytes (memory) + leftover tmp cleanup
+### Latest change: notes-ffi (UniFFI facade for the mobile shells)
+
+- New crate `crates/notes-ffi` (`notes_ffi` lib + `uniffi-bindgen` bin): UDL `src/notes_ffi.udl` +
+  thin `Session` (PDF + ink + renderer + autosave behind a `Mutex`, `&self` methods as UniFFI
+  wants) and `Viewer` (scroll/zoom/projection) objects over the cores, `core_version()`, flat
+  `NotesError`. 13 integration tests in `crates/notes-ffi/tests/ffi.rs` call exactly what the
+  Kotlin/Swift bindings call (open, render RGBA, draw, save/reopen, tools/colours/undo, page
+  management/templates, text lines, scale/rotate, export, viewer hit-testing).
+- Bindings verified: `cargo run -p notes-ffi --bin uniffi-bindgen -- generate --library
+  target/debug/libnotes_ffi.dylib --language kotlin|swift --out-dir ...` produces
+  `uniffi/notes_ffi/notes_ffi.kt` and `notes_ffi.swift` + header/modulemap.
+- `unsafe_code = "deny"` for this crate (UniFFI scaffolding needs `#[unsafe(no_mangle)]`,
+  allowed locally); `uniffi = 0.33`.
+- UDL quirks found on the way: multiple attributes on one member must be in a single
+  `[...]` list (`[Throws=NotesError, Name=open_file]`), and `[Name=...]` cannot be combined
+  with `[Throws=...]` when listed separately (parse error) — use `[...]`; the default
+  constructor must be `constructor(...)` (name `new`), others `[Name=...]`.
+- Session scale test limit relaxed for debug builds (60 s/90 s instead of 10 s/15 s).
+
+### Previous change: shared document bytes (memory) + leftover tmp cleanup
 
 - **One copy of the document bytes**: `Session::open_shared(Arc<Vec<u8>>)` passes the same `Arc` to
   `PdfDocument::open_shared` (hayro's `PdfData` takes `Arc<T>` directly — no copy) and

@@ -1,0 +1,144 @@
+namespace notes_ffi {
+    string core_version();
+};
+
+dictionary PointerEvent {
+    u32 page;
+    f32 x;
+    f32 y;
+    f32? pressure;
+};
+
+dictionary RenderedImage {
+    u32 width;
+    u32 height;
+    bytes rgba;
+};
+
+dictionary PageInfo {
+    u32 index;
+    f32 width_pt;
+    f32 height_pt;
+};
+
+dictionary CommitResult {
+    boolean dirty;
+    boolean can_undo;
+    boolean can_redo;
+};
+
+dictionary PageHit {
+    u32 page;
+    f32 x;
+    f32 y;
+};
+
+dictionary PageRect {
+    f32 x;
+    f32 y;
+    f32 width;
+    f32 height;
+};
+
+[Error]
+enum NotesError {
+    "InvalidPdf",
+    "PageOutOfRange",
+    "InvalidSpec",
+    "Render",
+    "Encode",
+    "Io",
+};
+
+interface Session {
+    [Throws=NotesError]
+    constructor(bytes document_bytes);
+    [Throws=NotesError, Name=open_file]
+    constructor(string path);
+    [Throws=NotesError, Name=create_notebook]
+    constructor(u32 pages, string template);
+
+    u32 page_count();
+    [Throws=NotesError]
+    PageInfo page(u32 index);
+    [Throws=NotesError]
+    sequence<PageInfo> pages();
+    [Throws=NotesError]
+    RenderedImage render_page(u32 page, f32 dpi);
+    [Throws=NotesError]
+    RenderedImage render_page_with_annotations(u32 page, f32 dpi);
+    [Throws=NotesError]
+    sequence<PageRect> text_lines(u32 page);
+
+    string tool();
+    [Throws=NotesError]
+    void set_tool(string name);
+    [Throws=NotesError]
+    void set_size(string name);
+    string color();
+    [Throws=NotesError]
+    void set_color(string hex);
+    [Throws=NotesError]
+    void set_eraser_mode(string mode);
+    [Throws=NotesError]
+    void set_shape_kind(string kind);
+    void set_stabilizer(f32 strength);
+
+    u32 ink_page();
+    void set_ink_page(u32 page);
+
+    [Throws=NotesError]
+    void pointer_down(PointerEvent event, f32 page_width_pt, f32 page_height_pt);
+    [Throws=NotesError]
+    void pointer_move(PointerEvent event, f32 page_width_pt, f32 page_height_pt);
+    CommitResult pointer_up();
+
+    void cancel();
+    boolean undo();
+    boolean redo();
+    boolean delete_selection();
+    void clear_selection();
+    PageRect? selection_bounds();
+    [Throws=NotesError]
+    boolean scale_selection(f32 factor, f32 page_width_pt, f32 page_height_pt);
+    [Throws=NotesError]
+    boolean rotate_selection(f32 angle, f32 page_width_pt, f32 page_height_pt);
+
+    u32 stroke_count();
+    [Throws=NotesError]
+    u32 insert_page(u32 after, string template);
+    [Throws=NotesError]
+    void delete_page(u32 page);
+    [Throws=NotesError]
+    void move_page(u32 from, u32 to);
+
+    boolean is_dirty();
+    boolean sync(u64 now_ms);
+    boolean autosave_due(u64 now_ms);
+    [Throws=NotesError]
+    bytes save();
+    [Throws=NotesError]
+    boolean save_to_file(string path);
+    [Throws=NotesError]
+    bytes export_pages(sequence<u32> pages);
+    [Throws=NotesError]
+    sequence<string> export_pages_as_png(sequence<u32> pages, f32 dpi, string out_dir);
+};
+
+interface Viewer {
+    constructor(sequence<f32> page_sizes);
+    void set_viewport_size(f32 width, f32 height);
+    f32 zoom();
+    f32 scroll_pt();
+    void scroll_by_px(f32 delta_px);
+    f32 pan_x();
+    void pan_x_by(f32 delta_px);
+    void zoom_by_at(f32 factor, f32 x, f32 y);
+    boolean goto_page(u32 page);
+    u32 current_page();
+    sequence<u32> visible_pages();
+    PageRect? page_rect(u32 page);
+    PageHit? page_at(f32 x, f32 y);
+    PageRect? page_to_screen(u32 page, f32 page_x, f32 page_y);
+    PageRect? screen_to_page(u32 page, f32 x, f32 y);
+};

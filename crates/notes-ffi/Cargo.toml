@@ -1,0 +1,40 @@
+[package]
+name = "notes-ffi"
+description = "UniFFI facade over the pdfnotes crates for the mobile shells (Kotlin/Swift)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "notes_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+pdfnotes-core.workspace = true
+pdfnotes-render.workspace = true
+pdfnotes-viewer.workspace = true
+pdfnotes-ink.workspace = true
+pdfnotes-pdf.workspace = true
+pdfnotes-session.workspace = true
+uniffi = { version = "0.33", features = ["cli"] }
+
+[build-dependencies]
+uniffi = { version = "0.33", features = ["build"] }
+
+[dev-dependencies]
+pdfnotes-testkit.workspace = true
+tempfile.workspace = true
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[lints.rust]
+# UniFFI's generated scaffolding contains the `#[unsafe(no_mangle)]` FFI entry
+# points; the crate itself has no hand-written `unsafe`.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

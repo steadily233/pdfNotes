@@ -53,6 +53,9 @@ crates/
     src/outline.rs             stroke_outline (mesh for live preview) + stroke_fill_path (polygon for raster ink)
     src/shapes.rs              ShapeKind + shape_points (rectangle, ellipse, line, arrow)
     src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
+  notes-ffi/                   UniFFI facade for the mobile shells (Kotlin/Swift): Session + Viewer
+                               objects over the cores, UDL in src/notes_ffi.udl, bindings via
+                               `cargo run -p notes-ffi --bin uniffi-bindgen -- generate --library ...`
   pdfnotes-testkit/            test-only PDF builder (not published)
     src/pdf_builder.rs         PdfBuilder / PageSpec / Rotation
 apps/
@@ -467,6 +470,33 @@ one undo step per erase gesture).
 - Persistence: each tab's `Session` writes its own PDF (incremental, atomic temp+rename, no sidecar
   files) — Cmd/Ctrl+S, autosave, on quit and on window close (`close_requested` / `on_exit`).
   Short-lived status pill "Saved"/"Autosaved"/"Page added"/"Page deleted"/"Page moved"/"Notebook created".
+
+`notes-ffi` (UniFFI facade for Android/iOS shells; crate `notes_ffi`, UDL `crates/notes-ffi/src/notes_ffi.udl`):
+- `Session` (object, UniFFI `Arc`-based, methods take `&self`; interior `Mutex`): `new(bytes)`
+  (default constructor), `open_file(path)`, `create_notebook(pages, template)`, `page_count()`,
+  `page(i)`, `pages()`, `render_page(page, dpi)` (content only, straight RGBA8 — the shell draws
+  the ink), `render_page_with_annotations(page, dpi)`, `text_lines(page)`, `tool()/set_tool(name)`
+  (`pen|fineliner|highlighter|eraser|lasso|shape`), `set_size` (`small|medium|large`),
+  `color()/set_color("#rrggbb")`, `set_eraser_mode` (`whole|split`), `set_shape_kind`
+  (`rectangle|ellipse|line|arrow`), `set_stabilizer(0..=0.9)`, `ink_page()/set_ink_page(page)`,
+  `pointer_down(event, w, h)`, `pointer_move(event, w, h)`, `pointer_up() -> CommitResult{dirty,
+  can_undo, can_redo}`, `cancel()`, `undo()/redo()`, `delete_selection()`, `clear_selection()`,
+  `selection_bounds()`, `scale_selection(factor, w, h)`, `rotate_selection(angle, w, h)`,
+  `stroke_count()`, `insert_page(after, template)`, `delete_page(page)`, `move_page(from, to)`,
+  `is_dirty()`, `sync(now_ms)`, `autosave_due(now_ms)`, `save() -> bytes`, `save_to_file(path)`,
+  `export_pages([..])`, `export_pages_as_png([..], dpi, out_dir)`. `PointerEvent{page, x, y,
+  pressure?}` is in page points (top-left origin); `PageInfo{index, width_pt, height_pt}`;
+  `PageRect{x, y, width, height}`; errors are a flat `NotesError` enum
+  (`InvalidPdf|PageOutOfRange|InvalidSpec|Render|Encode|Io`).
+- `Viewer(page_sizes: [w0, h0, w1, h1, ...])`: `set_viewport_size(w, h)`, `zoom()`, `scroll_pt()`,
+  `scroll_by_px(dy)`, `pan_x()`, `pan_x_by(dx)`, `zoom_by_at(factor, x, y)`, `goto_page(page)`,
+  `current_page()`, `visible_pages()`, `page_rect(page)`, `page_at(x, y) -> PageHit?{page, x, y}`,
+  `page_to_screen(page, x, y) -> PageRect?` (x/y of the rect hold the point),
+  `screen_to_page(page, x, y) -> PageRect?`.
+- `core_version() -> string`. Bindings:
+  `cargo run -p notes-ffi --bin uniffi-bindgen -- generate --library target/release/libnotes_ffi.{so,dylib,a} --language kotlin|swift --out-dir <dir>`
+  (`uniffi` feature `cli` in the crate; `unsafe_code` is only relaxed for the generated scaffolding —
+  `#![allow(unsafe_code)]` at the top of `lib.rs`).
 
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.

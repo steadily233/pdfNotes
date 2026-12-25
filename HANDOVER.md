@@ -219,7 +219,8 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
 ## 6. Known limitations / gotchas
 
 - **Desktop app is macOS/Windows/Linux only** — the mobile shells (Android Compose / iOS SwiftUI)
-  and `notes-ffi` (UniFFI) do NOT exist yet; no Android SDK/NDK or Xcode on this machine.
+  do not exist yet, but the FFI facade **`notes-ffi` (UniFFI) exists** (Session + Viewer over the
+  cores, Kotlin/Swift bindings generate); no Android SDK/NDK or Xcode on this machine yet.
 - Highlighter text snap is a **line-box heuristic** for horizontal text; rotated/vertical text gives
   odd boxes; scanned pages have no text lines (no OCR). The live preview shows the snapped result
   while dragging.
@@ -244,11 +245,11 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
 
 ## 7. Next steps (suggested order)
 
-1. **Mobile**: `notes-ffi` via UniFFI exposing `PdfDocument`, `ViewerState`, `InkCanvas`,
-   `Session`; Android (Kotlin/Compose, SAF, `MotionEvent` with historical samples + pressure,
-   Vulkan/GLES surface) and iOS (SwiftUI, PencilKit capture + `UITouch` coalesced/predicted) shells.
-   Install `aarch64-linux-android`, `aarch64-apple-ios`, `aarch64-apple-ios-sim` targets, Android
-   SDK/NDK, Xcode.
+1. **Mobile**: `notes-ffi` (UniFFI facade) is DONE — `Session` + `Viewer` + `core_version()`,
+   bindings via `uniffi-bindgen`. Still to build: the Android (Kotlin/Compose, SAF, `MotionEvent`
+   with historical samples + pressure, bitmap or GPU surface) and iOS (SwiftUI, PencilKit capture +
+   `UITouch` coalesced/predicted) shells; install Android SDK/NDK + `cargo-ndk` and Xcode; then
+   per-release APK / IPA assets on GitHub (no stores needed).
 2. **Polish**: per-document settings persistence; colour picker; text tool (free text
    annotations) — only if it fits the one-file-format rule; page overlay/thumbnails polish.
 3. **Release**: regenerate release notes/SHA; maybe sign the Windows exe; test the exe on a real
