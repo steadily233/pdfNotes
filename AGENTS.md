@@ -1,7 +1,8 @@
 # Agent notes
 
-Read [`HANDOFF.md`](HANDOFF.md) (state + todos) and [`docs/CODEBASE.md`](docs/CODEBASE.md)
-(the maintained map: crates, public APIs, conventions, commands) first.
+Read [`HANDOVER.md`](HANDOVER.md) first (current state, features, gotchas, next steps), then
+[`docs/CODEBASE.md`](docs/CODEBASE.md) (the maintained map: crates, public APIs, conventions,
+commands). `HANDOFF.md` is the historical changelog.
 
 Rules for changes:
 

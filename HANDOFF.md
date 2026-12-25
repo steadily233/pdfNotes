@@ -1,7 +1,8 @@
 # Handoff — pdfnotes
 
-> Read this first when picking up work. It is the "what exists, what is the state, what is next" summary.
-> The detailed code map lives in [`docs/CODEBASE.md`](docs/CODEBASE.md) — read that before touching code.
+> **Starting fresh? Read [`HANDOVER.md`](HANDOVER.md) first** — it is the current state summary.
+> This file is the historical changelog (newest entries at the top). The detailed code map lives in
+> [`docs/CODEBASE.md`](docs/CODEBASE.md).
 
 ## Project in one paragraph
 

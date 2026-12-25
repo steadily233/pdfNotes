@@ -75,4 +75,5 @@ kept in memory only.
 | `pdfnotes-testkit` | test-only PDF fixture builder |
 | `apps/pdfnotes-desktop` | desktop preview GUI (`eframe`/`egui`) |
 
-Architecture, conventions and roadmap: [`docs/CODEBASE.md`](docs/CODEBASE.md).
+Start here for the current state and next steps: [`HANDOVER.md`](HANDOVER.md).
+Architecture, conventions and API map: [`docs/CODEBASE.md`](docs/CODEBASE.md).
