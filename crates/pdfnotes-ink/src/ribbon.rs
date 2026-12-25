@@ -111,7 +111,7 @@ pub(crate) fn build_ribbon(stroke: &Stroke) -> RibbonShape {
                 StrokeKind::Pen if has_pressures => {
                     PRESSURE_MIN_FACTOR + (1.0 - PRESSURE_MIN_FACTOR) * pressure
                 }
-                StrokeKind::Pen | StrokeKind::Highlighter => 1.0,
+                StrokeKind::Pen | StrokeKind::Highlighter | StrokeKind::FixedPen => 1.0,
             };
             let taper = match stroke.style.kind {
                 StrokeKind::Pen => {
@@ -130,7 +130,7 @@ pub(crate) fn build_ribbon(stroke: &Stroke) -> RibbonShape {
                     let end_factor = TAPER_END_MIN + (1.0 - TAPER_END_MIN) * end;
                     start_factor.min(end_factor)
                 }
-                StrokeKind::Highlighter => 1.0,
+                StrokeKind::Highlighter | StrokeKind::FixedPen => 1.0,
             };
             let radius = (base_radius * pressure_factor * taper).max(MIN_RADIUS_PT);
             RailSample { point, radius }

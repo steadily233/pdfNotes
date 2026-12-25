@@ -117,6 +117,22 @@ the visible region leaves the 50 % margin (coarse raster shown meanwhile).
 
 Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md` rules with every change), `HANDOFF.md` (this file).
 
+### Latest change: UI details + fineliner (second agent work)
+
+- **Fineliner / constant-width pen** (`Tool::FixedPen`, `StrokeKind::FixedPen`,
+  `StrokeStyle::fixed_pen(size)`): fixed width, no taper and no pressure modulation, round caps —
+  for tidy notes; toolbar button (pen-with-needle icon), shortcut `F`, its own PDF payload kind
+  (`K = 2`) and `/Subj` "FixedPen".
+- **Toolbar**: two separators removed (between size and colour swatches, and before Settings);
+  the toolbar position can be set in **Settings → Toolbar: Top / Bottom** and is persisted
+  (`WorkspacePrefs::toolbar_position`); popovers follow the toolbar position.
+- **Split screen**: single crisp divider line (no double line: the focused-pane frame is now a
+  thin accent line on the pane's top edge only).
+- Engine fixes from the parallel agent (`d28a2fe`) remain: deep-zoom vector ink / viewport tiles,
+  highlighter snapping to text lines, `MAX_DPI` 1200, `render_spec_for_page`, `PageRegion`,
+  `PdfDocument::text_lines`/`render_page_region`, `highlight::snap_highlighter_to_lines`.
+- Tests: 386 total.
+
 ### Latest change: Windows exe resources (AV false-positive mitigation)
 
 - Windows builds embed an application **manifest** (asInvoker, PerMonitorV2 DPI awareness, supported
@@ -177,7 +193,7 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - Tests: 326 total (settings helpers, offwhite palette/page look/toggle cycle, page_color_image
   for all three modes).
 
-### Latest change: Tokyo Night dark theme
+### Previous change: Tokyo Night dark theme
 
 - Dark mode palette reworked to **Tokyo Night**: bg #1A1B26, tab bar #16161E, toolbar #1F2335,
   borders #292E42, text #C0CAF5, muted #737AA2, accent blue #7AA2F7, selection/cyan #7DCFFF,

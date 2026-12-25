@@ -58,6 +58,9 @@ pub enum Tool {
     Lasso,
     /// Draws a geometric shape (see [`InkCanvas::shape_kind`]) by dragging.
     Shape,
+    /// Constant-width fineliner: fixed stroke width from start to end (no
+    /// pressure/taper), suitable for tidy notes.
+    FixedPen,
 }
 
 impl Tool {
@@ -67,6 +70,7 @@ impl Tool {
         match self {
             Self::Pen | Self::Shape => Some(StrokeStyle::pen(size)),
             Self::Highlighter => Some(StrokeStyle::highlighter(size)),
+            Self::FixedPen => Some(StrokeStyle::fixed_pen(size)),
             Self::Eraser | Self::Lasso => None,
         }
     }
@@ -76,6 +80,7 @@ impl Tool {
         match self {
             Self::Pen | Self::Shape => Some(StrokeKind::Pen),
             Self::Highlighter => Some(StrokeKind::Highlighter),
+            Self::FixedPen => Some(StrokeKind::FixedPen),
             Self::Eraser | Self::Lasso => None,
         }
     }
@@ -108,7 +113,9 @@ pub mod palettes {
     /// The palette for a tool, or `&[]` for non-drawing tools.
     pub const fn for_tool(tool: crate::canvas::Tool) -> &'static [Rgba8] {
         match tool {
-            crate::canvas::Tool::Pen | crate::canvas::Tool::Shape => &PEN,
+            crate::canvas::Tool::Pen
+            | crate::canvas::Tool::Shape
+            | crate::canvas::Tool::FixedPen => &PEN,
             crate::canvas::Tool::Highlighter => &HIGHLIGHTER,
             crate::canvas::Tool::Eraser | crate::canvas::Tool::Lasso => &[],
         }
@@ -316,7 +323,7 @@ impl InkCanvas {
     /// The colour for strokes of the given kind.
     const fn color_for(&self, kind: StrokeKind) -> Rgba8 {
         match kind {
-            StrokeKind::Pen => self.pen_color,
+            StrokeKind::Pen | StrokeKind::FixedPen => self.pen_color,
             StrokeKind::Highlighter => self.highlighter_color,
         }
     }
@@ -567,7 +574,7 @@ impl InkCanvas {
         let pressure = pressure.and_then(clamp_pressure);
 
         match self.tool {
-            Tool::Pen | Tool::Highlighter => {
+            Tool::Pen | Tool::Highlighter | Tool::FixedPen => {
                 let mut style = self
                     .tool
                     .stroke_style(self.size)
@@ -774,7 +781,11 @@ impl InkCanvas {
                 // no Chaikin refinement is applied to the stored centerline.
                 // Real stylus pressure is kept when a gesture carried any,
                 // otherwise pressure is simulated from speed at render time.
-                stroke.pressures = if has_real_pressure && pressures.len() == stroke.points.len() {
+                // A constant-width fineliner ignores pressure entirely.
+                stroke.pressures = if stroke.style.kind != StrokeKind::FixedPen
+                    && has_real_pressure
+                    && pressures.len() == stroke.points.len()
+                {
                     pressures
                 } else {
                     Vec::new()

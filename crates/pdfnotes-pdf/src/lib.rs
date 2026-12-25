@@ -1122,6 +1122,7 @@ fn build_annotation(
         "Subj" => text_string(match stroke.style.kind {
             StrokeKind::Pen => "Pen",
             StrokeKind::Highlighter => "Highlighter",
+            StrokeKind::FixedPen => "FixedPen",
         }),
     })
 }
@@ -1233,6 +1234,7 @@ fn ink_payload(stroke: &Stroke) -> Dictionary {
     let kind = match stroke.style.kind {
         StrokeKind::Pen => 0,
         StrokeKind::Highlighter => 1,
+        StrokeKind::FixedPen => 2,
     };
     let mut points = Vec::with_capacity(stroke.points.len() * 2);
     for point in &stroke.points {
@@ -1299,6 +1301,7 @@ fn stroke_hash(stroke: &Stroke) -> u64 {
     write(&[match stroke.style.kind {
         StrokeKind::Pen => 0,
         StrokeKind::Highlighter => 1,
+        StrokeKind::FixedPen => 2,
     }]);
     write(&(stroke.points.len() as u64).to_le_bytes());
     for point in &stroke.points {
@@ -1368,6 +1371,7 @@ fn decode_payload(private: &Dictionary, page: usize) -> CoreResult<Stroke> {
     let kind = match private.get(b"K").ok().and_then(|value| value.as_i64().ok()) {
         Some(0) => StrokeKind::Pen,
         Some(1) => StrokeKind::Highlighter,
+        Some(2) => StrokeKind::FixedPen,
         _ => return Err(malformed("unknown stroke kind")),
     };
     let color = decode_color(
@@ -1545,6 +1549,7 @@ fn appearance_string(stroke: &Stroke) -> String {
     let kind = match stroke.style.kind {
         StrokeKind::Pen => "pen",
         StrokeKind::Highlighter => "highlighter",
+        StrokeKind::FixedPen => "fineliner",
     };
     format!(
         "pdfnotes {kind} #{:02x}{:02x}{:02x} alpha {:02x} {:.1}pt",

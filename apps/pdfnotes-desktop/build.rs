@@ -65,12 +65,7 @@ fn main() {
 
 /// Tries to compile `rc` into `res_file` with `compiler`. Returns `None` if the
 /// tool is not runnable at all, `Some(bool)` for success/failure.
-fn try_compile(
-    compiler: &str,
-    rc: &Path,
-    include_dir: &Path,
-    res_file: &Path,
-) -> Option<bool> {
+fn try_compile(compiler: &str, rc: &Path, include_dir: &Path, res_file: &Path) -> Option<bool> {
     let is_windres = compiler.contains("windres");
     let output = if is_windres {
         Command::new(compiler)

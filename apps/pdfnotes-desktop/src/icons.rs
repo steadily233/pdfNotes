@@ -25,6 +25,8 @@ pub enum Icon {
     SplitView,
     /// Pen nib.
     Pen,
+    /// Technical fineliner: fine straight nib (constant-width pen).
+    FocusedPen,
     /// Highlighter marker.
     Marker,
     /// Eraser.
@@ -249,6 +251,23 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 pdfnotes_ink::ShapeKind::Arrow => Icon::ShapeArrow,
             };
             draw_icon(painter, rect, icon, color);
+        }
+        Icon::FocusedPen => {
+            // Fine technical pen: slim barrel + straight needle tip.
+            painter.line_segment(
+                [norm(rect, 0.62, 0.28), norm(rect, 0.42, 0.50)],
+                Stroke::new(2.6, color),
+            );
+            painter.line_segment(
+                [norm(rect, 0.68, 0.34), norm(rect, 0.76, 0.42)],
+                Stroke::new(1.4, color),
+            );
+            painter.add(Shape::line(
+                vec![norm(rect, 0.42, 0.50), norm(rect, 0.20, 0.82)],
+                Stroke::new(1.6, color),
+            ));
+            // Small nib tip dot.
+            painter.circle_filled(norm(rect, 0.20, 0.82), 1.6, color);
         }
         Icon::Pen => {
             painter.line_segment(

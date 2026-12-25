@@ -27,7 +27,7 @@ use pdfnotes_viewer::{
 use crate::icons::{self, Icon};
 use crate::image_decode;
 use crate::ink_layer::{InkLayer, dark_ink_color, fit_scale, should_use_vector_ink};
-use crate::prefs::{self, WorkspacePrefs};
+use crate::prefs::{self, ToolbarPosition, WorkspacePrefs};
 use crate::theme;
 use crate::thumbnails::{self, ThumbnailQueue, ThumbnailWorker};
 use crate::worker::{RenderJob, RenderWorker};
@@ -423,6 +423,8 @@ pub struct PreviewApp {
     export_format: ExportFormat,
     /// Left page sidebar visible (collapsible). Persisted in the workspace prefs.
     sidebar_open: bool,
+    /// Where the floating toolbar is shown (Top/Bottom). Persisted.
+    toolbar_position: ToolbarPosition,
     /// Scroll the sidebar to the current page on the next frame.
     sidebar_scroll_to_current: bool,
     /// Last observed current page per pane (to detect page changes from
@@ -470,6 +472,7 @@ impl PreviewApp {
             export_pages_text: String::new(),
             export_format: ExportFormat::Pdf,
             sidebar_open: true,
+            toolbar_position: ToolbarPosition::Top,
             sidebar_scroll_to_current: false,
             last_page: [usize::MAX; 2],
             ink_layers: HashMap::new(),
@@ -510,6 +513,7 @@ impl PreviewApp {
             }
         }
         self.sidebar_open = saved.sidebar_open;
+        self.toolbar_position = saved.toolbar_position;
         if opened.is_empty() {
             return;
         }
@@ -538,6 +542,7 @@ impl PreviewApp {
             focused,
             split: self.split,
             sidebar_open: self.sidebar_open,
+            toolbar_position: self.toolbar_position,
         }
     }
 
@@ -901,10 +906,6 @@ impl PreviewApp {
             theme::toggle(ctx);
             return;
         }
-        if command && shift && ctx.input(|i| i.key_pressed(egui::Key::D)) {
-            theme::toggle(ctx);
-            return;
-        }
         if command
             && ctx.input(|i| i.key_pressed(egui::Key::Z))
             && let Some(ink) = self.ink_mut()
@@ -940,6 +941,11 @@ impl PreviewApp {
             if ctx.input(|i| i.key_pressed(egui::Key::S)) {
                 if let Some(ink) = self.ink_mut() {
                     ink.set_tool(Tool::Shape);
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F)) {
+                if let Some(ink) = self.ink_mut() {
+                    ink.set_tool(Tool::FixedPen);
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::G)) && self.focused_tab().is_some() {
@@ -1040,6 +1046,7 @@ impl PreviewApp {
         }
 
         let below_top = canvas_top + 76.0;
+        let toolbar_bottom = self.toolbar_position == ToolbarPosition::Bottom;
 
         if let Some(error) = self.error.clone() {
             egui::Area::new(egui::Id::new("error"))
@@ -1056,8 +1063,13 @@ impl PreviewApp {
                 });
         }
 
+        let (toolbar_align, toolbar_offset) = if toolbar_bottom {
+            (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+        } else {
+            (egui::Align2::CENTER_TOP, egui::vec2(0.0, canvas_top + 14.0))
+        };
         egui::Area::new(egui::Id::new("toolbar"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, canvas_top + 14.0))
+            .anchor(toolbar_align, toolbar_offset)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme::toolbar_frame(ctx).show(ui, |ui| {
@@ -1066,8 +1078,13 @@ impl PreviewApp {
             });
 
         if self.popover != Popover::None {
+            let (popover_align, popover_offset) = if toolbar_bottom {
+                (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -74.0))
+            } else {
+                (egui::Align2::CENTER_TOP, egui::vec2(0.0, below_top))
+            };
             egui::Area::new(egui::Id::new("popover"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, below_top))
+                .anchor(popover_align, popover_offset)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     theme::popup_frame(ctx).show(ui, |ui| match self.popover {
@@ -1097,6 +1114,11 @@ impl PreviewApp {
 
             for (icon, candidate, hint) in [
                 (Icon::Pen, Tool::Pen, "Pen (P)"),
+                (
+                    Icon::FocusedPen,
+                    Tool::FixedPen,
+                    "Fineliner — constant width (F)",
+                ),
                 (Icon::Marker, Tool::Highlighter, "Marker (H)"),
                 (Icon::Eraser, Tool::Eraser, "Eraser (E)"),
                 (Icon::Lasso, Tool::Lasso, "Lasso (L)"),
@@ -1129,7 +1151,7 @@ impl PreviewApp {
             toolbar_separator(ui);
 
             // Size presets only matter for the drawing tools (pen/highlighter).
-            let size_relevant = matches!(tool, Tool::Pen | Tool::Highlighter);
+            let size_relevant = matches!(tool, Tool::Pen | Tool::Highlighter | Tool::FixedPen);
             ui.add_enabled_ui(size_relevant && has_document, |ui| {
                 for (candidate, hint) in [
                     (StrokeSize::Small, "Small stroke"),
@@ -1148,7 +1170,6 @@ impl PreviewApp {
                     }
                 }
             });
-            toolbar_separator(ui);
 
             let palette = palettes::for_tool(tool);
             let current_color = self.ink().map(InkCanvas::color);
@@ -1242,7 +1263,7 @@ impl PreviewApp {
                     self.page_jump_focus = true;
                 }
             }
-            toolbar_separator(ui);
+            ui.add_space(6.0);
 
             if icons::icon_button(
                 ui,
@@ -1496,6 +1517,27 @@ impl PreviewApp {
             self.popover = Popover::None;
             self.insert_image_dialog(ctx);
         }
+
+        // --- Toolbar --------------------------------------------------------
+        ui.add_space(6.0);
+        settings_section(ui, "Toolbar", p);
+        ui.horizontal(|ui| {
+            if settings_choice(ui, "Top", self.toolbar_position == ToolbarPosition::Top, p)
+                .clicked()
+            {
+                self.toolbar_position = ToolbarPosition::Top;
+            }
+            if settings_choice(
+                ui,
+                "Bottom",
+                self.toolbar_position == ToolbarPosition::Bottom,
+                p,
+            )
+            .clicked()
+            {
+                self.toolbar_position = ToolbarPosition::Bottom;
+            }
+        });
 
         // --- Drawing --------------------------------------------------------
         ui.add_space(6.0);
@@ -1905,13 +1947,17 @@ impl PreviewApp {
             self.draw_pane(ctx, ui, 1, right);
 
             let painter = ui.painter();
-            let line = egui::Rect::from_center_size(
-                divider_rect.center(),
-                egui::vec2(
-                    if divider_active { 3.0 } else { 1.0 },
-                    divider_rect.height(),
-                ),
+            // One single, crisp divider line centred in the gap (wider when
+            // hovered/dragged). No border around the focused pane on the
+            // divider side, so the middle stays a clean single line.
+            let center_x = divider_rect.center().x.round();
+            let line = egui::Rect::from_min_max(
+                egui::pos2(center_x - 0.5, divider_rect.min.y),
+                egui::pos2(center_x + 0.5, divider_rect.max.y),
             );
+            let thickness = if divider_active { 3.0 } else { 1.0 };
+            let line =
+                egui::Rect::from_center_size(line.center(), egui::vec2(thickness, line.height()));
             painter.rect_filled(
                 line,
                 egui::CornerRadius::ZERO,
@@ -1921,13 +1967,14 @@ impl PreviewApp {
                     p.toolbar_border
                 },
             );
+            // Subtle focus indicator: a thin accent line on the outer edge of
+            // the focused pane only (top edge), never doubling the divider.
             let focused_rect = if self.focused_pane == 0 { left } else { right };
-            painter.rect_stroke(
-                focused_rect.shrink(1.0),
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(2.0, p.focus_border),
-                egui::StrokeKind::Inside,
+            let top_line = egui::Rect::from_min_max(
+                egui::pos2(focused_rect.min.x, focused_rect.min.y),
+                egui::pos2(focused_rect.max.x, focused_rect.min.y + 2.0),
             );
+            painter.rect_filled(top_line, egui::CornerRadius::ZERO, p.focus_border);
         } else {
             self.draw_pane(ctx, ui, 0, rect);
         }

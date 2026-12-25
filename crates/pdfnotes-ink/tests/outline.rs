@@ -317,3 +317,64 @@ fn outline_is_deterministic() {
 
     assert_eq!(a, b);
 }
+
+#[test]
+fn fixed_pen_has_constant_width_without_taper_or_pressure() {
+    let points = line_points(60.0, 1.5);
+    // Even with real pressure samples, a FixedPen keeps its full width.
+    let with_pressure = stroke_outline(&stroke(
+        StrokeKind::FixedPen,
+        points.clone(),
+        vec![0.05; points.len()],
+        4.0,
+    ));
+    let without_pressure = stroke_outline(&stroke(StrokeKind::FixedPen, points, Vec::new(), 4.0));
+    assert_eq!(
+        with_pressure, without_pressure,
+        "pressure must not change a fineliner"
+    );
+    // Width along the stroke is constant: sample the ribbon height in the
+    // middle and near the end.
+    let path = stroke_fill_path(&stroke(
+        StrokeKind::FixedPen,
+        line_points(60.0, 1.5),
+        Vec::new(),
+        4.0,
+    ));
+    let height_near = |x_min: f32, x_max: f32| -> f32 {
+        height_of(
+            &path
+                .iter()
+                .copied()
+                .filter(|point| point.x >= x_min && point.x <= x_max)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let middle = height_near(25.0, 35.0);
+    let end = height_near(56.0, 60.0);
+    assert!((middle - 4.0).abs() < 0.3, "middle width: {middle}");
+    assert!(
+        (middle - end).abs() < 0.5,
+        "fineliner must not taper: {middle} vs {end}"
+    );
+}
+
+#[test]
+fn fixed_pen_sizes_differ_by_width() {
+    let points = line_points(30.0, 1.5);
+    let widths: Vec<f32> = pdfnotes_ink::StrokeSize::ALL
+        .iter()
+        .map(|size| {
+            height_of(
+                &stroke_outline(&stroke(
+                    StrokeKind::FixedPen,
+                    points.clone(),
+                    Vec::new(),
+                    pdfnotes_ink::StrokeStyle::fixed_pen(*size).width_pt,
+                ))
+                .vertices,
+            )
+        })
+        .collect();
+    assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
+}

@@ -43,10 +43,15 @@ impl Rgba8 {
 /// Which kind of tool produced a stroke; determines how it is painted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrokeKind {
-    /// Opaque pen stroke.
+    /// Opaque pen stroke with a natural ballpoint profile (gentle taper,
+    /// pressure-modulated width).
     Pen,
     /// Wide, translucent marker stroke.
     Highlighter,
+    /// Constant-width fineliner ("Focused" mode): circular cross-section,
+    /// fixed width from start to end, round caps — clean and uniform,
+    /// suited to tidy notes. No taper and no pressure modulation.
+    FixedPen,
 }
 
 /// One of the three stroke widths offered by the UI.
@@ -119,6 +124,18 @@ impl StrokeStyle {
         Self {
             width_pt: Self::HIGHLIGHTER_WIDTH_PT * size.scale(),
             ..Self::HIGHLIGHTER
+        }
+    }
+
+    /// Base width of the constant-width fineliner in PDF points.
+    pub const FIXED_PEN_WIDTH_PT: f32 = 1.9;
+
+    /// Constant-width fineliner style for the given size preset.
+    pub fn fixed_pen(size: StrokeSize) -> Self {
+        Self {
+            kind: StrokeKind::FixedPen,
+            color: Self::PEN.color,
+            width_pt: Self::FIXED_PEN_WIDTH_PT * size.scale(),
         }
     }
 }

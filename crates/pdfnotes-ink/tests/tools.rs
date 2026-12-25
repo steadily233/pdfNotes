@@ -876,3 +876,27 @@ fn undo_after_page_insertion_keeps_shifted_pages() {
     let pages: Vec<usize> = canvas.strokes().iter().map(|stroke| stroke.page).collect();
     assert_eq!(pages, vec![0, 2]);
 }
+
+#[test]
+fn fixed_pen_tool_draws_constant_width_strokes_in_pen_colour() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_stabilizer_strength(0.0);
+    canvas.set_tool(Tool::FixedPen);
+    canvas.set_size(StrokeSize::Large);
+    let red = pdfnotes_ink::palettes::PEN[2];
+    canvas.set_color(red);
+    canvas.pointer_down_with_pressure(p(10.0, 10.0), Some(0.1), page());
+    canvas.pointer_move(p(40.0, 12.0), page());
+    canvas.pointer_move_with_pressure(p(80.0, 10.0), Some(0.9), page());
+    canvas.pointer_up();
+
+    let stroke = &canvas.strokes()[0];
+    assert_eq!(stroke.style.kind, StrokeKind::FixedPen);
+    assert_eq!(stroke.style.color, red);
+    assert_eq!(
+        stroke.style.width_pt,
+        StrokeStyle::fixed_pen(StrokeSize::Large).width_pt
+    );
+    // A fineliner ignores pressure: no pressures stored, no thinning.
+    assert!(stroke.pressures.is_empty());
+}

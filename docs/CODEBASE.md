@@ -210,7 +210,11 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
   `StrokeStyle::{PEN, HIGHLIGHTER}` (= medium), `StrokeStyle::pen(size)`, `StrokeStyle::highlighter(size)`,
   `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=2.2`,
   `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
-- `Tool { Pen, Highlighter, Eraser, Lasso, Shape }`; `Tool::stroke_style(size)`, `Tool::stroke_kind()`
+- `Tool { Pen, Highlighter, Eraser, Lasso, Shape, FixedPen }`; `Tool::stroke_style(size)`, `Tool::stroke_kind()`
+  (`FixedPen` — the "fineliner"/focused mode — draws a `StrokeKind::FixedPen` stroke with
+  `StrokeStyle::fixed_pen(size)` (base width `FIXED_PEN_WIDTH_PT` 1.9 pt): constant width from start
+  to end, no taper, no pressure modulation (pressures are not stored), round caps; good for tidy
+  notes). Shortcut `F`.
   (`Shape` draws with the pen style/colour at the current size).
 - `shapes` + sharp rendering: shape strokes are committed with `Stroke.sharp = true`; the ribbon
   renderer then draws straight segments with constant width to the corners, clamped miter joins
