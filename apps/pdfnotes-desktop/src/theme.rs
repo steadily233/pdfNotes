@@ -245,7 +245,7 @@ pub fn toolbar_frame(ctx: &egui::Context) -> egui::Frame {
     let p = c(ctx);
     egui::Frame::NONE
         .fill(p.toolbar_fill)
-        .stroke(Stroke::new(1.0, p.toolbar_border))
+        .stroke(Stroke::new(1.0_f32, p.toolbar_border))
         .corner_radius(CornerRadius::same(18))
         .shadow(floating_shadow(ctx))
         .inner_margin(Margin::symmetric(10, 6))
@@ -256,7 +256,7 @@ pub fn popup_frame(ctx: &egui::Context) -> egui::Frame {
     let p = c(ctx);
     egui::Frame::NONE
         .fill(p.toolbar_fill)
-        .stroke(Stroke::new(1.0, p.toolbar_border))
+        .stroke(Stroke::new(1.0_f32, p.toolbar_border))
         .corner_radius(CornerRadius::same(14))
         .shadow(floating_shadow(ctx))
         .inner_margin(Margin::symmetric(14, 12))

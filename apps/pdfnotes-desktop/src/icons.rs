@@ -167,10 +167,10 @@ pub fn color_swatch_button(
         painter.circle_stroke(
             center,
             radius,
-            Stroke::new(1.0, Color32::from_black_alpha(60)),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(60)),
         );
         if selected {
-            painter.circle_stroke(center, radius + 3.0, Stroke::new(2.0, p.accent));
+            painter.circle_stroke(center, radius + 3.0, Stroke::new(2.0_f32, p.accent));
         }
     }
     let response = response.on_hover_text(tooltip);
@@ -205,7 +205,7 @@ pub fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> b
 
 /// Draws `icon` into `rect` with the given color.
 pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
+    let stroke = Stroke::new(1.6_f32, color);
     match icon {
         Icon::Open => {
             let points = vec![
@@ -292,15 +292,15 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             // Fine technical pen: slim barrel + straight needle tip.
             painter.line_segment(
                 [norm(rect, 0.62, 0.28), norm(rect, 0.42, 0.50)],
-                Stroke::new(2.6, color),
+                Stroke::new(2.6_f32, color),
             );
             painter.line_segment(
                 [norm(rect, 0.68, 0.34), norm(rect, 0.76, 0.42)],
-                Stroke::new(1.4, color),
+                Stroke::new(1.4_f32, color),
             );
             painter.add(Shape::line(
                 vec![norm(rect, 0.42, 0.50), norm(rect, 0.20, 0.82)],
-                Stroke::new(1.6, color),
+                Stroke::new(1.6_f32, color),
             ));
             // Small nib tip dot.
             painter.circle_filled(norm(rect, 0.20, 0.82), 1.6, color);
@@ -308,11 +308,11 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Pen => {
             painter.line_segment(
                 [norm(rect, 0.74, 0.24), norm(rect, 0.38, 0.60)],
-                Stroke::new(2.0, color),
+                Stroke::new(2.0_f32, color),
             );
             painter.line_segment(
                 [norm(rect, 0.66, 0.18), norm(rect, 0.82, 0.34)],
-                Stroke::new(1.8, color),
+                Stroke::new(1.8_f32, color),
             );
             painter.add(Shape::convex_polygon(
                 vec![
@@ -327,7 +327,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Marker => {
             painter.line_segment(
                 [norm(rect, 0.76, 0.22), norm(rect, 0.44, 0.54)],
-                Stroke::new(3.2, color),
+                Stroke::new(3.2_f32, color),
             );
             painter.add(Shape::convex_polygon(
                 vec![
@@ -424,11 +424,11 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             );
             painter.line_segment(
                 [norm(rect, 0.34, 0.30), norm(rect, 0.58, 0.30)],
-                Stroke::new(1.1, color),
+                Stroke::new(1.1_f32, color),
             );
             painter.line_segment(
                 [norm(rect, 0.34, 0.42), norm(rect, 0.58, 0.42)],
-                Stroke::new(1.1, color),
+                Stroke::new(1.1_f32, color),
             );
             painter.line_segment([norm(rect, 0.54, 0.80), norm(rect, 0.86, 0.80)], stroke);
         }
@@ -482,7 +482,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     norm(rect, 0.68, 0.52),
                     norm(rect, 0.84, 0.74),
                 ],
-                Stroke::new(1.4, color),
+                Stroke::new(1.4_f32, color),
             ));
             painter.circle_filled(norm(rect, 0.72, 0.34), 2.1, color);
         }
@@ -506,7 +506,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for y in [0.36, 0.50, 0.64] {
                 painter.line_segment(
                     [norm(rect, 0.17, y), norm(rect, 0.29, y)],
-                    Stroke::new(1.2, color),
+                    Stroke::new(1.2_f32, color),
                 );
             }
         }
@@ -519,7 +519,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     rect.center() + vec2(cos * rect.width() * 0.28, sin * rect.height() * 0.28);
                 let outer =
                     rect.center() + vec2(cos * rect.width() * 0.42, sin * rect.height() * 0.42);
-                painter.line_segment([inner, outer], Stroke::new(1.5, color));
+                painter.line_segment([inner, outer], Stroke::new(1.5_f32, color));
             }
         }
         Icon::PageBlank
@@ -535,7 +535,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            let lines = Stroke::new(1.0, color);
+            let lines = Stroke::new(1.0_f32, color);
             match icon {
                 Icon::PageGrid => {
                     for fraction in [0.38, 0.62] {
@@ -622,7 +622,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
 /// Corner arrow pointing left (`mirrored` points it right for redo), like a
 /// "turn back" / "return" arrow.
 fn draw_undo(painter: &Painter, rect: Rect, color: Color32, mirrored: bool) {
-    let stroke = Stroke::new(1.8, color);
+    let stroke = Stroke::new(1.8_f32, color);
     let map = |point: Pos2| -> Pos2 {
         if mirrored {
             pos2(rect.min.x + rect.max.x - point.x, point.y)

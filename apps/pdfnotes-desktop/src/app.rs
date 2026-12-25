@@ -1178,7 +1178,7 @@ impl PreviewApp {
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(p.toolbar_fill)
-                            .stroke(egui::Stroke::new(1.0, p.toolbar_border))
+                            .stroke(egui::Stroke::new(1.0_f32, p.toolbar_border))
                             .corner_radius(egui::CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(12, 6))
                             .show(ui, |ui| {
@@ -1318,11 +1318,11 @@ impl PreviewApp {
                                                 }
                                             }
                                             let stroke = if page == current {
-                                                egui::Stroke::new(2.0, p.accent)
+                                                egui::Stroke::new(2.0_f32, p.accent)
                                             } else if response.hovered() {
-                                                egui::Stroke::new(1.5, p.accent_soft)
+                                                egui::Stroke::new(1.5_f32, p.accent_soft)
                                             } else {
-                                                egui::Stroke::new(1.0, p.toolbar_border)
+                                                egui::Stroke::new(1.0_f32, p.toolbar_border)
                                             };
                                             ui.painter().rect_stroke(
                                                 thumb_rect,
@@ -1634,7 +1634,7 @@ impl PreviewApp {
         ui.painter().rect_stroke(
             rect,
             egui::CornerRadius::same(6),
-            egui::Stroke::new(1.0, p.toolbar_border),
+            egui::Stroke::new(1.0_f32, p.toolbar_border),
             egui::StrokeKind::Inside,
         );
         ui.add_space(2.0);
@@ -1755,7 +1755,7 @@ impl PreviewApp {
                 let title = truncate_title(&tab.title, 24);
                 egui::Frame::NONE
                     .fill(fill)
-                    .stroke(egui::Stroke::new(1.0, border))
+                    .stroke(egui::Stroke::new(1.0_f32, border))
                     .corner_radius(egui::CornerRadius {
                         nw: 9,
                         ne: 9,
@@ -1810,7 +1810,7 @@ impl PreviewApp {
         ui.painter().hline(
             ui.clip_rect().x_range(),
             ui.clip_rect().bottom() - 0.5,
-            egui::Stroke::new(1.0, p.toolbar_border),
+            egui::Stroke::new(1.0_f32, p.toolbar_border),
         );
 
         if toggle_split {
@@ -2705,9 +2705,12 @@ impl PreviewApp {
                                 Some(texture) => {
                                     let selected = page == current;
                                     let stroke = if selected {
-                                        egui::Stroke::new(2.0, theme::c(ui.ctx()).accent)
+                                        egui::Stroke::new(2.0_f32, theme::c(ui.ctx()).accent)
                                     } else {
-                                        egui::Stroke::new(1.0, theme::c(ui.ctx()).toolbar_border)
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            theme::c(ui.ctx()).toolbar_border,
+                                        )
                                     };
                                     ui.painter().add(
                                         theme::page_shadow(ui.ctx())
@@ -2858,7 +2861,7 @@ impl PreviewApp {
                 ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
             let state = &mut self.panes[pane_index].state;
             if (zoom_delta - 1.0).abs() > f32::EPSILON {
-                let anchor = pointer_pos.map_or(rect.center(), |pos| pos);
+                let anchor = pointer_pos.unwrap_or(rect.center());
                 let local = anchor - rect.min;
                 state.zoom_by_at(
                     zoom_delta,
@@ -3164,11 +3167,15 @@ impl PreviewApp {
             return;
         }
         let radius = (ERASER_RADIUS_PT * self.panes[pane_index].state.zoom()).max(8.0);
-        painter.circle_stroke(pos, radius, egui::Stroke::new(1.5, theme::c(ctx).accent));
         painter.circle_stroke(
             pos,
             radius,
-            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(160)),
+            egui::Stroke::new(1.5_f32, theme::c(ctx).accent),
+        );
+        painter.circle_stroke(
+            pos,
+            radius,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(160)),
         );
     }
 
@@ -3859,7 +3866,7 @@ impl PreviewApp {
                 painter.rect_stroke(
                     bounds,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(1.5, p.selection),
+                    egui::Stroke::new(1.5_f32, p.selection),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -3877,7 +3884,7 @@ impl PreviewApp {
                 painter.rect_stroke(
                     bounds,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(1.5, p.selection),
+                    egui::Stroke::new(1.5_f32, p.selection),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -3895,7 +3902,7 @@ impl PreviewApp {
             painter.rect_stroke(
                 egui::Rect::from_center_size(centre, egui::vec2(10.0, 10.0)),
                 egui::CornerRadius::same(2),
-                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
                 egui::StrokeKind::Inside,
             );
         }
@@ -3909,13 +3916,13 @@ impl PreviewApp {
             let handle_pos = to_screen(&handle);
             painter.line_segment(
                 [centre_pos, handle_pos],
-                egui::Stroke::new(1.0, p.selection),
+                egui::Stroke::new(1.0_f32, p.selection),
             );
             painter.circle_filled(handle_pos, 6.0, p.accent);
             painter.circle_stroke(
                 handle_pos,
                 6.0,
-                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
             );
         }
 
@@ -3925,7 +3932,7 @@ impl PreviewApp {
             let screen_points: Vec<egui::Pos2> = points.iter().map(to_screen).collect();
             painter.add(egui::Shape::closed_line(
                 screen_points,
-                egui::Stroke::new(1.5, p.selection),
+                egui::Stroke::new(1.5_f32, p.selection),
             ));
         }
     }
@@ -4173,7 +4180,7 @@ fn settings_choice(
         painter.rect_stroke(
             rect,
             egui::CornerRadius::same(7),
-            egui::Stroke::new(1.0, border),
+            egui::Stroke::new(1.0_f32, border),
             egui::StrokeKind::Inside,
         );
         painter.text(
