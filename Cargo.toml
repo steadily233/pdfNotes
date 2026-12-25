@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "apps/*"]
 # The Android shell is a Gradle project (Kotlin/Compose), not a Cargo crate.
-exclude = ["apps/pdfnotes-android"]
+exclude = ["apps/pdfnotes-android", "apps/pdfnotes-ios"]
 
 [workspace.package]
 version = "0.1.0"
