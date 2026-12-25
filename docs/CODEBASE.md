@@ -72,8 +72,9 @@ docs/CODEBASE.md               this file
 Tests live in `crates/*/tests/` (integration-style, public API only):
 `core_types.rs`, `render_document.rs`, `render_region.rs`, `text_lines.rs`, `preview_cli.rs`, `ops.rs`,
 `png_encode.rs`, `pdf_builder.rs`, `viewer_scroll.rs`, `render_policy.rs`, `geometry.rs`, `outline.rs`,
-`smoothing.rs`, `tools.rs`, `roundtrip.rs`, `pages.rs`, `notebook.rs` (pdfnotes-pdf), `session.rs`
-(pdfnotes-session), `colors.rs`, `pressure.rs`, `partial_eraser.rs`, `lasso_scale.rs`,
+`smoothing.rs`, `tools.rs`, `roundtrip.rs`, `pages.rs`, `notebook.rs` (pdfnotes-pdf), `session.rs`, `page_ops.rs`
+(pdfnotes-session), `delete_reorder.rs` (pdfnotes-pdf), `page_ops.rs` (pdfnotes-viewer),
+`colors.rs`, `pressure.rs`, `partial_eraser.rs`, `lasso_scale.rs`, `lasso_rotate.rs`,
 `highlight_snap.rs` (pdfnotes-ink).
 
 ## 3. Public API (what to call)
@@ -130,6 +131,10 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   `page_rect(i) -> (x, y, w, h)` (viewport-local logical px; `visible_pages()` requires both vertical
   AND horizontal overlap with the viewport, so a page panned sideways out of view is not rendered), `page_at(x, y) -> Option<(page, (px, pt)>`
   (`None` in gaps/outside), `page_to_screen(i, px, py)`, `screen_to_page(i, x, y)`.
+- `delete_page(page)` / `move_page(from, to)` update the page list and the camera: deleting the
+  page in view scrolls to the following one, deleting above the view keeps the content that was
+  at the viewport top there (its page moves up one page height); a move follows the moved page.
+  Out-of-range indices are ignored; deleting the only page is ignored.
 - `RenderKey { page, spec }`, `dpi_for_zoom(zoom, pixels_per_point)` (=`zoom*ppp*72`, clamped to
   18..1200, raised to next multiple of `DPI_STEP=4`), `render_spec_for(..)`,
   `render_spec_for_page(zoom, pixels_per_point, page_size)` (same, but capped down to the highest dpi
@@ -169,6 +174,13 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
   are deep-copied; pdfnotes ink of the selected pages is re-attached as editable `/Ink` annotations
   on the remapped pages). `extract_pages_without_ink` skips the ink. Empty selection ->
   `InvalidSpec`, unknown page -> `PageOutOfRange`.
+- Page deletion & reordering: `delete_page(page) -> Result<()>` removes the page from its
+  page-tree node and decrements the `/Count` of that node and all ancestors (deleting the only
+  page -> `InvalidSpec`; out-of-range -> `PageOutOfRange`); the removed page's annotations are
+  detached (a compact save drops the unused objects). `move_page(from, to) -> Result<()>` (index
+  after the move) rebuilds the page tree as one flat `/Pages` node in the new order — page
+  objects, content streams and annotations are kept (no copying). Session-level `delete_page` /
+  `move_page` write a compact revision so the document stays one clean revision.
 - Page insertion: `PageTemplate { Blank, Grid }`, `GRID_STEP_PT = 14.173228` (5 mm),
   `GRID_LINE_WIDTH_PT = 0.4`. `insert_page_after(after, template) -> Result<usize>`:
   new page with the reference page's `/MediaBox`, inserted as a **sibling of the reference page in
@@ -197,7 +209,10 @@ PDFs), `export_pages(&[usize]) -> Result<Vec<u8>>` (PDF export of a page selecti
 per page), `autosave_at(&Path, now_ms)`, compaction policy (compacts
 when incremental updates have grown the file >50 % + 64 KB over the last compact/open size; no
 re-parse after save),
-`insert_page_after(after, PageTemplate, now_ms) -> Result<usize>` (inserts a blank/grid page, shifts
+`delete_page(page, now_ms) -> Result<()>` (removes the page from the PDF tree, drops its ink and
+shifts later pages' ink up; rebuilds the rasterizer; marks the session dirty — note: this writes a
+compact revision because the page tree changed), `move_page(from, to, now_ms) -> Result<()>` (reorder
+pages, ink follows; also a compact revision), `insert_page_after(after, PageTemplate, now_ms) -> Result<usize>` (inserts a blank/grid page, shifts
 ink via `InkCanvas::insert_page_at`, writes annotations + incremental save, rebuilds the rasterizer
 bytes, marks the session dirty at `now_ms`), `create_notebook(pages, template) -> Result<Session>`
 (in-memory new notebook), `create_notebook_at(path, pages, template) -> Result<Session>` (writes
@@ -318,6 +333,18 @@ one undo step per erase gesture).
   `cancel` drops drawings/lasso, restores a move, leaves erasing as is. `set_tool`/`set_page`
   cancel gestures; leaving lasso or changing page clears the selection. Undo/redo are whole-canvas
   snapshots, capped at `MAX_UNDO` (100).
+  **Lasso rotation**: `rotate_selection(angle_rad, PageSize) -> bool` turns the selected strokes
+  (and images, in 90° steps: the box is turned around its centre and the width/height follow the
+  rotation) around the centre of the selection bounds, clamped to the page, one undo step; and the
+  interactive trio `begin_rotate()`, `rotate_gesture(angle_rad, PageSize)` (live, absolute angle
+  relative to the gesture snapshot), `end_rotate()` / `cancel_rotate()` mirror the scale gesture.
+  **Page management**: `InkCanvas::delete_page_at(index)` drops the ink of that page, shifts the
+  later pages up one (and rewrites undo/redo the same way); `move_page(from, to)` remaps the page
+  index of every stroke and image (and the active page) for a reorder.
+  **Highlighter live preview**: `active_preview() -> Vec<Stroke>` returns the strokes the current
+  gesture would commit — for a highlighter over text that is already the snapped straight
+  highlight(s) per touched text line (a free stroke keeps its raw shape); the desktop paints
+  these instead of the raw active stroke.
 
 `pdfnotes-desktop` (binary, GUI only — logic lives in `pdfnotes-viewer`/`ink`/`session`/`pdf`):
 - `pdfnotes-desktop [file.pdf]`. UI: full-window canvas (pages with soft shadows), floating rounded
@@ -411,9 +438,19 @@ one undo step per erase gesture).
   strokes snap to the touched text lines. Gestures track `drag_pane`; one pane owns a drag at a
   time. Ink is committed and `session.sync` runs on release; the session debounces autosave (15 s
   after the last edit).
+- **Page management UI**: Settings → Delete page (trash page icon), Move up / Move down
+  (disabled at the ends of the document); the page sidebar rows also show ↑ / ↓ / ✕ buttons for the
+  page under the pointer (and the current page). Deleting the only page is disabled. Each action
+  rebuilds the viewer states (`rebuild_pane_viewers`), clears render textures/tiles and thumbnails,
+  respawns the tab's render worker and saves the change immediately ("Page deleted"/"Page moved").
+- **Lasso rotation**: the selection has two handles — the bottom-right scale handle and a ring
+  handle above the top edge (offset `ROTATE_HANDLE_OFFSET_PT` 26 pt, joined to the selection centre
+  by a thin stem). Dragging the ring rotates the selection around its centre (`DragMode::Rotate`
+  with the pointer's angle at the press as the origin), live via `InkCanvas::rotate_gesture`.
+  Threshold 12 px like the scale handle.
 - Persistence: each tab's `Session` writes its own PDF (incremental, atomic temp+rename, no sidecar
   files) — Cmd/Ctrl+S, autosave, on quit and on window close (`close_requested` / `on_exit`).
-  Short-lived status pill "Saved"/"Autosaved"/"Page added"/"Notebook created".
+  Short-lived status pill "Saved"/"Autosaved"/"Page added"/"Page deleted"/"Page moved"/"Notebook created".
 
 `pdfnotes-testkit` (dev only): `PdfBuilder::new().page(PageSpec::with_content(w_pt, h_pt, stream).rotate(Rotation::Clockwise90)).build() -> Vec<u8>`.
 Object numbering: 1 catalog, 2 pages, page i = `3+2i`, its content = `4+2i`. Empty builder yields one blank 595x842 page.

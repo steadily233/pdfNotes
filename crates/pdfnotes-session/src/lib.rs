@@ -320,6 +320,58 @@ impl Session {
         Ok(new_index)
     }
 
+    /// Deletes the page at zero-based `page`.
+    ///
+    /// The page leaves the PDF page tree; the strokes and images of that page
+    /// are removed and the ink of the later pages moves down one page. The
+    /// rasterizer is rebuilt from the updated bytes and the session is marked
+    /// dirty at `now_ms` so the shell writes the change to disk.
+    pub fn delete_page(&mut self, page: usize, now_ms: u64) -> Result<()> {
+        self.annotated.delete_page(page)?;
+        self.ink.delete_page_at(page);
+        self.annotated.write_annotations(self.ink.strokes())?;
+        self.annotated.write_images(self.ink.images())?;
+        let bytes = self.annotated.save_compact()?;
+        self.pdf = Arc::new(PdfDocument::open(bytes.clone())?);
+        self.bytes = bytes;
+        self.compact_baseline_len = self.bytes.len();
+        self.last_save_incremental = false;
+        self.synced_revision = self.ink.revision();
+        self.ink
+            .set_page(self.ink.page().min(self.page_count().saturating_sub(1)));
+        self.dirty = true;
+        self.last_edit_ms = Some(now_ms);
+        Ok(())
+    }
+
+    /// Moves the page at zero-based index `from` to index `to` (the index it
+    /// has after the move). The ink of every page follows its page.
+    ///
+    /// The rasterizer is rebuilt from the updated bytes and the session is
+    /// marked dirty at `now_ms` so the shell writes the change to disk.
+    pub fn move_page(&mut self, from: usize, to: usize, now_ms: u64) -> Result<()> {
+        self.annotated.move_page(from, to)?;
+        self.ink.move_page(from, to);
+        self.annotated.write_annotations(self.ink.strokes())?;
+        self.annotated.write_images(self.ink.images())?;
+        // A reorder restructures the page tree: write a compact revision (one
+        // clean revision, no stale page-tree node in the `/Prev` chain).
+        let bytes = self.annotated.save_compact()?;
+        self.pdf = Arc::new(PdfDocument::open(bytes.clone())?);
+        self.bytes = bytes;
+        self.compact_baseline_len = self.bytes.len();
+        self.last_save_incremental = false;
+        self.synced_revision = self.ink.revision();
+        if self.ink.page() == from {
+            self.ink.set_page(to);
+        } else if self.ink.page() == to {
+            self.ink.set_page(from);
+        }
+        self.dirty = true;
+        self.last_edit_ms = Some(now_ms);
+        Ok(())
+    }
+
     /// Runs the autosave check for `now_ms` and writes to `path` if due.
     /// Returns `true` when the file was written.
     pub fn autosave_at(&mut self, path: &Path, now_ms: u64) -> Result<bool> {

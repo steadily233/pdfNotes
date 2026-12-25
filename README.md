@@ -51,15 +51,17 @@ highlighter, round caps. Committed ink is rasterized into a per-page texture (ve
 with incremental dirty-region updates so drawing stays smooth regardless of stroke count.
 
 GUI controls: the document scrolls continuously through all pages. Tools `P` pen,
-`H` marker, `E` eraser, `L` lasso; pen/marker have three sizes (toolbar S/M/L dots);
-strokes are stabilized while drawing and smoothed on commit. Lasso selects strokes,
-drag a selected stroke to move it, `Del`/`Backspace` deletes the selection, `Esc`
-cancels/deselects, `Cmd/Ctrl+Z` undo, `Shift+Cmd/Ctrl+Z` redo. Navigation: `↑/↓`
-scroll, `←/→`/`PgUp`/`PgDn` pages, `Home`/`End` first/last, `+`/`-` zoom, `0` fit
-width, `1` 100 %, `Cmd/Ctrl+O` open, `Cmd/Ctrl+Q` quit. Mouse: wheel scrolls,
-pinch/`Ctrl`+scroll zooms, dragging on a page draws/erases/selects, dragging on the
-grey margin pans; PDFs can also be dropped onto the window. Annotations are currently
-kept in memory only.
+`F` fineliner, `H` marker, `E` eraser, `L` lasso, `S` shape; pen/marker have three sizes
+(toolbar S/M/L dots); strokes are stabilized while drawing and smoothed on commit.
+Lasso selects strokes, drag a selected stroke to move it, the corner handle scales it,
+the ring handle above the selection rotates it, `Del`/`Backspace` deletes the selection,
+`Esc` cancels/deselects, `Cmd/Ctrl+Z` undo, `Shift+Cmd/Ctrl+Z` redo. Page management:
+Settings → Delete page, Move up / Move down (also ↑ ↓ ✕ on the sidebar rows).
+Navigation: `↑/↓` scroll, `←/→`/`PgUp`/`PgDn` pages, `Home`/`End` first/last, `G` page
+jump, `+`/`-` zoom, `0` fit width, `1` 100 %, `Cmd/Ctrl+O` open, `Cmd/Ctrl+Q` quit.
+Mouse: wheel scrolls, pinch/`Ctrl`+scroll zooms, dragging on a page draws/erases/selects,
+dragging on the grey margin pans; PDFs can also be dropped onto the window. Annotations
+are saved inside the PDF (Cmd/Ctrl+S, autosave 15 s after the last edit, on quit/close).
 
 ## Layout
 

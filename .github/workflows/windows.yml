@@ -13,12 +13,14 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Tests (Windows)
+        run: cargo test --workspace
       - name: Build (Windows x64)
         run: cargo build --release -p pdfnotes-desktop --target x86_64-pc-windows-msvc
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: pdfnotes-desktop-windows-x64
           path: target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe

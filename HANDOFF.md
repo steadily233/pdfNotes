@@ -15,6 +15,28 @@ working ink tools (pen/highlighter/eraser incl. partial-split/lasso move+scale, 
 stabiliser, pressure API), **persistent** — ink is stored inside the PDF as native `/Ink`
 annotations (`pdfnotes-pdf`) and autosaved (`pdfnotes-session`), plus a headless PNG preview CLI.
 
+### Latest change: page management, lasso rotation, highlighter live preview, CI
+
+- **Lasso rotation**: `InkCanvas::rotate_selection(angle, PageSize)` + interactive
+  `begin_rotate/rotate_gesture/end_rotate/cancel_rotate` (rotation around the selection centre,
+  page-clamped, one undo step; images rotate in 90° steps so width/height follow). Desktop: a ring
+  handle above the selection (offset 26 pt + stem), `DragMode::Rotate`.
+- **Page deletion & reordering**: `AnnotatedPdf::delete_page(page)` / `move_page(from, to)` (page-tree
+  surgery; annotations follow; deleted page's annotations detached), `Session::delete_page(page, now)`
+  / `move_page(from, to, now)` (compact revision, rasters rebuilt, ink remapped via
+  `InkCanvas::delete_page_at` / `move_page`), `ViewerState::delete_page` / `move_page` (camera
+  follows the content). Desktop: Settings → Delete page (trash-page icon), Move up / Move down;
+  sidebar rows show ↑ ↓ ✕ for the hovered/current page; `rebuild_pane_viewers` rebuilds the panes,
+  render workers, textures/tiles and thumbnails; actions save immediately.
+- **Highlighter live-snap preview**: `InkCanvas::active_preview()` returns the snapped highlight
+  strokes a highlighter over text would commit; `paint_ink_overlays` paints them while dragging.
+- **CI**: new `.github/workflows/ci.yml` (fmt + clippy `-D warnings` + tests on ubuntu/macos/windows;
+  Linux windowing deps for eframe); `windows.yml` runs the tests too and uses checkout@v5 /
+  upload-artifact@v5.
+- Tests: 429 (new `crates/pdfnotes-ink/tests/lasso_rotate.rs`, `pdfnotes-pdf/tests/delete_reorder.rs`,
+  `pdfnotes-session/tests/page_ops.rs`, `pdfnotes-viewer/tests/page_ops.rs`, plus three live-preview
+  tests in `highlight_snap.rs`).
+
 ### Engine fixes (parallel agent)
 
 Scope: deep-zoom sharpness (ink + page content) and highlighter snapping to text lines. Files touched:
@@ -457,18 +479,22 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
 - [x] Zoom anchored at the cursor position instead of the viewport centre: `ViewerState::zoom_at(zoom, x, y)` / `zoom_by_at(factor, x, y)` (content point under the viewport-local point stays fixed), app uses the hovered pointer for wheel/pinch/ctrl+scroll zoom.
 - [x] Horizontal scrollbar (bottom, drag) and thin vertical scrollbar (right) when content overflows (`paint_scrollbar_bars`), Shift+wheel pans horizontally, wheel `scroll.x` still pans; `max_pan_x()/max_scroll_pt()` provide the ranges. Optional per-page FitWidth for mixed page sizes still open.
 - [x] "Scroll to page N" input: clicking the toolbar `n / m` indicator or pressing `G` opens an inline page-jump field (Enter jumps, Esc cancels). Page thumbnails / overlay still open.
+- [x] Page deletion & reordering (`AnnotatedPdf::delete_page` / `move_page`, `Session::delete_page` /
+  `move_page`, `ViewerState::delete_page` / `move_page`, `InkCanvas::delete_page_at` / `move_page`):
+  Settings → Delete page / Move up / Move down and sidebar row buttons ↑ ↓ ✕; the ink and the page
+  size follow the page.
 - [ ] Page thumbnails / page overlay (not done).
 - [x] Loading placeholder improved: shimmering band + "Rendering page N…" caption (`paint_loading_placeholder`). Empty state unchanged (caption + folder button).
 
 ### Ink quality
 - [x] Pressure API in the model: `pointer_down_with_pressure` / `pointer_move_with_pressure(point, Option<f32>, PageSize)` feeding `Stroke.pressures` (clamped, NaN ignored, smoothed; falls back to speed simulation when no real pressure). Desktop forwards `egui::Event::Touch { force }` when present. Palm rejection and prediction (`coalescedTouches`/`predictedTouches`) still open (need mobile shells).
-- [x] Highlighter multiply: PDF appearance uses ExtGState `/BM /Multiply` + `/ca alpha` (renders in hayro/PDFKit/Chrome); desktop preview still alpha-blends (egui has no blend modes). Optional roughness / taper tuning still open. `StrokeStyle` per-tool defaults exist via `palettes` + `StrokeSize`.
-- [x] Partial-stroke eraser mode (`EraserMode::Partial`, toolbar "Split" toggle) and lasso scale (selection corner handle, `begin_scale/scale_gesture/end_scale`). Rotation handles still open; multi-select via freehand polygon already exists.
+- [x] Highlighter multiply: PDF appearance uses ExtGState `/BM /Multiply` + `/ca alpha` (renders in hayro/PDFKit/Chrome); desktop preview still alpha-blends (egui has no blend modes). Optional roughness / taper tuning still open. `StrokeStyle` per-tool defaults exist via `palettes` + `StrokeSize`. Live-snap preview: `InkCanvas::active_preview()` returns the snapped highlights while dragging (`paint_ink_overlays` paints them).
+- [x] Partial-stroke eraser mode (`EraserMode::Partial`, toolbar "Split" toggle) and lasso scale (selection corner handle, `begin_scale/scale_gesture/end_scale`). Lasso rotation handle above the selection (`begin_rotate/rotate_gesture/end_rotate`, `rotate_selection`), images rotate in 90° steps. Multi-select via freehand polygon already exists.
 
 ### Mobile / distribution (needs toolchains)
 - [ ] `notes-ffi` crate (UniFFI) exposing `PdfDocument`, `ViewerState`, `InkCanvas`, open/save.
 - [ ] Android app (Kotlin/Compose shell, SAF import, `MotionEvent` input, Vulkan/GLES canvas via wgpu or egui) with `cargo-ndk`; iOS app (SwiftUI shell, PencilKit/Core Graphics capture, Metal) with Xcode + `aarch64-apple-ios`/`aarch64-apple-ios-sim` targets.
-- [ ] CI matrix / release packaging, large-PDF performance pass, fuzzing of the PDF parser, golden-image tests.
+- [x] CI matrix (`.github/workflows/ci.yml`: fmt + clippy + tests on ubuntu/macos/windows; `windows.yml` also runs the tests), release packaging still open, large-PDF performance pass, fuzzing of the PDF parser, golden-image tests.
 
 ### Docs / repo hygiene
 - [ ] Keep `docs/CODEBASE.md`, `README.md`, `HANDOFF.md` updated on each milestone; refresh test counts.

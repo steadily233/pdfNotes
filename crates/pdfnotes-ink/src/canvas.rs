@@ -138,6 +138,15 @@ struct ScaleGesture {
     centre: (f32, f32),
 }
 
+/// State of an interactive rotate gesture (the selection turns around the
+/// centre of its bounding box; angles are absolute, relative to the snapshot).
+#[derive(Debug, Clone, PartialEq)]
+struct RotateGesture {
+    snapshot: HistoryEntry,
+    selection: Vec<StrokeId>,
+    centre: (f32, f32),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Interaction {
     Idle,
@@ -207,6 +216,9 @@ pub struct InkCanvas {
     /// Snapshot + pivot of an interactive scale gesture (see
     /// [`InkCanvas::begin_scale`]).
     scale_gesture: Option<ScaleGesture>,
+    /// Snapshot + pivot of an interactive rotate gesture (see
+    /// [`InkCanvas::begin_rotate`]).
+    rotate_gesture: Option<RotateGesture>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     /// Text lines of the current page (see [`InkCanvas::set_text_lines`]):
@@ -236,6 +248,7 @@ impl InkCanvas {
             interaction: Interaction::Idle,
             gesture_snapshot: None,
             scale_gesture: None,
+            rotate_gesture: None,
             undo: Vec::new(),
             redo: Vec::new(),
             text_lines: Vec::new(),
@@ -421,6 +434,75 @@ impl InkCanvas {
         self.revision += 1;
     }
 
+    /// Deletes the page at `index` (zero-based): strokes and images of that
+    /// page are dropped, later pages shift up one, and the undo/redo history
+    /// is rewritten the same way (undo does not bring a deleted page's ink
+    /// back, since the page itself is gone).
+    ///
+    /// Cancels the active gesture, clears the selection and bumps
+    /// [`InkCanvas::revision`] (the document changed).
+    pub fn delete_page_at(&mut self, index: usize) {
+        self.abort_interaction();
+        self.selection.clear();
+        self.scale_gesture = None;
+        self.strokes.retain(|stroke| stroke.page != index);
+        self.strokes.iter_mut().for_each(|stroke| {
+            if stroke.page > index {
+                stroke.page -= 1;
+            }
+        });
+        self.images.retain(|image| image.page != index);
+        self.images.iter_mut().for_each(|image| {
+            if image.page > index {
+                image.page -= 1;
+            }
+        });
+        delete_page_in_history(&mut self.undo, index);
+        delete_page_in_history(&mut self.redo, index);
+        if self.page > index {
+            self.page -= 1;
+        }
+        self.text_lines.clear();
+        self.revision += 1;
+    }
+
+    /// Moves the page at index `from` to index `to` (its index after the
+    /// move): the ink and the undo/redo history follow their pages, the active
+    /// page keeps showing the same document page.
+    ///
+    /// Cancels the active gesture, clears the selection and bumps
+    /// [`InkCanvas::revision`] (the document changed).
+    pub fn move_page(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        self.abort_interaction();
+        self.selection.clear();
+        self.scale_gesture = None;
+        let remap = |page: usize| -> usize {
+            if page == from {
+                to
+            } else if from < to && page > from && page <= to {
+                page - 1
+            } else if to < from && page < from && page >= to {
+                page + 1
+            } else {
+                page
+            }
+        };
+        for stroke in &mut self.strokes {
+            stroke.page = remap(stroke.page);
+        }
+        for image in &mut self.images {
+            image.page = remap(image.page);
+        }
+        move_page_in_history(&mut self.undo, from, to);
+        move_page_in_history(&mut self.redo, from, to);
+        self.page = remap(self.page);
+        self.text_lines.clear();
+        self.revision += 1;
+    }
+
     /// Replaces the whole canvas content with external strokes (for example
     /// annotations loaded from a PDF).
     ///
@@ -466,11 +548,30 @@ impl InkCanvas {
     }
 
     /// The stroke currently being drawn, for live preview.
+    ///
+    /// A highlighter drawn over text already shows the snapped highlight(s)
+    /// that releasing would commit (a free stroke keeps its raw shape).
     pub fn active_stroke(&self) -> Option<&Stroke> {
         match &self.interaction {
             Interaction::Drawing { stroke, .. } => Some(stroke),
             _ => None,
         }
+    }
+
+    /// All strokes of the live preview: the active stroke, or for a
+    /// highlighter over text one straight highlight per touched text line
+    /// (the exact strokes [`InkCanvas::pointer_up`] will commit).
+    pub fn active_preview(&self) -> Vec<Stroke> {
+        let Some(stroke) = self.active_stroke() else {
+            return Vec::new();
+        };
+        if stroke.style.kind == StrokeKind::Highlighter && !self.text_lines.is_empty() {
+            let snapped = snap_highlighter_to_lines(stroke, &self.text_lines);
+            if !snapped.is_empty() {
+                return snapped;
+            }
+        }
+        vec![stroke.clone()]
     }
 
     /// The shape currently being dragged (page points, for live preview), or
@@ -1001,6 +1102,121 @@ impl InkCanvas {
             self.images = gesture.snapshot.images;
             self.revision += 1;
         }
+    }
+
+    /// Starts an interactive rotate gesture: records the current state and
+    /// the pivot (centre of the selection bounds). Call
+    /// [`InkCanvas::rotate_gesture`] while dragging, then
+    /// [`InkCanvas::end_rotate`] (one undo step) or [`InkCanvas::cancel_rotate`].
+    ///
+    /// Does nothing when nothing is selected.
+    pub fn begin_rotate(&mut self) {
+        let Some((min_x, min_y, max_x, max_y)) = self.selection_bounds() else {
+            return;
+        };
+        let mut selection: Vec<StrokeId> = self
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.page == self.page && self.selection.contains(&stroke.id))
+            .map(|stroke| stroke.id)
+            .collect();
+        selection.extend(
+            self.images
+                .iter()
+                .filter(|image| image.page == self.page && self.selection.contains(&image.id))
+                .map(|image| image.id),
+        );
+        self.rotate_gesture = Some(RotateGesture {
+            snapshot: self.snapshot(),
+            selection,
+            centre: ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0),
+        });
+    }
+
+    /// Applies an absolute rotation `angle` (radians, clockwise on screen)
+    /// relative to the gesture's start snapshot (live preview, no undo step
+    /// yet). Does nothing without an active gesture.
+    pub fn rotate_gesture(&mut self, angle: f32, page_size: PageSize) {
+        if !angle.is_finite() {
+            return;
+        }
+        let Some(gesture) = self.rotate_gesture.clone() else {
+            return;
+        };
+        let mut entry = gesture.snapshot.clone();
+        rotate_entry(
+            &mut entry,
+            &gesture.selection,
+            gesture.centre,
+            angle,
+            page_size,
+        );
+        if entry.strokes != self.strokes || entry.images != self.images {
+            self.strokes = entry.strokes;
+            self.images = entry.images;
+            self.revision += 1;
+        }
+    }
+
+    /// Ends the interactive rotate gesture, recording one undo step if the
+    /// selection changed. Does nothing without an active gesture.
+    pub fn end_rotate(&mut self) {
+        if let Some(gesture) = self.rotate_gesture.take()
+            && (gesture.snapshot.strokes != self.strokes || gesture.snapshot.images != self.images)
+        {
+            self.push_undo_entry(gesture.snapshot);
+        }
+    }
+
+    /// Cancels the interactive rotate gesture and restores the strokes.
+    pub fn cancel_rotate(&mut self) {
+        if let Some(gesture) = self.rotate_gesture.take() {
+            self.strokes = gesture.snapshot.strokes;
+            self.images = gesture.snapshot.images;
+            self.revision += 1;
+        }
+    }
+
+    /// Rotates the selected strokes and images by `angle` radians (clockwise
+    /// on screen) around the centre of their bounding box, clamped to the page
+    /// area (`page_size`). One undo step.
+    ///
+    /// Returns `false` when nothing is selected or `angle` is not finite.
+    /// Images are rotated in 90° steps: the bounding box is turned around the
+    /// centre and the width/height follow the rotation (an image has no
+    /// rotation attribute of its own in the PDF annotation).
+    pub fn rotate_selection(&mut self, angle: f32, page_size: PageSize) -> bool {
+        if !angle.is_finite() {
+            return false;
+        }
+        let Some((min_x, min_y, max_x, max_y)) = self.selection_bounds() else {
+            return false;
+        };
+        let centre = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+        let selection: Vec<StrokeId> = self
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.page == self.page && self.selection.contains(&stroke.id))
+            .map(|stroke| stroke.id)
+            .collect::<Vec<_>>();
+        let mut selection = selection;
+        selection.extend(
+            self.images
+                .iter()
+                .filter(|image| image.page == self.page && self.selection.contains(&image.id))
+                .map(|image| image.id),
+        );
+        let snapshot = self.snapshot();
+        let mut entry = snapshot.clone();
+        rotate_entry(&mut entry, &selection, centre, angle, page_size);
+        if entry.strokes == self.strokes && entry.images == self.images {
+            return false;
+        }
+        self.strokes = entry.strokes;
+        self.images = entry.images;
+        self.revision += 1;
+        self.push_undo_entry(snapshot);
+        true
     }
 
     /// Scales the selected strokes uniformly around the centre of their
@@ -1725,5 +1941,106 @@ fn shift_pages_in_history(history: &mut [HistoryEntry], index: usize) {
                 image.page += 1;
             }
         }
+    }
+}
+
+/// Drops the ink of page `index` from every history snapshot and shifts the
+/// later pages up one.
+fn delete_page_in_history(history: &mut [HistoryEntry], index: usize) {
+    for snapshot in history {
+        snapshot.strokes.retain(|stroke| stroke.page != index);
+        snapshot.strokes.iter_mut().for_each(|stroke| {
+            if stroke.page > index {
+                stroke.page -= 1;
+            }
+        });
+        snapshot.images.retain(|image| image.page != index);
+        snapshot.images.iter_mut().for_each(|image| {
+            if image.page > index {
+                image.page -= 1;
+            }
+        });
+    }
+}
+
+/// Moves page `from` to `to` (its index after the move) in every history
+/// snapshot.
+fn move_page_in_history(history: &mut [HistoryEntry], from: usize, to: usize) {
+    let remap = |page: usize| -> usize {
+        if page == from {
+            to
+        } else if from < to && page > from && page <= to {
+            page - 1
+        } else if to < from && page < from && page >= to {
+            page + 1
+        } else {
+            page
+        }
+    };
+    for snapshot in history {
+        for stroke in &mut snapshot.strokes {
+            stroke.page = remap(stroke.page);
+        }
+        for image in &mut snapshot.images {
+            image.page = remap(image.page);
+        }
+    }
+}
+
+/// Rotates the selected strokes and images of `entry` by `angle` radians
+/// (clockwise on screen, y down) around `centre`, clamping the result to the
+/// page. Images are turned in 90° steps: the box is rotated around its centre
+/// and the width/height follow the rotation.
+fn rotate_entry(
+    entry: &mut HistoryEntry,
+    selection: &[StrokeId],
+    centre: (f32, f32),
+    angle: f32,
+    page_size: PageSize,
+) {
+    let (sin, cos) = angle.sin_cos();
+    let cx = centre.0;
+    let cy = centre.1;
+    for stroke in &mut entry.strokes {
+        if !selection.contains(&stroke.id) {
+            continue;
+        }
+        stroke.points = stroke
+            .points
+            .iter()
+            .map(|point| {
+                let dx = point.x - cx;
+                let dy = point.y - cy;
+                InkPoint::new(cx + dx * cos - dy * sin, cy + dx * sin + dy * cos).clamped(page_size)
+            })
+            .collect();
+    }
+    let quarter_turns_exact = angle / std::f32::consts::FRAC_PI_2;
+    let quarter_turns = quarter_turns_exact.round();
+    let quarter_turns_valid = (quarter_turns_exact - quarter_turns).abs() < 1e-4;
+    for image in &mut entry.images {
+        if !selection.contains(&image.id) {
+            continue;
+        }
+        let (old_w, old_h) = (image.width_pt, image.height_pt);
+        let image_centre = (image.origin.x + old_w / 2.0, image.origin.y + old_h / 2.0);
+        let (dx, dy) = (image_centre.0 - cx, image_centre.1 - cy);
+        let new_centre = (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+        let (new_w, new_h) = if quarter_turns_valid && (quarter_turns as i64).rem_euclid(2) == 1 {
+            (old_h, old_w)
+        } else {
+            (old_w, old_h)
+        };
+        let width = new_w.min(page_size.width_pt());
+        let height = new_h.min(page_size.height_pt());
+        let origin = InkPoint::new(new_centre.0 - width / 2.0, new_centre.1 - height / 2.0);
+        image.width_pt = width;
+        image.height_pt = height;
+        image.origin = InkPoint::new(
+            origin.x.clamp(0.0, (page_size.width_pt() - width).max(0.0)),
+            origin
+                .y
+                .clamp(0.0, (page_size.height_pt() - height).max(0.0)),
+        );
     }
 }

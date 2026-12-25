@@ -324,6 +324,78 @@ impl ViewerState {
         }
     }
 
+    /// Deletes the page at zero-based `page` from the viewer's page list.
+    ///
+    /// The scroll offset follows the page that was at the top of the viewport:
+    /// after deleting a page above the view, that same content is still at the
+    /// viewport top (its page has moved up one page height). Out-of-range
+    /// indices are ignored, and so is deleting the only page (a viewer always
+    /// has a page). The active zoom mode is kept.
+    pub fn delete_page(&mut self, page: usize) {
+        if page >= self.pages.len() || self.pages.len() <= 1 {
+            return;
+        }
+        // The page whose content is at the viewport top, and how far into it
+        // we are (0 = its top edge is at the viewport top).
+        let anchor = self.page_at_top();
+        let anchor_top = self.page_tops_pt.get(anchor).copied().unwrap_or(0.0);
+        let offset = (self.scroll_pt - anchor_top).max(0.0);
+        let anchor_page = if anchor == page {
+            // The content in view is deleted: the following page takes its
+            // place (or the previous page when the last one was deleted).
+            page.min(self.pages.len() - 2)
+        } else if anchor > page {
+            anchor - 1
+        } else {
+            anchor
+        };
+        self.pages.remove(page);
+        self.relayout();
+        let new_top = self.page_tops_pt.get(anchor_page).copied().unwrap_or(0.0);
+        self.scroll_pt = new_top + if anchor == page { 0.0 } else { offset };
+        self.clamp_scroll();
+        self.clamp_pan_x();
+    }
+
+    /// Moves the page at zero-based index `from` to index `to` (the index it
+    /// has after the move). Out-of-range indices and no-op moves are ignored.
+    ///
+    /// The scroll position follows the moved page so the view stays on the
+    /// same content.
+    pub fn move_page(&mut self, from: usize, to: usize) {
+        if from >= self.pages.len() || to >= self.pages.len() || from == to {
+            return;
+        }
+        let current = self.current_page();
+        let page = self.pages.remove(from);
+        self.pages.insert(to, page);
+        self.relayout();
+        let target = if current == from {
+            to
+        } else if from < to && current > from && current <= to {
+            current - 1
+        } else if to < from && current < from && current >= to {
+            current + 1
+        } else {
+            current
+        };
+        self.goto_page(target.min(self.page_count() - 1));
+    }
+
+    /// The page that contains the viewport top (or the current page when the
+    /// scroll offset is in the gap above the current page).
+    fn page_at_top(&self) -> usize {
+        let mut last = 0usize;
+        for (index, &top) in self.page_tops_pt.iter().enumerate() {
+            if top <= self.scroll_pt {
+                last = index;
+            } else {
+                break;
+            }
+        }
+        last
+    }
+
     /// Zero-based index of the page with the largest visible area.
     pub fn current_page(&self) -> usize {
         let mut best = (0usize, f32::NEG_INFINITY);
@@ -410,6 +482,21 @@ impl ViewerState {
         }
         let centre_content = self.scroll_pt + (self.viewport.1 / 2.0) / old_zoom;
         self.scroll_pt = centre_content - (self.viewport.1 / 2.0) / new_zoom;
+    }
+
+    /// Recomputes the page top offsets / content height / max page width after
+    /// the page list changed (delete/move).
+    fn relayout(&mut self) {
+        self.page_tops_pt.clear();
+        let mut cursor = 0.0;
+        let mut max_page_width_pt: f32 = 0.0;
+        for page in &self.pages {
+            self.page_tops_pt.push(cursor);
+            cursor += page.height_pt() + PAGE_GAP_PT;
+            max_page_width_pt = max_page_width_pt.max(page.width_pt());
+        }
+        self.content_height_pt = (cursor - PAGE_GAP_PT).max(0.0);
+        self.max_page_width_pt = max_page_width_pt;
     }
 
     fn clamp_scroll(&mut self) {

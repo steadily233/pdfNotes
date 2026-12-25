@@ -51,6 +51,8 @@ pub enum Icon {
     Trash,
     /// Page with a plus (insert a new page).
     AddPage,
+    /// Page with a minus (delete the current page).
+    DeletePage,
     /// Gear (settings menu).
     Settings,
     /// Tray with an up arrow (export).
@@ -353,6 +355,25 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             painter.line_segment([norm(rect, 0.43, 0.42), norm(rect, 0.43, 0.72)], stroke);
             painter.line_segment([norm(rect, 0.57, 0.42), norm(rect, 0.57, 0.72)], stroke);
+        }
+        Icon::DeletePage => {
+            // A small page with a minus badge at its leader corner.
+            let page = Rect::from_min_max(norm(rect, 0.24, 0.14), norm(rect, 0.68, 0.80));
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment(
+                [norm(rect, 0.34, 0.30), norm(rect, 0.58, 0.30)],
+                Stroke::new(1.1, color),
+            );
+            painter.line_segment(
+                [norm(rect, 0.34, 0.42), norm(rect, 0.58, 0.42)],
+                Stroke::new(1.1, color),
+            );
+            painter.line_segment([norm(rect, 0.54, 0.80), norm(rect, 0.86, 0.80)], stroke);
         }
         Icon::AddPage => {
             painter.add(Shape::closed_line(

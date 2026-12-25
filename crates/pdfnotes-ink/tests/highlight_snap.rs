@@ -247,3 +247,93 @@ fn snapping_preserves_the_style_and_colour() {
         StrokeStyle::highlighter(StrokeSize::Medium).width_pt
     );
 }
+
+#[test]
+fn the_active_highlighter_preview_is_already_snapped_to_a_touched_line() {
+    let mut canvas = highlighter_canvas();
+    // Dragging loosely across the first line: while the pointer is still
+    // down, the preview already shows the snapped highlight.
+    canvas.pointer_down(p(100.0, 104.0), page());
+    canvas.pointer_move(p(180.0, 106.0), page());
+    canvas.pointer_move(p(250.0, 103.0), page());
+
+    let preview = canvas.active_preview();
+    assert_eq!(preview.len(), 1, "one touched line -> one highlight");
+    let highlight = &preview[0];
+    assert_eq!(highlight.style.kind, StrokeKind::Highlighter);
+    assert!(highlight.sharp, "snapped preview uses butt caps");
+    for point in &highlight.points {
+        assert_close(point.y, 105.0, "preview snapped y");
+    }
+    let min_x = highlight
+        .points
+        .iter()
+        .map(|point| point.x)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = highlight
+        .points
+        .iter()
+        .map(|point| point.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_close(min_x, 72.0 - 2.0, "preview left end");
+    assert_close(max_x, 300.0 + 2.0, "preview right end");
+
+    canvas.pointer_up();
+    assert_eq!(canvas.strokes().len(), 1);
+    assert_eq!(canvas.strokes()[0].points, highlight.points);
+    assert!(canvas.active_preview().is_empty());
+}
+
+#[test]
+fn the_highlighter_preview_touching_two_lines_shows_both() {
+    let mut canvas = highlighter_canvas();
+    canvas.pointer_down(p(100.0, 104.0), page());
+    canvas.pointer_move(p(180.0, 125.0), page());
+
+    let preview = canvas.active_preview();
+    assert_eq!(preview.len(), 2, "two touched lines -> two highlights");
+    assert_close(preview[0].points[0].y, 105.0, "first line");
+    assert_close(preview[1].points[0].y, 125.0, "second line");
+    canvas.cancel();
+}
+
+#[test]
+fn the_highlighter_preview_far_from_text_stays_free() {
+    let mut canvas = highlighter_canvas();
+    canvas.pointer_down(p(100.0, 500.0), page());
+    canvas.pointer_move(p(200.0, 505.0), page());
+
+    let preview = canvas.active_preview();
+    assert_eq!(preview.len(), 1);
+    assert!(!preview[0].sharp);
+    assert!(preview[0].points.iter().any(|point| point.y > 450.0));
+
+    // Dragging the free stroke up to the text line (the stabilised stroke
+    // must actually reach it; start a fresh gesture at the line so the whole
+    // stroke is near it) snaps the preview to that line.
+    canvas.cancel();
+    canvas.pointer_down(p(100.0, 104.0), page());
+    canvas.pointer_move(p(180.0, 106.0), page());
+    let snapped = canvas.active_preview();
+    assert_eq!(snapped.len(), 1);
+    for point in &snapped[0].points {
+        assert_close(point.y, 105.0, "snapped mid-drag y");
+    }
+    canvas.cancel();
+    assert!(canvas.strokes().is_empty());
+    assert!(canvas.active_preview().is_empty());
+}
+
+#[test]
+fn pen_preview_is_never_snapped() {
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_tool(Tool::Pen);
+    canvas.set_text_lines(lines());
+    canvas.pointer_down(p(100.0, 104.0), page());
+    canvas.pointer_move(p(200.0, 106.0), page());
+    let preview = canvas.active_preview();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].style.kind, StrokeKind::Pen);
+    assert!(!preview[0].sharp);
+    assert!(preview[0].points.iter().any(|point| point.y != 105.0));
+}

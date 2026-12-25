@@ -33,6 +33,10 @@ use crate::thumbnails::{self, ThumbnailQueue, ThumbnailWorker};
 use crate::worker::{RenderJob, RenderWorker};
 
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
+
+/// Distance (page points) of the lasso selection's rotate handle above the
+/// top edge of the selection bounds.
+const ROTATE_HANDLE_OFFSET_PT: f32 = 26.0;
 /// Number of pages a newly created notebook starts with.
 const NOTEBOOK_INITIAL_PAGES: usize = 1;
 
@@ -103,6 +107,13 @@ enum DragMode {
     Scale {
         centre: InkPoint,
         start_distance: f32,
+    },
+    /// The press hit the selection's rotate handle: dragging turns the
+    /// selection around its centre.
+    Rotate {
+        centre: InkPoint,
+        /// Pointer angle around the centre at the press (radians, y down).
+        start_angle_to_centre: f32,
     },
 }
 
@@ -1506,6 +1517,43 @@ impl PreviewApp {
         ) {
             self.popover = Popover::AddPage;
         }
+        {
+            let page_count = self.focused_state().page_count();
+            let current = self.focused_state().current_page();
+            let can_delete = has_document && page_count > 1;
+            let can_up = has_document && current > 0;
+            let can_down = has_document && current + 1 < page_count;
+            if settings_action(
+                ui,
+                Icon::DeletePage,
+                "Delete page",
+                "Delete the current page (its ink is removed with it)",
+                can_delete,
+                p,
+            ) {
+                self.delete_current_page(ctx);
+            }
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(can_up, |ui| {
+                    if ui
+                        .button("Move up")
+                        .on_hover_text("Move the current page one position earlier")
+                        .clicked()
+                    {
+                        self.move_current_page(-1, ctx);
+                    }
+                });
+                ui.add_enabled_ui(can_down, |ui| {
+                    if ui
+                        .button("Move down")
+                        .on_hover_text("Move the current page one position later")
+                        .clicked()
+                    {
+                        self.move_current_page(1, ctx);
+                    }
+                });
+            });
+        }
         if settings_action(
             ui,
             Icon::Image,
@@ -1834,6 +1882,147 @@ impl PreviewApp {
         let _ = ctx;
     }
 
+    /// Rebuilds the viewer states of every pane showing `tab_id` after the
+    /// page list of the document changed (delete/reorder).
+    fn rebuild_pane_viewers(
+        &mut self,
+        tab_id: u64,
+        ctx: &egui::Context,
+        focus_page: usize,
+        keep_page: impl Fn(usize) -> usize,
+    ) {
+        let pages: Vec<PageSize> = match self.tab(tab_id) {
+            Some(tab) => {
+                let pdf = tab.session.pdf();
+                (0..pdf.page_count())
+                    .filter_map(|index| pdf.page_size(index).ok())
+                    .collect()
+            }
+            None => return,
+        };
+        for pane_index in 0..2 {
+            if self.panes[pane_index].tab != Some(tab_id) {
+                continue;
+            }
+            let old_zoom = self.panes[pane_index].state.zoom();
+            let was_fit = self.panes[pane_index].state.is_fit_width();
+            let (viewport_width, viewport_height) = self.panes[pane_index].state.viewport_size();
+            let old_current = self.panes[pane_index].state.current_page();
+            let mut state = ViewerState::new(pages.clone());
+            state.set_viewport_size(viewport_width, viewport_height);
+            if !was_fit {
+                state.set_zoom(old_zoom);
+            }
+            let target = if pane_index == self.focused_pane {
+                focus_page
+            } else {
+                keep_page(old_current)
+            };
+            state.goto_page(target.min(pages.len().saturating_sub(1)));
+            self.panes[pane_index].state = state;
+        }
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.worker = RenderWorker::spawn(tab.session.pdf_arc(), ctx.clone());
+            tab.textures.clear();
+            tab.tiles.clear();
+            tab.pending = None;
+            tab.failed = None;
+            tab.tile_pending = None;
+            tab.tile_failed = None;
+            // Thumbnails: the page list changed, rebuild them lazily.
+            tab.thumbnails = vec![None; tab.session.page_count()];
+            tab.thumb_page_count = tab.session.page_count();
+            tab.thumb_queue.clear();
+            tab.thumb_in_flight = 0;
+        }
+    }
+
+    /// Deletes the page in view of the focused pane and saves immediately.
+    fn delete_current_page(&mut self, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        let pane = self.focused_pane;
+        let Some(tab_id) = self.panes[pane].tab else {
+            return;
+        };
+        let page = self.panes[pane].state.current_page();
+        let page_count = self.focused_state().page_count();
+        if page_count <= 1 {
+            return;
+        }
+        let result = match self.tab_mut(tab_id) {
+            Some(tab) => tab.session.delete_page(page, now),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                let focus = page.min(page_count.saturating_sub(2));
+                self.rebuild_pane_viewers(tab_id, ctx, focus, |old| {
+                    if old >= page {
+                        old.saturating_sub(1)
+                    } else {
+                        old
+                    }
+                });
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.session.ink_mut().set_page(focus);
+                }
+                self.status = Some(("Page deleted".to_string(), self.now_secs));
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Delete page failed: {err}"));
+            }
+        }
+    }
+
+    /// Moves the page in view of the focused pane by `delta` (+1 = later,
+    /// -1 = earlier) and saves immediately.
+    fn move_current_page(&mut self, delta: isize, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        let pane = self.focused_pane;
+        let Some(tab_id) = self.panes[pane].tab else {
+            return;
+        };
+        let from = self.panes[pane].state.current_page();
+        let page_count = self.focused_state().page_count();
+        let to = if delta < 0 {
+            if from == 0 {
+                return;
+            }
+            from - 1
+        } else {
+            if from + 1 >= page_count {
+                return;
+            }
+            from + 1
+        };
+        let result = match self.tab_mut(tab_id) {
+            Some(tab) => tab.session.move_page(from, to, now),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                self.rebuild_pane_viewers(tab_id, ctx, to, |old| {
+                    if old == from {
+                        to
+                    } else if old == to {
+                        from
+                    } else {
+                        old
+                    }
+                });
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.session.ink_mut().set_page(to);
+                }
+                self.status = Some(("Page moved".to_string(), self.now_secs));
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Move page failed: {err}"));
+            }
+        }
+    }
+
     fn insert_page(&mut self, template: PageTemplate, ctx: &egui::Context) {
         let now = self.now_ms(ctx);
         let pane = self.focused_pane;
@@ -2035,6 +2224,8 @@ impl PreviewApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut jump_to: Option<usize> = None;
+                let mut delete_page: Option<usize> = None;
+                let mut move_page: Option<(usize, isize)> = None;
                 let mut visible: Vec<usize> = Vec::new();
                 let mut scroll_to_current = false;
 
@@ -2121,6 +2312,44 @@ impl PreviewApp {
                             if chosen.clicked() || label.clicked() {
                                 jump_to = Some(page);
                             }
+                            // Row actions for the page under the pointer (or
+                            // the current page): delete and move up/down. The
+                            // previous row's action line is accounted for so
+                            // the list does not jump when it appears.
+                            let show_actions =
+                                chosen.hovered() || label.hovered() || page == current;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                                // The row always reserves its height (one small
+                                // button line) so hover does not shift the list.
+                                ui.set_min_height(18.0);
+                                if show_actions {
+                                    if ui
+                                        .add_enabled(page > 0, egui::Button::new("↑").small())
+                                        .on_hover_text("Move this page up")
+                                        .clicked()
+                                    {
+                                        move_page = Some((page, -1));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            page + 1 < page_count,
+                                            egui::Button::new("↓").small(),
+                                        )
+                                        .on_hover_text("Move this page down")
+                                        .clicked()
+                                    {
+                                        move_page = Some((page, 1));
+                                    }
+                                    if ui
+                                        .add_enabled(page_count > 1, egui::Button::new("✕").small())
+                                        .on_hover_text("Delete this page")
+                                        .clicked()
+                                    {
+                                        delete_page = Some(page);
+                                    }
+                                }
+                            });
                             if rect.intersects(ui.clip_rect()) {
                                 visible.push(page);
                             }
@@ -2150,6 +2379,16 @@ impl PreviewApp {
                 if let Some(page) = jump_to {
                     self.focused_state_mut().goto_page(page);
                     self.sidebar_scroll_to_current = true;
+                }
+                // Page actions are applied after the loop: they change the
+                // page list and the number of rows.
+                if let Some(page) = delete_page {
+                    self.focused_state_mut().goto_page(page);
+                    self.delete_current_page(ui.ctx());
+                }
+                if let Some((page, delta)) = move_page {
+                    self.focused_state_mut().goto_page(page);
+                    self.move_current_page(delta, ui.ctx());
                 }
             });
     }
@@ -2650,6 +2889,21 @@ impl PreviewApp {
                 self.last_pointer = Some(pos);
                 return;
             }
+            // Rotate handle of the lasso selection (above the top edge).
+            if let Some((_page, centre, start_angle_to_centre)) =
+                self.rotate_handle_hit(pane_index, egui::pos2(local.x, local.y))
+            {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.session.ink_mut().begin_rotate();
+                }
+                self.drag_mode = DragMode::Rotate {
+                    centre,
+                    start_angle_to_centre,
+                };
+                self.drag_pane = pane_index;
+                self.last_pointer = Some(pos);
+                return;
+            }
             let page_hit = self.panes[pane_index].state.page_at(local.x, local.y);
             if let Some((page, (page_x, page_y))) = page_hit
                 && let Some(size) = self.panes[pane_index].state.page_size(page)
@@ -2766,6 +3020,34 @@ impl PreviewApp {
                             tab.session.ink_mut().scale_gesture(factor, size);
                         }
                     }
+                    DragMode::Rotate {
+                        centre,
+                        start_angle_to_centre,
+                    } => {
+                        let pane = self.drag_pane;
+                        let Some(tab_id) = self.panes[pane].tab else {
+                            return;
+                        };
+                        let Some(page) = self.tab(tab_id).map(|tab| tab.session.ink().page())
+                        else {
+                            return;
+                        };
+                        let local = pos - rect.min;
+                        let mapped = self.panes[pane]
+                            .state
+                            .screen_to_page(page, local.x, local.y);
+                        let size = self.panes[pane].state.page_size(page);
+                        if let (Some((page_x, page_y)), Some(size), Some(tab)) =
+                            (mapped, size, self.tab_mut(tab_id))
+                        {
+                            // Absolute angle relative to the press: the
+                            // pointer's angle around the selection centre now
+                            // minus the pointer's angle at the press.
+                            let angle = (page_y - centre.y).atan2(page_x - centre.x)
+                                - start_angle_to_centre;
+                            tab.session.ink_mut().rotate_gesture(angle, size);
+                        }
+                    }
                     DragMode::None => {}
                 }
             }
@@ -2779,9 +3061,13 @@ impl PreviewApp {
                 match mode {
                     DragMode::Ink => tab.session.ink_mut().pointer_up(),
                     DragMode::Scale { .. } => tab.session.ink_mut().end_scale(),
+                    DragMode::Rotate { .. } => tab.session.ink_mut().end_rotate(),
                     _ => {}
                 }
-                if matches!(mode, DragMode::Ink | DragMode::Scale { .. }) {
+                if matches!(
+                    mode,
+                    DragMode::Ink | DragMode::Scale { .. } | DragMode::Rotate { .. }
+                ) {
                     // Gesture ended: let the session decide when to autosave.
                     tab.session.sync(now);
                 }
@@ -2827,6 +3113,42 @@ impl PreviewApp {
         } else {
             None
         }
+    }
+
+    /// Position of the selection rotate handle in page coordinates: `ROTATE_HANDLE_OFFSET_PT`
+    /// above the top edge of the selection bounds, horizontally centred.
+    fn selection_rotate_handle(&self, tab_id: u64) -> Option<(usize, InkPoint, InkPoint)> {
+        let ink = self.tab(tab_id)?.session.ink();
+        if ink.tool() != Tool::Lasso {
+            return None;
+        }
+        let (min_x, min_y, max_x, max_y) = ink.selection_bounds()?;
+        Some((
+            ink.page(),
+            InkPoint::new((min_x + max_x) / 2.0, min_y - ROTATE_HANDLE_OFFSET_PT),
+            InkPoint::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0),
+        ))
+    }
+
+    /// Tests whether a viewport-local point hits the selection rotate handle
+    /// (within 12 px). Returns the page, selection centre and the pointer's
+    /// angle around the centre at the press.
+    fn rotate_handle_hit(
+        &self,
+        pane_index: usize,
+        local: egui::Pos2,
+    ) -> Option<(usize, InkPoint, f32)> {
+        let tab_id = self.panes[pane_index].tab?;
+        let (page, handle, centre) = self.selection_rotate_handle(tab_id)?;
+        let state = &self.panes[pane_index].state;
+        let (hx, hy) = state.page_to_screen(page, handle.x, handle.y)?;
+        let distance = (local.x - hx).hypot(local.y - hy);
+        if distance > 12.0 {
+            return None;
+        }
+        let (px, py) = state.screen_to_page(page, local.x, local.y)?;
+        let pointer_angle = (py - centre.y).atan2(px - centre.x);
+        Some((page, centre, pointer_angle))
     }
 
     /// Keeps the retained ink layer of one page in sync with the ink canvas.
@@ -3031,8 +3353,10 @@ impl PreviewApp {
                 color
             }
         };
-        if let Some(active) = ink.active_stroke() {
-            let outline = stroke_outline(active);
+        // Live preview of the active stroke: a highlighter over text already
+        // shows the snapped highlight(s) that releasing will commit.
+        for active in ink.active_preview() {
+            let outline = stroke_outline(&active);
             let mut mesh = egui::Mesh::default();
             append_outline(
                 &mut mesh,
@@ -3127,6 +3451,25 @@ impl PreviewApp {
                 egui::CornerRadius::same(2),
                 egui::Stroke::new(1.5, egui::Color32::WHITE),
                 egui::StrokeKind::Inside,
+            );
+        }
+
+        // Rotate handle: a small ring above the selection's top edge, joined
+        // to the selection centre by a thin stem.
+        if let Some((handle_page, handle, centre)) = self.selection_rotate_handle(tab_id)
+            && handle_page == page
+        {
+            let centre_pos = to_screen(&centre);
+            let handle_pos = to_screen(&handle);
+            painter.line_segment(
+                [centre_pos, handle_pos],
+                egui::Stroke::new(1.0, p.selection),
+            );
+            painter.circle_filled(handle_pos, 6.0, p.accent);
+            painter.circle_stroke(
+                handle_pos,
+                6.0,
+                egui::Stroke::new(1.5, egui::Color32::WHITE),
             );
         }
 

@@ -595,6 +595,168 @@ impl AnnotatedPdf {
         Ok(after + 1)
     }
 
+    /// Deletes the page at zero-based `page` from the document.
+    ///
+    /// The page is removed from its page-tree node (and its ancestors' counts
+    /// are reduced); the page object, its content stream and its annotations
+    /// stay in earlier revisions (unreferenced) until the next compact save
+    /// drops them. Deleting the only page of a document is rejected with
+    /// [`Error::InvalidSpec`].
+    pub fn delete_page(&mut self, page: usize) -> Result<()> {
+        let page_count = self.page_count();
+        if page >= page_count {
+            return Err(Error::PageOutOfRange {
+                requested: page,
+                count: page_count,
+            });
+        }
+        if page_count <= 1 {
+            return Err(Error::InvalidSpec(
+                "cannot delete the only page of a document".to_string(),
+            ));
+        }
+        let page_id = self.page_object(page).ok_or(Error::PageOutOfRange {
+            requested: page,
+            count: page_count,
+        })?;
+        let parent_id = self
+            .doc
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|page| page.get(b"Parent").ok())
+            .and_then(|parent| parent.as_reference().ok())
+            .ok_or_else(|| pdf_err("page has no parent"))?;
+        let (kids, _) = self.node_entry(parent_id)?;
+        let mut new_kids = Vec::with_capacity(kids.len());
+        let mut removed = false;
+        for kid in &kids {
+            if kid.as_reference().ok() == Some(page_id) {
+                removed = true;
+            } else {
+                new_kids.push(kid.clone());
+            }
+        }
+        if !removed {
+            return Err(pdf_err("page not found in its page tree node"));
+        }
+        // Drop the removed page's annotations from the writers' known lists so
+        // they are neither re-attached to a moved page nor left referenced.
+        self.forget_page_annotations(page_id);
+        let node = self.doc.get_dictionary_mut(parent_id).map_err(pdf_err)?;
+        node.set("Kids", Object::Array(new_kids.clone()));
+        let old_count = node
+            .get(b"Count")
+            .ok()
+            .and_then(|count| count.as_i64().ok())
+            .unwrap_or(new_kids.len() as i64 + 1);
+        node.set("Count", Object::Integer((old_count - 1).max(0)));
+        let mut modified_nodes = vec![parent_id];
+        let mut ancestor = self
+            .doc
+            .get_dictionary(parent_id)
+            .ok()
+            .and_then(|node| node.get(b"Parent").ok())
+            .and_then(|parent| parent.as_reference().ok());
+        while let Some(id) = ancestor {
+            let (count, next) = {
+                let node = self.doc.get_dictionary(id).map_err(pdf_err)?;
+                let count = node
+                    .get(b"Count")
+                    .ok()
+                    .and_then(|count| count.as_i64().ok())
+                    .unwrap_or(0);
+                let next = node
+                    .get(b"Parent")
+                    .ok()
+                    .and_then(|node| node.as_reference().ok());
+                (count, next)
+            };
+            let node = self.doc.get_dictionary_mut(id).map_err(pdf_err)?;
+            node.set("Count", Object::Integer((count - 1).max(0)));
+            modified_nodes.push(id);
+            ancestor = next;
+        }
+        for id in modified_nodes {
+            self.changed.insert(id);
+        }
+        self.invalidate_annotation_cache();
+        Ok(())
+    }
+
+    /// Moves the page at zero-based index `from` to index `to` (the index it
+    /// has after the move). Moving a page to its own index is a no-op.
+    ///
+    /// A flat `/Pages` node with the pages in the new order replaces the page
+    /// tree (nested trees are flattened); the page objects, their content
+    /// streams and annotations are kept and reused. Moving a page to its own
+    /// index does nothing; out-of-range indices are rejected with
+    /// [`Error::PageOutOfRange`]. The order change is written by the next
+    /// save.
+    pub fn move_page(&mut self, from: usize, to: usize) -> Result<()> {
+        let page_count = self.page_count();
+        for index in [from, to] {
+            if index >= page_count {
+                return Err(Error::PageOutOfRange {
+                    requested: index,
+                    count: page_count,
+                });
+            }
+        }
+        if from == to {
+            return Ok(());
+        }
+        let existing: Vec<ObjectId> = self.doc.get_pages().into_values().collect();
+        let moved = existing[from];
+        let mut order: Vec<ObjectId> = Vec::with_capacity(existing.len());
+        for (index, page_id) in existing.into_iter().enumerate() {
+            if index != from {
+                order.push(page_id);
+            }
+        }
+        order.insert(to, moved);
+
+        let root_id = self.root_pages_id()?;
+        let before_max = self.doc.max_id;
+        let kids: Vec<Object> = order.iter().map(|id| Object::Reference(*id)).collect();
+        {
+            let root = self.doc.get_dictionary_mut(root_id).map_err(pdf_err)?;
+            root.set("Kids", Object::Array(kids));
+            root.set("Count", Object::Integer(order.len() as i64));
+            root.remove(b"Parent");
+        }
+        for page_id in &order {
+            let page = self.doc.get_dictionary_mut(*page_id).map_err(pdf_err)?;
+            page.set("Parent", Object::Reference(root_id));
+            self.changed.insert(*page_id);
+        }
+        self.mark_new_objects_since(before_max);
+        self.changed.insert(root_id);
+        self.invalidate_annotation_cache();
+        Ok(())
+    }
+
+    /// Drops the cached pdfnotes annotation/image lists (they reference object
+    /// ids and pages that a page tree change may have moved).
+    fn invalidate_annotation_cache(&mut self) {
+        self.known_annotations = None;
+        self.known_images = None;
+    }
+
+    /// Removes the annotations that belong to `page_id` from the known lists
+    /// (called before the page leaves the page tree).
+    fn forget_page_annotations(&mut self, page_id: ObjectId) {
+        let annots: std::collections::HashSet<ObjectId> = page_annots(&self.doc, page_id)
+            .iter()
+            .filter_map(|annot| annot.as_reference().ok())
+            .collect();
+        if let Some(known) = self.known_annotations.as_mut() {
+            known.retain(|(id, _)| !annots.contains(id));
+        }
+        if let Some(known) = self.known_images.as_mut() {
+            known.retain(|(id, _)| !annots.contains(id));
+        }
+    }
+
     /// Exports a page selection as a new, self-contained PDF.
     ///
     /// `pages` are zero-based page indices; the exported document contains

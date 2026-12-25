@@ -17,7 +17,7 @@ Repo: `pdfnotes` (git, branch `main`, remote
 `https://github.com/steadily233/pdfNotes.git`, **private repo**). Latest commit: `54dc6a7`
 (Windows workflow fix). 62 commits.
 
-State: **386 tests green**, `cargo clippy --workspace --all-targets` warning-free, `cargo fmt --all`
+State: **429 tests green**, `cargo clippy --workspace --all-targets` warning-free, `cargo fmt --all`
 clean. Headless build works on macOS; Windows x64 cross-build works via `cargo-xwin` (see §5).
 
 ## 2. What exists (features)
@@ -38,6 +38,11 @@ clean. Headless build works on macOS; Windows x64 cross-build works via `cargo-x
   at 60 % page width (aspect kept), switches to the lasso tool; stored as an image annotation.
 - **Export pages** (Settings → Export pages…): page-range text (`1-3, 5`), format PDF or PNG; PDF
   asks for a file, PNG for a folder (`<stem>-page<N>.png` at 150 dpi).
+- **Page management**: Settings → **Delete page** (the current page leaves the PDF page tree, its
+  ink goes with it, later pages shift up; the only page cannot be deleted), **Move up / Move down**
+  (reorder the current page; the page list is rebuilt as one flat tree, ink and page size follow).
+  The sidebar rows also show ↑ / ↓ / ✕ buttons for the page under the pointer (and the current
+  page). Page changes are written immediately and rebuild the viewer/render state.
 - Continuous vertical scrolling through the whole document; fit-width (widest page) and manual
   zoom (0.1–8×, anchored at the viewport centre); zoom buttons removed from toolbar, keys +/-, 0, 1
   still work; wheel scrolls, Shift+wheel pans horizontally, pinch/Ctrl+scroll zooms at the cursor.
@@ -94,6 +99,8 @@ clean. Headless build works on macOS; Windows x64 cross-build works via `cargo-x
   - Active stroke/shape preview and selection overlays are vector meshes (`paint_ink_overlays`).
   - Highlighter in dark mode / ink colours: neutral (grey-scale) ink is inverted to light in dark
     mode (`ink_layer::dark_ink_color`), the stored/PDF colour is never changed.
+  - Highlighter live preview: while dragging over text the active stroke already shows the snapped
+    straight highlight(s) that releasing will commit (`InkCanvas::active_preview`).
 - **PDF format** (`crates/pdfnotes-pdf` on `lopdf` 0.48):
   - Ink: one `/Subtype /Ink` annotation per stroke (`/InkList` y-flipped, `/Rect`, `/AP /N` Form
     XObject with stroked polyline, `/PieceInfo /pdfnotes /InkData` with the lossless payload:
@@ -139,7 +146,8 @@ crates/
                            RenderKey, DPI_STEP 4, 5 % tolerance)
   pdfnotes-session/        Session: open/open_file/create_notebook[_at], ink()/ink_mut(),
                            sync/autosave_due/autosave_at, save/save_to_file (append-only +
-                           compaction), export_pages / export_pages_as_png, insert_page_after
+                           compaction), export_pages / export_pages_as_png, insert_page_after,
+                           delete_page, move_page
   pdfnotes-preview/        preview CLI (clap) + PNG encode/decode + ops (+ export_pages_as_png)
   pdfnotes-testkit/        dev-only PdfBuilder / PageSpec / Rotation fixture builder
 apps/
@@ -210,16 +218,16 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
 - **Desktop app is macOS/Windows/Linux only** — the mobile shells (Android Compose / iOS SwiftUI)
   and `notes-ffi` (UniFFI) do NOT exist yet; no Android SDK/NDK or Xcode on this machine.
 - Highlighter text snap is a **line-box heuristic** for horizontal text; rotated/vertical text gives
-  odd boxes; scanned pages have no text lines (no OCR). Live preview shows the raw stroke until
-  release.
+  odd boxes; scanned pages have no text lines (no OCR). The live preview shows the snapped result
+  while dragging.
 - Ink layer texture is capped (2048 px side, 6M px) → deep zoom uses vector meshes for ink and
   viewport tiles for page content; the tile is requested after a 150 ms zoom settle (coarse raster is
   shown meanwhile).
 - Pages on `/Rotate 90/180/270` use the unrotated MediaBox for y-flip of annotations (not fully
   special-cased); text line extraction uses displayed rotation.
-- No page deletion / reordering; page insertion only after the current page; no text tool, no
-  lasso rotation; no colours beyond the palette; no stabilizer per-document persistence; no
-  multi-window (one window, tabs + split).
+- Page insertion is only after the current page; no text tool; no colours beyond the palette; no
+  stabilizer per-document persistence; no multi-window (one window, tabs + split). Page
+  deletion/reordering rebuilds the viewer and render workers (a jump of the scroll position).
 - `pdfnotes-pdf` foreign `/Ink` annotations are read best-effort; foreign image annotations are not
   read back (only pdfnotes' own `/PieceImage` payload images are editable; foreign annotations are
   preserved on write).
@@ -238,12 +246,12 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
    Vulkan/GLES surface) and iOS (SwiftUI, PencilKit capture + `UITouch` coalesced/predicted) shells.
    Install `aarch64-linux-android`, `aarch64-apple-ios`, `aarch64-apple-ios-sim` targets, Android
    SDK/NDK, Xcode.
-2. **Polish**: page thumbnails/jump list; page deletion/reorder; lasso rotation; per-document
-   settings persistence; colour picker; highlighter live-snap preview; text tool (free text
-   annotations) — only if it fits the one-file-format rule.
+2. **Polish**: per-document settings persistence; colour picker; text tool (free text
+   annotations) — only if it fits the one-file-format rule; page overlay/thumbnails polish.
 3. **Release**: regenerate release notes/SHA; maybe sign the Windows exe; test the exe on a real
-   Windows machine; add a macOS/Linux release workflow; update `.github/workflows/windows.yml`
-   actions to newer Node versions (Node 20 deprecation warning for checkout@v4/upload-artifact@v4).
+   Windows machine; add a macOS/Linux release workflow. CI: `.github/workflows/ci.yml` runs
+   fmt + clippy + tests on ubuntu/macos/windows (with the Linux X11/GL packages for eframe);
+   `windows.yml` runs the tests, builds the release exe and attaches it to the v0.1.0 release.
 4. **Docs**: keep `docs/CODEBASE.md` + this file current; the old long sections of `HANDOFF.md` can
    be trimmed into an archive.
 
