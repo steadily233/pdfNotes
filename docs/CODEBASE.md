@@ -288,7 +288,11 @@ one undo step per erase gesture).
   (`icons::color_swatch_button`, `pdfnotes_ink::palettes`), Undo/Redo/Trash, AddPage, the page
   indicator (`n / m`, click or `G` to jump) and **Settings** (gear). Rarely used actions live in the
   settings screen: Theme (segmented Dark / Offwhite / Light), New notebook, Open PDF…, Export
-  pages…, Insert page; Drawing (Stabiliser slider with a numeric value + hint, Eraser mode Whole / Split). The
+  pages…, Insert page, **Insert image…** (Cmd/Ctrl+I, PNG/JPEG placed centred at 60 % page width,
+  switches to the lasso tool); Drawing (Stabiliser slider with a numeric value + hint, Eraser mode
+  Whole / Split). Images are painted as one cached texture quad each (`image_decode.rs`: PNG via
+  `png`, JPEG via `jpeg-decoder`; `paint_images`), i.e. outside the ink layer and with no per-frame
+  work. The
   size presets are disabled while a non-drawing tool is active.
 - **Themes** (`theme::Mode::{Light, Offwhite, Dark}`, stored in egui context data; **Dark is the
   default**; the toggle cycles Light → Offwhite → Dark; `Cmd/Ctrl+Shift+D`): Dark follows the Tokyo
