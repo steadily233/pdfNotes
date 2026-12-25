@@ -1259,6 +1259,18 @@ impl PreviewApp {
 
         ui.horizontal(|ui| {
             ui.set_min_height(28.0);
+            // Sidebar toggle at the left end of the tab bar (next to the pages
+            // it controls).
+            if icons::icon_button(
+                ui,
+                Icon::Sidebar,
+                self.sidebar_open,
+                !self.tabs.is_empty(),
+                "Toggle the page sidebar",
+            ) {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            ui.add_space(2.0);
             for tab in &self.tabs {
                 let is_focused = focused_tab == Some(tab.id);
                 let is_other = other_tab == Some(tab.id);
@@ -1315,17 +1327,8 @@ impl PreviewApp {
                         }
                     });
             }
-            // Sidebar + split-screen toggles pinned to the right end of the bar.
+            // Split-screen toggle pinned to the right end of the bar.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::icon_button(
-                    ui,
-                    Icon::Sidebar,
-                    self.sidebar_open,
-                    !self.tabs.is_empty(),
-                    "Toggle the page sidebar",
-                ) {
-                    self.sidebar_open = !self.sidebar_open;
-                }
                 if icons::icon_button(
                     ui,
                     Icon::SplitView,
