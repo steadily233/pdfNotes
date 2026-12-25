@@ -391,7 +391,10 @@ build script compiles `resources/app.rc` with `RC_<target>`/`RC`/`llvm-rc`/`rc`/
 is found; on macOS install LLVM via Homebrew for `llvm-rc`, then `PATH=/opt/homebrew/opt/llvm/bin:$PATH`)
 and links the `.res` into the exe. The manifest/version info/icon are important for SmartScreen and
 antivirus heuristics: an unsigned exe without them looks much more suspicious. A GitHub Actions workflow
-(`.github/workflows/windows.yml`) builds and uploads the exe on every push.
+(`.github/workflows/windows.yml`) builds the exe on every push (artifact) and attaches it to the
+`v0.1.0` release when present. The prebuilt exe is a **release asset**
+(`https://github.com/steadily233/pdfNotes/releases/download/v0.1.0/pdfnotes-desktop-windows-x64.exe`,
+SHA-256 `176f0a30…`); `dist/` is git-ignored.
 The macOS/Linux binaries use the same command without `xwin`
 (`cargo build --release -p pdfnotes-desktop`). The release profile uses
 thin LTO + strip to keep the binary smaller.

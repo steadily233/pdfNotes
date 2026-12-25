@@ -11,6 +11,14 @@ same PDF as native `/Ink` annotations (with `/AP` appearance streams so other vi
 show them; no sidecar files). Works on macOS, Linux and Windows; the core crates are
 portable Rust shared with the future mobile shells.
 
+## Download (Windows)
+
+The Windows build is published as a GitHub release asset:
+**[pdfnotes-desktop-windows-x64.exe (v0.1.0)](https://github.com/steadily233/pdfNotes/releases/download/v0.1.0/pdfnotes-desktop-windows-x64.exe)**
+(SHA-256 `176f0a309f8127b43aee3b68ac28ac164e5177b5d0fa641ce9beb4abcb1a0f11`). The repository is
+private, so sign in to GitHub to download. The exe is unsigned; if SmartScreen/Defender warns,
+choose "More info → Run anyway".
+
 ## Quick start
 
 ```sh

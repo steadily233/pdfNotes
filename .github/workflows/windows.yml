@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -13,8 +16,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build (Windows x64)
         run: cargo build --release -p pdfnotes-desktop --target x86_64-pc-windows-msvc
-      - name: Upload exe
+      - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: pdfnotes-desktop-windows-x64
           path: target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe
+      - name: Attach exe to the release (if the tag exists)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe"
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "### What changed" > /dev/null
+          try { gh release view v0.1.0 *> $null } catch { exit 0 }
+          gh release upload v0.1.0 $exe --name pdfnotes-desktop-windows-x64.exe --clobber
+          "new SHA-256: $sha"
