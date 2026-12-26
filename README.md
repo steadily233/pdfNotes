@@ -25,6 +25,50 @@ if SmartScreen/Defender warns, choose "More info → Run anyway".
 31410732 bytes, SHA-256 `6e3678373b5a6fc59864acb5f76e3ce01791f0d25b94152b26c871d18927013d`).
 Debug-signed: allow installing from unknown sources.
 
+**macOS** — there is no prebuilt macOS binary in the release yet; build it locally in a minute
+(below).
+
+## Install on macOS
+
+Requirements: macOS 12+, the **Xcode Command Line Tools** and **Rust**.
+
+```sh
+# 1. Xcode Command Line Tools (skip if `xcode-select -p` already prints a path)
+xcode-select --install
+
+# 2. Rust — skip if `cargo --version` already works
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+
+# 3. Clone (the repository is private — sign in to GitHub first, or use an
+#    SSH key: git@github.com:steadily233/pdfNotes.git)
+git clone https://github.com/steadily233/pdfNotes.git
+cd pdfNotes
+
+# 4. Build and install pdfnotes.app into /Applications
+scripts/install-macos.sh
+#    (add --run to launch it right away; TARGET_DIR=~/Applications to install
+#     elsewhere. If /Applications is not writable the script falls back to
+#     ~/Applications.)
+
+# 5. Open it (or drag a PDF onto the window, or pass one on the command line)
+open /Applications/pdfnotes.app
+```
+
+The script builds the release binary (`cargo build --release -p pdfnotes-desktop`), wraps it in a
+small `pdfnotes.app` bundle (Info.plist, PDF document type) and ad-hoc signs it
+(`codesign --sign -`) so macOS runs it without a Developer ID.
+
+Alternatively run it straight from the checkout:
+
+```sh
+cargo run --release -p pdfnotes-desktop -- path/to/file.pdf
+```
+
+The app is only ad-hoc signed (no Apple Developer ID, not notarised). A locally built copy runs
+normally; if macOS still blocks a copied `.app`, allow it via *System Settings → Privacy & Security
+→ Open Anyway*.
+
 ## Quick start
 
 ```sh
