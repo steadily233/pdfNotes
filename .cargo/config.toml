@@ -1,0 +1,7 @@
+# Windows builds statically link the Microsoft C runtime (CRT) into the exe, so
+# the published binary runs on a stock Windows install without the
+# "Visual C++ Redistributable" (no VCRUNTIME140.dll / api-ms-win-crt-*.dll
+# dependency). Applies to the MSVC target used by `cargo xwin` and the Windows
+# CI workflow.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
