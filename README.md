@@ -16,9 +16,11 @@ portable Rust shared with the future mobile shells.
 Both builds are published as GitHub release assets on
 [v0.1.0](https://github.com/steadily233/pdfNotes/releases/tag/v0.1.0).
 
-**Windows** — `pdfnotes-desktop-windows-x64.exe` (x86-64, Windows 10/11, 14081024 bytes,
-SHA-256 `72c576fad2e28db1ebd6074c671c5ad1b912f6b6eb1c965b228fea6ffb13639d`). The exe is unsigned;
-if SmartScreen/Defender warns, choose "More info → Run anyway".
+**Windows** — `pdfnotes-desktop-windows-x64.exe` (x86-64, Windows 10/11, 14416896 bytes,
+SHA-256 `740e6f9b1cc750b394bf45235a3793a350df0bec145e0a0106f52a9de72bfb97`). The exe is unsigned;
+if SmartScreen/Defender warns, choose "More info → Run anyway". The C runtime is linked statically
+(`-C target-feature=+crt-static`), so no Visual C++ Redistributable / `VCRUNTIME140.dll` is
+needed.
 
 **Android** — `pdfnotes-android.apk` (Android 8.0+, arm64-v8a / armeabi-v7a / x86_64,
 31410732 bytes, SHA-256 `6e3678373b5a6fc59864acb5f76e3ce01791f0d25b94152b26c871d18927013d`).

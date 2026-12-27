@@ -235,8 +235,10 @@ Sample multi-page PDF for manual tests: any multi-page PDF (or create a notebook
 - `pdfnotes-pdf` foreign `/Ink` annotations are read best-effort; foreign image annotations are not
   read back (only pdfnotes' own `/PieceImage` payload images are editable; foreign annotations are
   preserved on write).
-- Windows exe links dynamically against `VCRUNTIME140.dll` / `api-ms-win-crt-*` (present on
-  Win10/11); the exe was never run on Windows by the developer here (only cross-compiled).
+- Windows exe links the C runtime **statically** (`-C target-feature=+crt-static`, set per target
+  in `.cargo/config.toml`): no `VCRUNTIME140.dll` / `api-ms-win-crt-*.dll` needed; only Windows
+  system DLLs are imported. The exe was never run on Windows by the developer here (only
+  cross-compiled).
 - `cargo test` on the desktop crate compiles eframe; tests for the app are unit tests (no window).
 - `HANDOFF.md` is a very long changelog; the top sections are current, old sections are historic.
 - Shortcuts: P pen, F fineliner, H highlighter, E eraser, L lasso, S shape, G page jump, Esc,

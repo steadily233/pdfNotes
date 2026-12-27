@@ -356,8 +356,9 @@ Doc files: `README.md`, `docs/CODEBASE.md` (kept current; update it + `AGENTS.md
   `target/x86_64-pc-windows-msvc/release/pdfnotes-desktop.exe` (13.8 MB, PE32+ GUI x86-64);
   copied to `dist/pdfnotes-desktop-windows-x64.exe`.
 - Added `.github/workflows/windows.yml` (windows-latest runner builds and uploads the exe).
-- Note: the exe links dynamically to the MSVC C runtime (VCRUNTIME140.dll, present on
-  Windows 10/11); not run-tested on Windows here.
+- Note: the exe used to link the MSVC C runtime dynamically (VCRUNTIME140.dll); since the static
+  CRT flag (`.cargo/config.toml`) it is linked in and no VC++ runtime is needed. Not run-tested on
+  Windows here.
 
 ### Previous change: insert images (screenshots)
 
