@@ -13,9 +13,9 @@ shapes, images and notes are stored *inside* the PDF as native annotations (`/In
 private lossless payloads (`/PieceInfo`) and appearance streams (`/AP`) so every PDF viewer shows
 them, and pdfnotes reads them back losslessly.
 
-Repo: `pdfnotes` (git, branch `main`, remote
-`https://github.com/steadily233/pdfNotes.git`, **private repo**). Latest commit: `54dc6a7`
-(Windows workflow fix). 62 commits.
+Repo: `<checkout>/pdfnotes` (git, branch `main`, remote
+`https://github.com/steadily233/pdfNotes.git`). Latest commit: `cdbe96c`.
+
 
 State: **438 tests green**, `cargo clippy --workspace --all-targets` warning-free, `cargo fmt --all`
 clean. Headless build works on macOS; Windows x64 cross-build works via `cargo-xwin` (see §5).
@@ -190,9 +190,8 @@ cargo fmt --all --check
 cargo run -p pdfnotes-desktop -- /path/to/file.pdf     # or: cargo build --release -p pdfnotes-desktop
 cargo run -p pdfnotes-preview -- info /path/to/file.pdf
 ```
-Sample multi-page PDF for manual tests: `/tmp/pdfnotes-demo/notes-test.pdf` (copied from
-`Documents/Notes/Ressources/Assets/Kurvendiskussion.pdf`; can be re-created). A generated
-app sample notebook is `/tmp/pdfnotes-demo/`.
+Sample multi-page PDF for manual tests: any multi-page PDF (or create a notebook with
+`cargo run -p pdfnotes-desktop` → Settings → New notebook).
 
 ## 5. Windows build / release
 
@@ -203,9 +202,7 @@ app sample notebook is `/tmp/pdfnotes-demo/`.
   host, `rc.exe` is used).
 - `dist/` is git-ignored; the exe is published as a **GitHub release asset**:
   `https://github.com/steadily233/pdfNotes/releases/tag/v0.1.0`
-  (`pdfnotes-desktop-windows-x64.exe`, **repo is private → sign in to download**).
-  The release body still shows the old SHA (`176f0a30…`); the asset was replaced by the workflow
-  (latest after commit `54dc6a7`, 13 936 640 bytes) — update the release body via API if you care.
+  (`pdfnotes-desktop-windows-x64.exe`). The release body lists the current SHA-256.
 - Workflow `.github/workflows/windows.yml`: on push to `main` (and PR/manual): build x64, upload
   artifact, then attach to release `v0.1.0` with `gh release upload ... --clobber` (only on push to
   main; checks `gh release view` exit code; copies exe to `pdfnotes-desktop-windows-x64.exe` because

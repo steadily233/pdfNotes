@@ -263,13 +263,12 @@ the visible region leaves the 50 % margin (coarse raster shown meanwhile).
 
 ## Repo
 
-- Location: `pdfnotes` (git repo, 12 commits, latest `21b3f15`)
+- Location: `<checkout>/pdfnotes` (git repo, branch `main`)
 - Toolchain: rustc/cargo 1.94.0 (macOS arm64). `eframe` is pinned to `0.33` (0.34+ needs rustc 1.95 / new API).
 - Verification: `cargo test --workspace` → **240 tests**; `cargo clippy --workspace --all-targets` clean;
   `cargo fmt --all` clean.
 - Start the app: `cargo run -p pdfnotes-desktop -- path/to/file.pdf` (release: `cargo build --release -p pdfnotes-desktop`,
-  binary `target/release/pdfnotes-desktop`; another multi-page PDF for testing:
-  `/path/to/sample.pdf`).
+  binary `target/release/pdfnotes-desktop`).
 
 ## Crates & apps
 

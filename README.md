@@ -14,8 +14,7 @@ portable Rust shared with the future mobile shells.
 ## Download
 
 Both builds are published as GitHub release assets on
-[v0.1.0](https://github.com/steadily233/pdfNotes/releases/tag/v0.1.0). The repository is private,
-so sign in to GitHub to download.
+[v0.1.0](https://github.com/steadily233/pdfNotes/releases/tag/v0.1.0).
 
 **Windows** — `pdfnotes-desktop-windows-x64.exe` (x86-64, Windows 10/11, 14081024 bytes,
 SHA-256 `72c576fad2e28db1ebd6074c671c5ad1b912f6b6eb1c965b228fea6ffb13639d`). The exe is unsigned;
@@ -40,8 +39,7 @@ xcode-select --install
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 
-# 3. Clone (the repository is private — sign in to GitHub first, or use an
-#    SSH key: git@github.com:steadily233/pdfNotes.git)
+# 3. Clone (HTTPS or SSH: git@github.com:steadily233/pdfNotes.git)
 git clone https://github.com/steadily233/pdfNotes.git
 cd pdfNotes
 
