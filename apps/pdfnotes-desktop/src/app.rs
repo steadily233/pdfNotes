@@ -566,6 +566,10 @@ impl PreviewApp {
         } else {
             app.restore_workspace(&cc.egui_ctx);
         }
+        // The first persist_workspace() must not rewrite the recent list or the
+        // workspace: mark what is on disk as already written.
+        app.last_recent = app.recent.encode();
+        app.last_workspace = prefs::encode(&app.workspace_snapshot());
         app
     }
 
@@ -723,12 +727,12 @@ impl PreviewApp {
         let encoded = prefs::encode(&snapshot);
         if encoded != self.last_workspace {
             prefs::save(&snapshot);
-            let recent = self.recent.encode();
-            if recent != self.last_recent {
-                prefs::save_recent(&self.recent);
-                self.last_recent = recent;
-            }
             self.last_workspace = encoded;
+        }
+        let recent = self.recent.encode();
+        if recent != self.last_recent {
+            prefs::save_recent(&self.recent);
+            self.last_recent = recent;
         }
     }
 
@@ -1261,6 +1265,7 @@ impl PreviewApp {
             }
             self.drag_mode = DragMode::None;
             self.popover = Popover::None;
+            self.file_delete_pending = None;
         }
 
         let state = self.focused_state_mut();
@@ -2001,6 +2006,20 @@ impl PreviewApp {
         }
 
         // --- Scrollable lists --------------------------------------------------
+        // Canonical paths once per frame: rows below compare against them
+        // (no filesystem calls inside the list loop).
+        let open_canonical: std::collections::HashSet<PathBuf> = self
+            .tabs
+            .iter()
+            .map(|tab| fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone()))
+            .collect();
+        let recent_canonical: Vec<PathBuf> = self
+            .recent
+            .entries()
+            .iter()
+            .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+            .collect();
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2014,14 +2033,16 @@ impl PreviewApp {
                         }
                     });
                     let recent = self.recent.entries().to_vec();
-                    for path in recent {
+                    for (index, path) in recent.into_iter().enumerate() {
                         let name = path.file_name().map_or_else(
                             || path.display().to_string(),
                             |name| name.to_string_lossy().into_owned(),
                         );
-                        let is_open = self.tabs.iter().any(|tab| {
-                            fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone()) == path
-                        });
+                        // The recent list is deduplicated, so its canonical
+                        // paths line up with the entries by index.
+                        let is_open = recent_canonical
+                            .get(index)
+                            .is_some_and(|canonical| open_canonical.contains(canonical));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                             let color = if is_open { p.accent } else { p.text };
@@ -2111,10 +2132,9 @@ impl PreviewApp {
                             });
                         }
                         EntryKind::Pdf => {
-                            let is_open = self.tabs.iter().any(|tab| {
-                                fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone())
-                                    == fs::canonicalize(&child).unwrap_or_else(|_| child.clone())
-                            });
+                            let child_canonical =
+                                fs::canonicalize(&child).unwrap_or_else(|_| child.clone());
+                            let is_open = open_canonical.contains(&child_canonical);
                             let confirming = self
                                 .file_delete_pending
                                 .as_deref()
@@ -2201,16 +2221,25 @@ impl PreviewApp {
             self.file_delete_pending = None;
         }
         if confirm_delete && let Some(path) = self.file_delete_pending.take() {
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    self.recent.remove(&path);
-                    self.status = Some((format!("Deleted {}", path.display()), self.now_secs));
+            // Never delete a document that is open in a tab: the tab's autosave
+            // would fail (or silently recreate the file on the next edit).
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if self.tabs.iter().any(|tab| {
+                fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone()) == canonical
+            }) {
+                self.error = Some(format!("Close the tab first: {} is open.", path.display()));
+            } else {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.recent.remove(&path);
+                        self.status = Some((format!("Deleted {}", path.display()), self.now_secs));
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("Delete failed: {}: {err}", path.display()));
+                    }
                 }
-                Err(err) => {
-                    self.error = Some(format!("Delete failed: {}: {err}", path.display()));
-                }
+                self.reload_file_listing();
             }
-            self.reload_file_listing();
         }
         if commit_path {
             // Tilde expansion (POSIX shells only) and trimming make typed
