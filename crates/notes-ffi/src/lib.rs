@@ -324,10 +324,18 @@ impl Session {
 
     /// Info about every page.
     pub fn pages(&self) -> Result<Vec<PageInfo>, NotesError> {
-        let count = self.page_count();
-        let mut result = Vec::with_capacity(count as usize);
+        // One lock for the whole list (self.page() would lock per page).
+        let session = self.lock();
+        let count = session.page_count();
+        let pdf = session.pdf();
+        let mut result = Vec::with_capacity(count);
         for index in 0..count {
-            result.push(self.page(index)?);
+            let size = pdf.page_size(index).map_err(NotesError::from)?;
+            result.push(PageInfo {
+                index: index as u32,
+                width_pt: size.width_pt(),
+                height_pt: size.height_pt(),
+            });
         }
         Ok(result)
     }
@@ -335,8 +343,11 @@ impl Session {
     /// Rasterizes a page (content only — the shell draws the ink itself).
     pub fn render_page(&self, page: u32, dpi: f32) -> Result<RenderedImage, NotesError> {
         let spec = render_spec(dpi)?;
-        let session = self.lock();
-        let rendered = session.pdf().render_page_content(page as usize, spec)?;
+        // Take a handle to the rasterizer, then release the session lock before
+        // the (potentially slow) rasterization: pointer input, page queries
+        // and saves on the UI thread are not blocked while a page renders.
+        let pdf = { self.lock().pdf_arc() };
+        let rendered = pdf.render_page_content(page as usize, spec)?;
         Ok(rendered_to_ffi(rendered))
     }
 
@@ -347,8 +358,8 @@ impl Session {
         dpi: f32,
     ) -> Result<RenderedImage, NotesError> {
         let spec = render_spec(dpi)?;
-        let session = self.lock();
-        let rendered = session.pdf().render_page(page as usize, spec)?;
+        let pdf = { self.lock().pdf_arc() };
+        let rendered = pdf.render_page(page as usize, spec)?;
         Ok(rendered_to_ffi(rendered))
     }
 

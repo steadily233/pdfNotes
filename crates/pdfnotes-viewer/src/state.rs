@@ -530,10 +530,58 @@ impl ViewerState {
     }
 
     /// Indices of all pages whose rectangle overlaps the viewport, in order.
+    ///
+    /// Binary-searches the page stack for the first page that can still reach
+    /// into the viewport, so only the visible pages (plus a couple of edges)
+    /// are projected: O(log n + k) instead of O(n) for large documents.
     pub fn visible_pages(&self) -> Vec<usize> {
-        (0..self.page_count())
-            .filter(|&page| self.page_intersects_viewport(page))
-            .collect()
+        let count = self.page_count();
+        if count == 0 || self.viewport.0 <= 0.0 || self.viewport.1 <= 0.0 {
+            return Vec::new();
+        }
+        // Vertical extent of the viewport in content coordinates (points at
+        // the zoom-independent stack scale, or pixels in per-page fit mode).
+        let (first, last) = self.page_range_in_viewport();
+        let mut visible = Vec::new();
+        for page in first..=last {
+            if self.page_intersects_viewport(page) {
+                visible.push(page);
+            }
+        }
+        visible
+    }
+
+    /// Smallest and largest page index whose vertical extent can intersect the
+    /// viewport, using the monotone `page_tops_pt` stack. The range is
+    /// conservative (it may include pages that turn out to be off-screen
+    /// horizontally); [`ViewerState::page_intersects_viewport`] filters them.
+    fn page_range_in_viewport(&self) -> (usize, usize) {
+        let count = self.page_count();
+        let per_page = self.per_page_fit_active();
+        // Vertical content coordinates of the viewport edges.
+        let (view_top, view_bottom) = if per_page {
+            // Per-page mode: heights are in pixels at each page's own zoom.
+            // Walk the stack to map the viewport into page units is O(n);
+            // fall back to the whole range in that rare (mixed page size)
+            // mode — the caller still filters with the exact rects.
+            return (0, count - 1);
+        } else {
+            let zoom = self.zoom().max(f32::EPSILON);
+            (self.scroll_pt, self.scroll_pt + self.viewport.1 / zoom)
+        };
+        // `page_tops_pt` is strictly increasing (page heights are positive).
+        // A page can intersect the viewport only if its top is above the
+        // viewport bottom and its bottom (the next page's top minus the gap)
+        // is below the viewport top.
+        let first = self
+            .page_tops_pt
+            .partition_point(|&top| top < view_top)
+            .saturating_sub(1);
+        let last = self
+            .page_tops_pt
+            .partition_point(|&top| top < view_bottom)
+            .min(count - 1);
+        (first.min(last), last)
     }
 
     /// Whether a page's rectangle intersects the viewport.

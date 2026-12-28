@@ -32,6 +32,7 @@ mod icons;
 mod image_decode;
 mod ink_layer;
 mod prefs;
+mod save_worker;
 mod theme;
 mod thumbnails;
 mod worker;

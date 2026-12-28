@@ -548,12 +548,21 @@ impl AnnotatedPdf {
     /// document plus an appended update. Subsequent saves start from the new
     /// bytes, so the `/Prev` chain stays valid.
     pub fn save(&mut self) -> Result<Vec<u8>> {
+        Ok(self.save_arc()?.as_ref().clone())
+    }
+
+    /// Incremental save returning the new revision as a shared `Arc` (the same
+    /// allocation the writer keeps for the next update, so the caller does not
+    /// need another copy of a large document).
+    pub fn save_arc(&mut self) -> Result<Arc<Vec<u8>>> {
         // Previous revision: parsed once after opening, afterwards a tiny
         // metadata-only skeleton (no objects) of the last saved revision.
         let previous = match self.save_state.take() {
             Some(state) => state,
             None => Document::load_mem(self.original.as_slice()).map_err(pdf_err)?,
         };
+        // lopdf's IncrementalDocument copies `prev_bytes` into its own Vec;
+        // unavoidable through that API (one copy of the previous revision).
         let mut incremental =
             lopdf::IncrementalDocument::create_from(self.original.as_ref().clone(), previous);
 
@@ -585,8 +594,9 @@ impl AnnotatedPdf {
         // wrong xref section.
         next_state.xref_section_count = incremental.new_document.xref_section_count;
         self.save_state = Some(next_state);
-        self.original = Arc::new(out.clone());
-        Ok(out)
+        let shared = Arc::new(out);
+        self.original = Arc::clone(&shared);
+        Ok(shared)
     }
 
     /// Inserts a new page directly after page `after` (zero-based).
@@ -1003,14 +1013,20 @@ impl AnnotatedPdf {
     /// Rewrites the complete document from scratch (no stale revisions), with
     /// only the objects of the current state.
     pub fn save_compact(&mut self) -> Result<Vec<u8>> {
+        Ok(self.save_compact_arc()?.as_ref().clone())
+    }
+
+    /// Compacting save returning the new revision as a shared `Arc`.
+    pub fn save_compact_arc(&mut self) -> Result<Arc<Vec<u8>>> {
         let mut doc = self.doc.clone();
         let mut out = Vec::new();
         doc.save_to(&mut out).map_err(pdf_err)?;
-        self.original = Arc::new(out.clone());
+        let shared = Arc::new(out);
+        self.original = Arc::clone(&shared);
         self.changed.clear();
         // The next incremental save starts from this compacted revision.
         self.save_state = None;
-        Ok(out)
+        Ok(shared)
     }
 
     fn mark_new_objects_since(&mut self, before_max: u32) {

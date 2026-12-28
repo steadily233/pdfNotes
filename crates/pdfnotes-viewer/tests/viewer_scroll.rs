@@ -136,6 +136,38 @@ fn visible_pages_lists_pages_overlapping_the_viewport() {
 }
 
 #[test]
+fn visible_pages_matches_a_linear_scan_across_the_whole_stack() {
+    // Many pages, scrolled through in small steps: the binary-searched
+    // visible range must agree with an exact per-page intersection test.
+    let pages: Vec<PageSize> = (0..40)
+        .map(|i| size(200.0, 200.0 + (i % 5) as f32 * 50.0))
+        .collect();
+    let mut state = ViewerState::new(pages.clone());
+    state.set_viewport_size(400.0, 500.0);
+    let zoom = state.zoom();
+    let gap = PAGE_GAP_PT;
+    for step in 0..200 {
+        state.scroll_by_px(step as f32 * 25.0);
+        let scroll = state.scroll_pt();
+        let mut expected = Vec::new();
+        let mut top_pt = 0.0_f32;
+        for (i, page) in pages.iter().enumerate() {
+            let top = (top_pt - scroll) * zoom;
+            let height = page.height_pt() * zoom;
+            if top + height > 0.0 && top < 500.0 {
+                expected.push(i);
+            }
+            top_pt += page.height_pt() + gap;
+        }
+        assert_eq!(
+            state.visible_pages(),
+            expected,
+            "step {step} scroll {scroll}"
+        );
+    }
+}
+
+#[test]
 fn current_page_is_the_one_with_the_largest_visible_area() {
     let mut state = three_pages();
     assert_eq!(state.current_page(), 0);

@@ -191,6 +191,15 @@ impl Session {
         if !self.is_dirty() {
             return Ok(Vec::new());
         }
+        Ok(self.save_arc()?.as_ref().clone())
+    }
+
+    /// Saves and returns the new revision as a shared `Arc` (no copy of the
+    /// document bytes for the caller that can share it).
+    pub fn save_arc(&mut self) -> Result<Arc<Vec<u8>>> {
+        if !self.is_dirty() {
+            return Ok(Arc::new(Vec::new()));
+        }
         // Borrow the strokes instead of cloning them on every save, and do not
         // re-open/re-parse the PDF afterwards: the writer keeps its own state.
         let bytes = {
@@ -203,20 +212,43 @@ impl Session {
             let grown_too_much = self.bytes.len()
                 > self.compact_baseline_len + self.compact_baseline_len / 2 + 64 * 1024;
             let (bytes, incremental) = if grown_too_much {
-                let compacted = self.annotated.save_compact()?;
+                let compacted = self.annotated.save_compact_arc()?;
                 self.compact_baseline_len = compacted.len();
                 (compacted, false)
             } else {
-                (self.annotated.save()?, true)
+                (self.annotated.save_arc()?, true)
             };
             self.last_save_incremental = incremental;
             bytes
         };
-        self.bytes = Arc::new(bytes.clone());
+        // The writer and the session share the new revision: one copy of the
+        // (possibly huge) document bytes, no clone per save.
+        self.bytes = Arc::clone(&bytes);
         self.synced_revision = self.ink.revision();
         self.dirty = false;
         self.last_edit_ms = None;
         Ok(bytes)
+    }
+
+    /// Serializes the session's dirty state into PDF bytes without writing
+    /// them, returning the bytes, the previous file length and whether the
+    /// result is an incremental append (so a background writer can append
+    /// the suffix instead of rewriting the file). `None` when the session is
+    /// clean.
+    ///
+    /// This is the serialization half of [`Session::save_to_file`]: a shell
+    /// that wants the disk write off the UI thread calls this, then writes
+    /// the bytes itself with [`write_file_atomic`].
+    pub fn save_for_worker(&mut self) -> Option<(std::sync::Arc<Vec<u8>>, usize, bool)> {
+        if !self.is_dirty() {
+            return None;
+        }
+        let previous_len = self.bytes.len();
+        let bytes = self.save_arc().ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        Some((bytes, previous_len, self.last_save_incremental))
     }
 
     /// Writes the document to `path` (same file, atomic replace: a temporary
@@ -229,7 +261,7 @@ impl Session {
     /// stale temp copy is never a valid replacement.
     pub fn save_to_file(&mut self, path: &Path) -> Result<bool> {
         let previous_len = self.bytes.len();
-        let bytes = self.save()?;
+        let bytes = self.save_arc()?;
         if bytes.is_empty() {
             return Ok(false);
         }
@@ -433,6 +465,13 @@ fn remove_stale_temp(path: &Path) -> std::io::Result<()> {
 /// crashed save does not leave hundreds of megabytes behind.
 pub fn clean_up_temp_file(path: &Path) -> std::io::Result<()> {
     remove_stale_temp(path)
+}
+
+/// Writes `bytes` to `path` atomically (temp sibling + rename, in-place
+/// fallback where a sibling file cannot be created), like the session's own
+/// saves. Public so a shell can write saved bytes from a background thread.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

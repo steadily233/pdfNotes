@@ -66,6 +66,9 @@ apps/
     src/thumbnails.rs          sidebar page thumbnails (background ThumbnailWorker, ThumbnailQueue, spec/order helpers)
     src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
     src/worker.rs              background render thread (mpsc): whole-page rasters + viewport tiles
+    src/save_worker.rs         background exit writer: writes saved PDF bytes to disk off the UI
+                               thread (incremental append when the disk matches, atomic replace
+                               otherwise); the window closes when the last write finished
     src/ink_layer.rs           retained raster ink layer per page (vello_cpu, dirty-rect updates);
                                should_use_vector_ink (= deep zoom switches to vector meshes)
     src/main.rs                window setup, optional `[file.pdf]` argument
@@ -138,7 +141,8 @@ line per document). `color_picker` = free colour picker button in the toolbar (S
   `scroll_pt()`, `scroll_by_px(dy)` (positive = down the document), `pan_x()`, `pan_x_by(dx)`,
   `zoom_by(f)`, `zoom_in()`, `zoom_out()`, `set_zoom(z)`, `fit_width()` (zoom changes keep the
   content point at the viewport centre), `goto_page(i)` (page top -> viewport top, resets pan_x),
-  `next_page()`, `prev_page()`, `current_page()` (largest visible area), `visible_pages()`,
+  `next_page()`, `prev_page()`, `current_page()` (largest visible area), `visible_pages()`
+  (binary-searches the page stack: O(log n + k) instead of scanning every page),
   `page_rect(i) -> (x, y, w, h)` (viewport-local logical px; `visible_pages()` requires both vertical
   AND horizontal overlap with the viewport, so a page panned sideways out of view is not rendered), `page_at(x, y) -> Option<(page, (px, pt)>`
   (`None` in gaps/outside), `page_to_screen(i, px, py)`, `screen_to_page(i, x, y)`.
@@ -180,7 +184,8 @@ line per document). `color_picker` = free colour picker button in the toolbar (S
   private payload, `/OC` reference to the `pdfnotes Ink` OCG (`/OCProperties` `/OCGs` + `/D
   /Order` created once). Foreign annotations on the page are preserved; empty list removes all
   pdfnotes ink. Unknown page -> `PageOutOfRange`.
-- `save() -> Result<Vec<u8>>` — **true incremental update**: only the objects added/changed since
+- `save() -> Result<Vec<u8>>` / `save_arc() -> Result<Arc<Vec<u8>>>` (shared revision, no copy for
+  callers that can keep the `Arc`) / `save_compact_arc()` — **true incremental update**: only the objects added/changed since
   the last save are appended (`changed: BTreeSet<ObjectId>`, maintained by `write_annotations`,
   `ensure_layer` and `insert_page_after`); the previous revision is kept as a metadata-only
   skeleton (`save_state`, no objects), so a save neither re-parses nor clones the whole document.
@@ -233,7 +238,11 @@ line per document). `color_picker` = free colour picker button in the toolbar (S
 `pdf_arc() -> Arc<PdfDocument>` (for the render worker), `ink()/ink_mut()`, `current_bytes()`,
 `is_dirty()`, `sync(now_ms) -> bool` (detects edits via `InkCanvas::revision()`, records the
 edit time), `autosave_due(now_ms)` (`AUTOSAVE_DEBOUNCE_MS = 15_000`, i.e. autosave 15 s after the last edit), `save() -> Result<Vec<u8>>`
-(empty `Vec` when clean; writes the ink into the PDF incrementally), `save_to_file(&Path)`
+(empty `Vec` when clean; writes the ink into the PDF incrementally), `save_arc() -> Result<Arc<Vec<u8>>>`
+(shared revision; the session, the writer and this `Arc` are one allocation), `save_for_worker() ->
+Option<(Arc<Vec<u8>>, previous_len, incremental)>` (serialization half of `save_to_file`: the shell
+may write the bytes on a background thread via [`write_file_atomic`] / incremental append),
+`write_file_atomic(path, bytes)`, `save_to_file(&Path)`
 (atomic temp-file + rename, no sidecar; incremental saves **append the suffix to the existing file
 in place** when the file on disk is still the previous revision, avoiding full rewrites of large
 PDFs), `export_pages(&[usize]) -> Result<Vec<u8>>` (PDF export of a page selection incl. ink),
@@ -515,6 +524,11 @@ one undo step per erase gesture).
   Threshold 12 px like the scale handle.
 - Persistence: each tab's `Session` writes its own PDF (incremental, atomic temp+rename, no sidecar
   files) — Cmd/Ctrl+S, autosave, on quit and on window close (`close_requested` / `on_exit`).
+  The exit path serializes dirty tabs on the UI thread and writes the bytes on the background
+  `save_worker` thread; the window close is deferred (`CancelClose`, then a fresh `Close` once the
+  writes finished) so large PDFs never freeze the window while closing; a failed exit write keeps
+  the window open and shows the error. The frame hook coalesces the per-frame workspace snapshot
+  with a cheap fingerprint (`workspace_fingerprint`) so unchanged frames do no snapshot/encode.
   Short-lived status pill "Saved"/"Autosaved"/"Page added"/"Page deleted"/"Page moved"/"Notebook created".
 
 `notes-ffi` (UniFFI facade for Android/iOS shells; crate `notes_ffi`, UDL `crates/notes-ffi/src/notes_ffi.udl`):
@@ -680,7 +694,7 @@ cargo run -p pdfnotes-desktop -- path/to/file.pdf   # desktop preview GUI
 - Encrypted PDFs: `InvalidPdf` (no password API yet).
 - Desktop ink is not persisted: closing the app loses annotations. Highlighter is drawn with plain
   alpha blending (no multiply), strokes have no pressure/smoothing, no eraser partial-stroke mode.
-- `render_page` rebuilds its `RenderCache` each call (fine for CLI; add a cache handle when the mobile canvas needs repeated renders).
+- `render_page` rebuilds its `RenderCache` each call (fine for CLI; add a cache handle when the mobile canvas needs repeated renders). hayro's `RenderCache` is `Rc`-based (`!Send`/`!Sync`) and the workspace forbids `unsafe`, so a shared/thread-local cache cannot be built here; consecutive pages re-parse fonts and glyph outlines.
 - No font fallback assets beyond hayro's built-in standard fonts (`InterpreterSettings::default()`).
 - Highlighter text snapping is horizontal-text oriented (a rotated text line becomes a tall box and is
   not highlighted sensibly); the live stroke preview does not show the snapped result until release;

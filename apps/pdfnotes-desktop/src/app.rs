@@ -28,6 +28,7 @@ use crate::icons::{self, Icon};
 use crate::image_decode;
 use crate::ink_layer::{InkLayer, dark_ink_color, fit_scale, should_use_vector_ink};
 use crate::prefs::{self, DocumentPrefs, ToolbarPosition, WorkspacePrefs};
+use crate::save_worker::{SaveWorker, WriteDone, WriteJob};
 use crate::theme;
 use crate::thumbnails::{self, ThumbnailQueue, ThumbnailWorker};
 use crate::worker::{RenderJob, RenderWorker};
@@ -436,6 +437,17 @@ pub struct PreviewApp {
     page_jump_focus: bool,
     /// Whether a close was requested (save before really closing).
     close_requested: bool,
+    /// Background writer for the exit path (large PDFs must not freeze the
+    /// window while the last revision is written to disk).
+    save_worker: SaveWorker,
+    /// Exit writes still in flight (the window closes when it reaches 0).
+    exit_writes_pending: usize,
+    /// Whether the window manager's close was deferred until the exit writes
+    /// finished.
+    exit_close_pending: bool,
+    /// Set when an exit write failed: the window stays open and shows the
+    /// error instead of silently losing edits.
+    exit_save_failed: Option<String>,
     /// Last title sent to the window manager.
     window_title: String,
     /// Export popover state: page range text ("1-3, 5"), format.
@@ -478,6 +490,9 @@ pub struct PreviewApp {
     /// Encoded workspace last written to the preferences file (avoids writing
     /// the file on every frame).
     last_workspace: String,
+    /// Fingerprint of the workspace state at the last persist attempt (skips
+    /// the per-frame snapshot/encode while nothing relevant changed).
+    last_workspace_fingerprint: u64,
     initial_path: Option<PathBuf>,
 }
 
@@ -502,6 +517,10 @@ impl PreviewApp {
             page_jump: None,
             page_jump_focus: false,
             close_requested: false,
+            save_worker: SaveWorker::spawn(cc.egui_ctx.clone()),
+            exit_writes_pending: 0,
+            exit_close_pending: false,
+            exit_save_failed: None,
             window_title: String::new(),
             export_pages_text: String::new(),
             export_format: ExportFormat::Pdf,
@@ -519,6 +538,7 @@ impl PreviewApp {
             zoom_change_at: 0.0,
             last_zoom: [0.0, 0.0],
             last_workspace: String::new(),
+            last_workspace_fingerprint: 0,
             initial_path,
         };
         if app.initial_path.is_some() {
@@ -654,14 +674,56 @@ impl PreviewApp {
         }
     }
 
+    /// Cheap fingerprint of everything `workspace_snapshot` would encode:
+    /// the open tabs (paths), the focused pane, and the per-document drawing
+    /// settings of the open tabs (ink revision). When it matches the last
+    /// frame, `persist_workspace` skips building the snapshot and encoding it.
+    fn workspace_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.panes[self.focused_pane].tab.hash(&mut hasher);
+        self.split.hash(&mut hasher);
+        self.sidebar_open.hash(&mut hasher);
+        self.toolbar_position.as_str().hash(&mut hasher);
+        self.color_picker.hash(&mut hasher);
+        self.page_overlay.hash(&mut hasher);
+        self.fit_width_per_page.hash(&mut hasher);
+        self.documents.len().hash(&mut hasher);
+        for tab in &self.tabs {
+            tab.id.hash(&mut hasher);
+            tab.path.hash(&mut hasher);
+            tab.session.ink().revision().hash(&mut hasher);
+            tool_key(tab.session.ink().tool()).hash(&mut hasher);
+            size_key(tab.session.ink().size()).hash(&mut hasher);
+            hex_color(tab.session.ink().color()).hash(&mut hasher);
+            tab.session
+                .ink()
+                .stabilizer_strength()
+                .to_bits()
+                .hash(&mut hasher);
+            shape_key(tab.session.ink().shape_kind()).hash(&mut hasher);
+            tab.session
+                .ink()
+                .eraser_mode()
+                .eq(&EraserMode::Partial)
+                .hash(&mut hasher);
+            hex_color(tab.session.ink().highlighter_color()).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Writes the workspace preferences if they changed since the last write.
     fn persist_workspace(&mut self) {
+        if self.last_workspace_fingerprint == self.workspace_fingerprint() {
+            return;
+        }
         let snapshot = self.workspace_snapshot();
         let encoded = prefs::encode(&snapshot);
         if encoded != self.last_workspace {
             prefs::save(&snapshot);
             self.last_workspace = encoded;
         }
+        self.last_workspace_fingerprint = self.workspace_fingerprint();
     }
 
     fn open_initial(&mut self, ctx: &egui::Context) {
@@ -962,20 +1024,75 @@ impl PreviewApp {
         }
     }
 
-    /// Saves all dirty tabs before closing the app.
+    /// Starts saving all dirty tabs before closing the app. The serialization
+    /// (incremental, cheap) happens here; writing the bytes to disk runs on
+    /// the background writer so closing a large document never freezes the
+    /// window. `exit_writes_pending` counts the writes; the close is sent
+    /// from [`PreviewApp::poll_exit_writes`] once they are done.
     fn save_on_exit(&mut self) {
+        if self.exit_close_pending {
+            return;
+        }
         let mut error = None;
         for tab in &mut self.tabs {
             if !tab.session.is_dirty() {
                 continue;
             }
-            if let Err(err) = tab.session.save_to_file(&tab.path) {
-                error = Some(format!("Save failed: {err}"));
-                eprintln!("pdfnotes: save on exit failed for {}: {err}", tab.title);
+            let Some((bytes, previous_len, incremental)) = tab.session.save_for_worker() else {
+                continue;
+            };
+            let job = WriteJob {
+                path: tab.path.clone(),
+                bytes,
+                previous_len: if incremental {
+                    Some(previous_len)
+                } else {
+                    None
+                },
+            };
+            if self.save_worker.submit(job) {
+                self.exit_writes_pending += 1;
+            } else {
+                error = Some("Could not start the save thread".to_string());
             }
         }
+        // Always defer the close when this ran from the window manager: even
+        // with no dirty tabs the deferred Close must be sent so the window
+        // actually closes.
+        self.exit_close_pending = true;
         if let Some(err) = error {
             self.error = Some(err);
+        }
+    }
+
+    /// Drains finished exit writes. When the last one is done the deferred
+    /// close is sent (or an error shown and the close aborted).
+    fn poll_exit_writes(&mut self, ctx: &egui::Context) {
+        let mut failures = Vec::new();
+        while let Some(WriteDone { path, result }) = self.save_worker.try_recv() {
+            self.exit_writes_pending = self.exit_writes_pending.saturating_sub(1);
+            if let Err(err) = result {
+                failures.push(format!("Save failed: {}: {err}", path.display()));
+            }
+        }
+        if !failures.is_empty() {
+            self.exit_save_failed = Some(failures.join("; "));
+            self.error = self.exit_save_failed.clone();
+            self.exit_close_pending = false;
+            return;
+        }
+        if self.exit_close_pending && self.exit_writes_pending == 0 {
+            self.exit_close_pending = false;
+            self.exit_save_failed = None;
+            self.close_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // While exit writes are in flight the window stays open: keep the
+        // event loop turning so poll_exit_writes() runs even without user
+        // input.
+        if self.exit_writes_pending > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -1026,7 +1143,8 @@ impl PreviewApp {
             return;
         }
         if command && ctx.input(|i| i.key_pressed(egui::Key::Q)) {
-            self.save_on_exit();
+            // Same path as the window close button: the Close is only sent
+            // after the background exit writes finished.
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -4040,17 +4158,41 @@ impl eframe::App for PreviewApp {
         // Remember the open documents for the next launch.
         self.persist_workspace();
 
-        // The window manager asked to close: flush pending ink first.
+        // Drain finished background exit writes; when they are all done the
+        // deferred close is sent here.
+        self.poll_exit_writes(ctx);
+
+        // The window manager asked to close: flush pending ink first. If any
+        // tab is dirty the close is deferred until the background writes are
+        // done (see save_on_exit / poll_exit_writes); a clean window closes
+        // immediately.
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_requested {
-            self.save_on_exit();
-            self.close_requested = true;
+            if self.exit_close_pending || self.tabs.iter().any(|tab| tab.session.is_dirty()) {
+                if !self.exit_close_pending {
+                    self.save_on_exit();
+                }
+                // Cancel this close request; poll_exit_writes() sends a new
+                // Close once the writes are finished.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                self.close_requested = true;
+            }
         }
 
         self.overlay(ctx, canvas_top);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_on_exit();
+        // Normally the deferred close already wrote everything on the save
+        // thread; this is the last-resort synchronous flush for exit paths
+        // that bypass the window close (e.g. a logout signal).
+        for tab in &mut self.tabs {
+            if tab.session.is_dirty()
+                && let Err(err) = tab.session.save_to_file(&tab.path)
+            {
+                eprintln!("pdfnotes: save on exit failed for {}: {err}", tab.title);
+            }
+        }
         self.persist_workspace();
     }
 }
