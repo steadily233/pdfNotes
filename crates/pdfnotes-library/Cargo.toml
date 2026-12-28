@@ -1,0 +1,10 @@
+[package]
+name = "pdfnotes-library"
+description = "Recent documents (MRU) and folder listing for the pdfnotes shells"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

@@ -19,6 +19,7 @@ pdfnotes-viewer = { path = "crates/pdfnotes-viewer" }
 pdfnotes-ink = { path = "crates/pdfnotes-ink" }
 pdfnotes-pdf = { path = "crates/pdfnotes-pdf" }
 pdfnotes-session = { path = "crates/pdfnotes-session" }
+pdfnotes-library = { path = "crates/pdfnotes-library" }
 
 clap = { version = "4", features = ["derive"] }
 hayro = "0.10"

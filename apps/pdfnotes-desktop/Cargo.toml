@@ -18,6 +18,7 @@ pdfnotes-viewer.workspace = true
 pdfnotes-ink.workspace = true
 pdfnotes-pdf.workspace = true
 pdfnotes-session.workspace = true
+pdfnotes-library.workspace = true
 eframe = "0.33"
 vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
 png = "0.18"

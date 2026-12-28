@@ -31,6 +31,7 @@ use crate::prefs::{self, DocumentPrefs, ToolbarPosition, WorkspacePrefs};
 use crate::theme;
 use crate::thumbnails::{self, ThumbnailQueue, ThumbnailWorker};
 use crate::worker::{RenderJob, RenderWorker};
+use pdfnotes_library::{EntryKind, FolderListing, Recent};
 
 const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
 
@@ -86,6 +87,17 @@ enum Popover {
     Shape,
     Export,
     Color,
+}
+
+/// Which list the left sidebar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SidebarTab {
+    /// Thumbnails of the pages of the focused document.
+    #[default]
+    Pages,
+    /// Lightweight file browser: recently opened PDFs and the PDFs of the
+    /// current folder (navigate folders, type a path, add a tab).
+    Files,
 }
 
 /// Output format of the page export.
@@ -443,6 +455,23 @@ pub struct PreviewApp {
     export_format: ExportFormat,
     /// Left page sidebar visible (collapsible). Persisted in the workspace prefs.
     sidebar_open: bool,
+    /// Which list the sidebar shows (page thumbnails or the file browser).
+    sidebar_tab: SidebarTab,
+    /// Recently opened documents, newest first (the file sidebar's top section).
+    recent: Recent,
+    /// Folder currently listed by the file browser.
+    file_folder: PathBuf,
+    /// Text of the path field in the file browser (edited, committed with Enter).
+    file_path_text: String,
+    /// Cached listing of `file_folder` (re-read on navigation).
+    file_listing: FolderListing,
+    /// Error of the last folder read (shown above the listing).
+    file_error: Option<String>,
+    /// Focus the file browser's path field on the next frame (Cmd/Ctrl+L).
+    file_focus_path: bool,
+    /// Files requested for deletion in the previous frame (the page sidebar
+    /// shows their rows; the file browser confirms them).
+    file_delete_pending: Option<PathBuf>,
     /// Where the floating toolbar is shown (Top/Bottom). Persisted.
     toolbar_position: ToolbarPosition,
     /// Whether the free colour picker button is shown in the toolbar (togglable
@@ -478,6 +507,8 @@ pub struct PreviewApp {
     /// Encoded workspace last written to the preferences file (avoids writing
     /// the file on every frame).
     last_workspace: String,
+    /// Encoded recent-documents list last written to `recent.txt`.
+    last_recent: String,
     initial_path: Option<PathBuf>,
 }
 
@@ -506,6 +537,14 @@ impl PreviewApp {
             export_pages_text: String::new(),
             export_format: ExportFormat::Pdf,
             sidebar_open: true,
+            sidebar_tab: SidebarTab::Pages,
+            recent: Recent::default(),
+            file_folder: PathBuf::new(),
+            file_path_text: String::new(),
+            file_listing: FolderListing::default(),
+            file_error: None,
+            file_focus_path: false,
+            file_delete_pending: None,
             toolbar_position: ToolbarPosition::Top,
             color_picker: false,
             page_overlay: false,
@@ -519,6 +558,7 @@ impl PreviewApp {
             zoom_change_at: 0.0,
             last_zoom: [0.0, 0.0],
             last_workspace: String::new(),
+            last_recent: String::new(),
             initial_path,
         };
         if app.initial_path.is_some() {
@@ -552,6 +592,12 @@ impl PreviewApp {
             }
         }
         self.sidebar_open = saved.sidebar_open;
+        // The recent list has its own file (recent.txt); fall back to the
+        // list embedded in the workspace file of older versions.
+        let loaded_recent = prefs::load_recent()
+            .or_else(|| Some(Recent::new(saved.recent.clone())))
+            .unwrap_or_default();
+        self.recent = loaded_recent;
         self.toolbar_position = saved.toolbar_position;
         self.color_picker = saved.color_picker;
         self.page_overlay = saved.page_overlay;
@@ -560,6 +606,19 @@ impl PreviewApp {
             pane.state.set_fit_width_per_page(self.fit_width_per_page);
         }
         self.documents = saved.documents.clone();
+        // The file browser starts in the saved folder (or next to the focused
+        // document) and shows the recently opened documents.
+        let start = saved
+            .folder
+            .clone()
+            .filter(|folder| folder.is_dir())
+            .unwrap_or_else(|| {
+                pdfnotes_library::default_folder(self.focused_tab().map(|t| t.path.as_path()))
+            });
+        self.set_file_folder(start);
+        if !self.recent.is_empty() {
+            self.recent.prune(|path| path.is_file());
+        }
         // Apply the per-document drawing settings to the restored tabs.
         let saved_docs = self.documents.clone();
         for tab in &mut self.tabs {
@@ -651,6 +710,10 @@ impl PreviewApp {
             page_overlay: self.page_overlay,
             fit_width_per_page: self.fit_width_per_page,
             documents: self.documents_snapshot(),
+            // The recent list is persisted separately (recent.txt); the
+            // workspace file still round-trips it for compatibility.
+            recent: self.recent.entries().to_vec(),
+            folder: Some(self.file_folder.clone()),
         }
     }
 
@@ -660,6 +723,11 @@ impl PreviewApp {
         let encoded = prefs::encode(&snapshot);
         if encoded != self.last_workspace {
             prefs::save(&snapshot);
+            let recent = self.recent.encode();
+            if recent != self.last_recent {
+                prefs::save_recent(&self.recent);
+                self.last_recent = recent;
+            }
             self.last_workspace = encoded;
         }
     }
@@ -801,10 +869,35 @@ impl PreviewApp {
                 self.last_pointer = None;
                 self.error = None;
                 self.popover = Popover::None;
+                if let Some(tab) = self.tabs.last() {
+                    let canonical =
+                        fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone());
+                    self.recent.touch(canonical);
+                }
+                self.remember_folder_of_opened();
             }
             Err(message) => {
                 self.error = Some(message);
             }
+        }
+    }
+
+    /// Points the file browser at the folder of the document that was just
+    /// opened (when it differs from the folder currently shown).
+    fn remember_folder_of_opened(&mut self) {
+        let Some(path) = self.focused_tab().map(|tab| tab.path.clone()) else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let folder = if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        };
+        if self.file_folder != folder {
+            self.set_file_folder(folder);
         }
     }
 
@@ -830,6 +923,41 @@ impl PreviewApp {
             return Err(format!("{}: document has no pages", path.display()));
         }
         Ok((session, page_sizes))
+    }
+
+    /// Shows `folder` in the file browser and re-reads its listing.
+    fn set_file_folder(&mut self, folder: PathBuf) {
+        self.file_folder = folder;
+        self.file_path_text = self.file_folder.display().to_string();
+        self.reload_file_listing();
+    }
+
+    /// Re-reads the listing of `file_folder` (folders and PDFs only).
+    fn reload_file_listing(&mut self) {
+        match pdfnotes_library::list_pdfs(&self.file_folder) {
+            Ok(listing) => {
+                self.file_listing = listing;
+                self.file_error = None;
+            }
+            Err(err) => {
+                self.file_listing = FolderListing::default();
+                self.file_error = Some(format!("{}: {err}", self.file_folder.display()));
+            }
+        }
+    }
+
+    /// The folder above `file_folder`, or `None` at a filesystem root.
+    fn parent_folder(&self) -> Option<PathBuf> {
+        self.file_folder
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
+    /// Opens `path` in a tab and closes the file browser's delete prompt.
+    fn open_from_browser(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.file_delete_pending = None;
+        self.open_path(path, ctx);
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -1021,6 +1149,31 @@ impl PreviewApp {
         }
 
         let (command, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
+        // The file browser's path field focuses on Cmd/Ctrl+L (browser
+        // convention); with no document open the sidebar toggles anyway.
+        if command && ctx.input(|i| i.key_pressed(egui::Key::L)) {
+            if !self.sidebar_open || self.sidebar_tab != SidebarTab::Files {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                if self.file_folder.as_os_str().is_empty() {
+                    let start = pdfnotes_library::default_folder(
+                        self.focused_tab().map(|tab| tab.path.as_path()),
+                    );
+                    self.set_file_folder(start);
+                }
+            }
+            self.file_focus_path = true;
+            return;
+        }
+        if command && shift && ctx.input(|i| i.key_pressed(egui::Key::O)) {
+            if self.sidebar_open && self.sidebar_tab == SidebarTab::Files {
+                self.sidebar_tab = SidebarTab::Pages;
+            } else {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+            }
+            return;
+        }
         if command && ctx.input(|i| i.key_pressed(egui::Key::O)) {
             self.open_dialog(ctx);
             return;
@@ -1165,6 +1318,12 @@ impl PreviewApp {
     /// docked tab bar, or 0 when no document is open).
     fn overlay(&mut self, ctx: &egui::Context, canvas_top: f32) {
         let p = theme::c(ctx);
+        // With no document open, show a small start screen over the empty
+        // canvas (open a PDF, create a notebook, or pick from the file
+        // sidebar on the left if it is open).
+        if self.tabs.is_empty() && self.sidebar_tab != SidebarTab::Files {
+            self.empty_state_ui(ctx);
+        }
         // The page overview (thumbnails grid) covers the canvas when open.
         if self.page_overlay && self.focused_tab().is_some() {
             self.page_overlay_ui(ctx, canvas_top);
@@ -1243,6 +1402,103 @@ impl PreviewApp {
                         Popover::Color => self.color_popover(ctx, ui),
                     });
                 });
+        }
+    }
+
+    /// Start screen shown when no document is open: open a PDF, create a
+    /// notebook, or open the file sidebar (recent + folder list). Clicking one
+    /// of the last opened documents reopens it directly without a file dialog.
+    fn empty_state_ui(&mut self, ctx: &egui::Context) {
+        let p = theme::c(ctx);
+        let mut open: Option<PathBuf> = None;
+        let mut open_dialog = false;
+        let mut new_notebook = false;
+        let mut show_files = false;
+        egui::Area::new(egui::Id::new("empty-state"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(p.toolbar_fill)
+                    .stroke(egui::Stroke::new(1.0_f32, p.toolbar_border))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        ui.set_min_width(300.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        ui.label(
+                            egui::RichText::new("pdfnotes")
+                                .size(17.0)
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Open a PDF, create a notebook, or pick a recent file.",
+                            )
+                            .size(12.0)
+                            .color(p.text_weak),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open PDF…").clicked() {
+                                open_dialog = true;
+                            }
+                            if ui.button("New notebook").clicked() {
+                                new_notebook = true;
+                            }
+                            if ui.button("File sidebar").clicked() {
+                                show_files = true;
+                            }
+                        });
+                        let recent: Vec<PathBuf> = self
+                            .recent
+                            .entries()
+                            .iter()
+                            .filter(|path| path.is_file())
+                            .take(5)
+                            .cloned()
+                            .collect();
+                        if !recent.is_empty() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("RECENT").size(10.0).color(p.text_weak));
+                            for path in recent {
+                                let label = path.file_name().map_or_else(
+                                    || path.display().to_string(),
+                                    |name| name.to_string_lossy().into_owned(),
+                                );
+                                let response = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&label).size(12.5).color(p.text),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                if response.clicked() {
+                                    open = Some(path.clone());
+                                }
+                            }
+                        }
+                    });
+            });
+        if open_dialog {
+            self.open_dialog(ctx);
+        }
+        if new_notebook {
+            self.popover = Popover::NewNotebook;
+        }
+        if show_files {
+            if self.file_folder.as_os_str().is_empty() {
+                self.set_file_folder(pdfnotes_library::default_folder(None));
+            }
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Files;
+        }
+        if let Some(path) = open {
+            self.open_from_browser(path, ctx);
         }
     }
 
@@ -1670,6 +1926,312 @@ impl PreviewApp {
         });
     }
 
+    /// The lightweight file browser in the left sidebar: a header with the
+    /// current folder (parent button, editable path), the recently opened PDFs
+    /// and the PDFs and subfolders of the folder. Clicking a PDF opens or
+    /// focuses it in a tab, clicking a folder navigates into it; Enter in the
+    /// path field jumps to a typed folder or PDF path.
+    fn files_sidebar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let p = theme::c(ctx);
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+        let mut open: Option<PathBuf> = None;
+        let mut navigate: Option<PathBuf> = None;
+        let mut remove_recent: Option<PathBuf> = None;
+        let mut toggle_delete: Option<PathBuf> = None;
+        let mut confirm_delete = false;
+        let mut cancel_delete = false;
+        let mut pick_folder = false;
+        let mut commit_path = false;
+
+        // --- Header ----------------------------------------------------------
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            if icons::icon_button_small(
+                ui,
+                Icon::Up,
+                self.parent_folder().is_some(),
+                "Parent folder",
+            ) && let Some(parent) = self.parent_folder()
+            {
+                navigate = Some(parent);
+            }
+            let title = self.file_folder.file_name().map_or_else(
+                || self.file_folder.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(title).size(12.5).strong().color(p.text))
+                    .truncate(),
+            )
+            .on_hover_text(self.file_folder.display().to_string());
+            ui.take_available_space();
+            if icons::icon_button_small(ui, Icon::Open, true, "Pick a folder…") {
+                pick_folder = true;
+            }
+        });
+        if pick_folder
+            && let Some(folder) = rfd::FileDialog::new()
+                .set_directory(&self.file_folder)
+                .pick_folder()
+        {
+            navigate = Some(folder);
+        }
+
+        // Editable path field: Enter jumps to the typed folder or PDF.
+        let path_response = ui.add(
+            egui::TextEdit::singleline(&mut self.file_path_text)
+                .hint_text("Path to folder or PDF…")
+                .desired_width(f32::INFINITY)
+                .font(egui::FontId::proportional(11.5)),
+        );
+        if self.file_focus_path {
+            self.file_focus_path = false;
+            path_response.request_focus();
+        }
+        if path_response.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            commit_path = true;
+        }
+        ui.add_space(2.0);
+
+        if let Some(error) = self.file_error.clone() {
+            ui.add(
+                egui::Label::new(egui::RichText::new(error).size(11.0).color(p.error_text)).wrap(),
+            );
+            ui.add_space(2.0);
+        }
+
+        // --- Scrollable lists --------------------------------------------------
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if !self.recent.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                        ui.label(egui::RichText::new("RECENT").size(10.0).color(p.text_weak));
+                        ui.take_available_space();
+                        if icons::icon_button_small(ui, Icon::Trash, true, "Clear recent files") {
+                            self.recent = Recent::default();
+                        }
+                    });
+                    let recent = self.recent.entries().to_vec();
+                    for path in recent {
+                        let name = path.file_name().map_or_else(
+                            || path.display().to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        let is_open = self.tabs.iter().any(|tab| {
+                            fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone()) == path
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                            let color = if is_open { p.accent } else { p.text };
+                            icons::draw_icon(
+                                ui.painter(),
+                                egui::Rect::from_min_size(
+                                    ui.cursor().min + egui::vec2(1.0, 3.0),
+                                    egui::vec2(14.0, 14.0),
+                                ),
+                                Icon::File,
+                                color,
+                            );
+                            ui.add_space(18.0);
+                            let response = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&name).size(12.0).color(color),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(path.display().to_string());
+                            if response.clicked() {
+                                open = Some(path.clone());
+                            }
+                            let hovered = response.hovered();
+                            if hovered
+                                && icons::icon_button_small(
+                                    ui,
+                                    Icon::Trash,
+                                    true,
+                                    "Remove from recent",
+                                )
+                            {
+                                remove_recent = Some(path.clone());
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+                }
+
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "THIS FOLDER — {} PDF{}",
+                        self.file_listing.pdf_count,
+                        if self.file_listing.pdf_count == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ))
+                    .size(10.0)
+                    .color(p.text_weak),
+                );
+                if self.file_listing.entries.is_empty() && self.file_error.is_none() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("No PDFs or subfolders here.")
+                            .size(11.5)
+                            .color(p.text_weak),
+                    );
+                }
+                for (name, kind) in &self.file_listing.entries {
+                    let child = self.file_folder.join(name);
+                    match kind {
+                        EntryKind::Folder => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                                let rect = egui::Rect::from_min_size(
+                                    ui.cursor().min + egui::vec2(1.0, 2.0),
+                                    egui::vec2(14.0, 14.0),
+                                );
+                                icons::draw_icon(ui.painter(), rect, Icon::Open, p.text_weak);
+                                ui.add_space(18.0);
+                                let response = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(name).size(12.0).color(p.text),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                if response.clicked() {
+                                    navigate = Some(child.clone());
+                                }
+                            });
+                        }
+                        EntryKind::Pdf => {
+                            let is_open = self.tabs.iter().any(|tab| {
+                                fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone())
+                                    == fs::canonicalize(&child).unwrap_or_else(|_| child.clone())
+                            });
+                            let confirming = self
+                                .file_delete_pending
+                                .as_deref()
+                                .is_some_and(|pending| pending == child.as_path());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                                let color = if is_open { p.accent } else { p.text };
+                                let rect = egui::Rect::from_min_size(
+                                    ui.cursor().min + egui::vec2(1.0, 2.0),
+                                    egui::vec2(14.0, 14.0),
+                                );
+                                icons::draw_icon(ui.painter(), rect, Icon::File, color);
+                                ui.add_space(18.0);
+                                let response = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(name).size(12.0).color(color),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                if response.clicked() {
+                                    open = Some(child.clone());
+                                }
+                                let hovered = response.hovered();
+                                if confirming {
+                                    if icons::icon_button_small(
+                                        ui,
+                                        Icon::Trash,
+                                        true,
+                                        "Delete file",
+                                    ) {
+                                        confirm_delete = true;
+                                    }
+                                } else if hovered
+                                    && icons::icon_button_small(
+                                        ui,
+                                        Icon::Trash,
+                                        true,
+                                        "Delete file…",
+                                    )
+                                {
+                                    toggle_delete = Some(child.clone());
+                                }
+                            });
+                            if confirming {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("Delete this file permanently?")
+                                                .size(11.0)
+                                                .color(p.error_text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if ui.small_button("Delete").clicked() {
+                                        confirm_delete = true;
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        cancel_delete = true;
+                                    }
+                                });
+                            }
+                        }
+                        EntryKind::Other => {}
+                    }
+                }
+            });
+
+        // --- Apply actions after the loop --------------------------------------
+        if let Some(folder) = navigate {
+            self.file_delete_pending = None;
+            self.set_file_folder(folder);
+        }
+        if let Some(path) = open {
+            self.open_from_browser(path, ctx);
+        }
+        if let Some(path) = remove_recent {
+            self.recent.remove(&path);
+        }
+        if let Some(path) = toggle_delete {
+            self.file_delete_pending = Some(path);
+        }
+        if cancel_delete {
+            self.file_delete_pending = None;
+        }
+        if confirm_delete && let Some(path) = self.file_delete_pending.take() {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    self.recent.remove(&path);
+                    self.status = Some((format!("Deleted {}", path.display()), self.now_secs));
+                }
+                Err(err) => {
+                    self.error = Some(format!("Delete failed: {}: {err}", path.display()));
+                }
+            }
+            self.reload_file_listing();
+        }
+        if commit_path {
+            // Tilde expansion (POSIX shells only) and trimming make typed
+            // paths convenient; a file opens, a folder navigates.
+            let text = self.file_path_text.trim().to_string();
+            let typed = expand_tilde(&text);
+            if typed.is_file()
+                && typed
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            {
+                self.open_from_browser(typed, ctx);
+            } else if typed.is_dir() {
+                self.file_delete_pending = None;
+                self.set_file_folder(typed);
+            } else {
+                self.file_error = Some(format!("Not a folder or PDF: {text}"));
+            }
+        }
+    }
+
     fn shape_popover(&mut self, ui: &mut egui::Ui) {
         let current = self
             .ink()
@@ -1721,11 +2283,37 @@ impl PreviewApp {
             if icons::icon_button(
                 ui,
                 Icon::Sidebar,
-                self.sidebar_open,
+                self.sidebar_open && self.sidebar_tab == SidebarTab::Pages,
                 !self.tabs.is_empty(),
                 "Toggle the page sidebar",
             ) {
-                self.sidebar_open = !self.sidebar_open;
+                if self.sidebar_open && self.sidebar_tab == SidebarTab::Pages {
+                    self.sidebar_open = false;
+                } else {
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Pages;
+                }
+            }
+            let files_active = self.sidebar_open && self.sidebar_tab == SidebarTab::Files;
+            if icons::icon_button(
+                ui,
+                Icon::Open,
+                files_active,
+                true,
+                "Toggle the file sidebar (PDFs in a folder, recent files)",
+            ) {
+                if files_active {
+                    self.sidebar_open = false;
+                } else {
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Files;
+                    if self.file_folder.as_os_str().is_empty() {
+                        let start = pdfnotes_library::default_folder(
+                            self.focused_tab().map(|tab| tab.path.as_path()),
+                        );
+                        self.set_file_folder(start);
+                    }
+                }
             }
             if icons::icon_button(
                 ui,
@@ -1880,6 +2468,26 @@ impl PreviewApp {
         ) {
             self.popover = Popover::None;
             self.open_dialog(ctx);
+        }
+        if settings_action(
+            ui,
+            Icon::File,
+            "File sidebar",
+            "Recent PDFs and the PDFs of a folder (Cmd/Ctrl+Shift+O)",
+            true,
+            p,
+        ) {
+            self.popover = Popover::None;
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Files;
+            if self.file_folder.as_os_str().is_empty() {
+                let start = pdfnotes_library::default_folder(
+                    self.focused_tab().map(|tab| tab.path.as_path()),
+                );
+                self.set_file_folder(start);
+            } else {
+                self.reload_file_listing();
+            }
         }
         if settings_action(
             ui,
@@ -3977,13 +4585,24 @@ impl eframe::App for PreviewApp {
             canvas_top = response.response.rect.bottom();
         }
 
-        // Collapsible left sidebar: one thumbnail per page, scrollable, click
-        // to jump. Shown when open and a document is focused.
-        if self.sidebar_open && self.focused_tab().is_some() {
+        // Collapsible left sidebar. Pages tab: one thumbnail per page,
+        // scrollable, click to jump (needs a focused document). Files tab: a
+        // lightweight file browser (recent PDFs + the current folder's PDFs
+        // and subfolders); it is available even without an open document.
+        let show_files = self.sidebar_open && self.sidebar_tab == SidebarTab::Files;
+        let show_pages = self.sidebar_open
+            && self.sidebar_tab == SidebarTab::Pages
+            && self.focused_tab().is_some();
+        if show_files || show_pages {
+            let (default_width, width_range) = if show_files {
+                (230.0, 170.0..=340.0)
+            } else {
+                (128.0, 96.0..=220.0)
+            };
             egui::SidePanel::left("page-sidebar")
                 .resizable(true)
-                .default_width(128.0)
-                .width_range(96.0..=220.0)
+                .default_width(default_width)
+                .width_range(width_range)
                 .frame(
                     egui::Frame::NONE
                         .fill(theme::c(ctx).tab_bar_fill)
@@ -3991,7 +4610,12 @@ impl eframe::App for PreviewApp {
                 )
                 .show_separator_line(false)
                 .show(ctx, |ui| {
-                    self.sidebar(ctx, ui);
+                    let ctx = ui.ctx().clone();
+                    if show_files {
+                        self.files_sidebar(&ctx, ui);
+                    } else {
+                        self.sidebar(&ctx, ui);
+                    }
                 });
         }
 
@@ -4439,6 +5063,22 @@ fn parse_export_range(text: &str, page_count: usize) -> Result<Vec<usize>, Strin
 }
 
 /// Ensures `path` has the given extension (appending it if missing).
+/// Expands a leading `~` or `~/…` to the user's home directory (a no-op
+/// elsewhere; non-UTF-8 text is kept as is).
+fn expand_tilde(text: &str) -> PathBuf {
+    if let Some(rest) = text.strip_prefix("~/")
+        && let Some(home) = pdfnotes_library::home_dir()
+    {
+        return home.join(rest);
+    }
+    if text == "~"
+        && let Some(home) = pdfnotes_library::home_dir()
+    {
+        return home;
+    }
+    PathBuf::from(text)
+}
+
 fn ensure_extension(path: PathBuf, extension: &str) -> PathBuf {
     if path
         .extension()
@@ -4751,6 +5391,17 @@ mod document_prefs_tests {
         ] {
             assert_eq!(parse_shape_key(shape_key(kind)), Some(kind));
         }
+    }
+
+    #[test]
+    fn tilde_expands_only_at_the_start() {
+        let expanded = expand_tilde("~/notes/a.pdf");
+        let home = pdfnotes_library::home_dir().unwrap_or_default();
+        if !home.as_os_str().is_empty() {
+            assert_eq!(expanded, home.join("notes/a.pdf"));
+        }
+        assert_eq!(expand_tilde("/tmp/~/a.pdf"), PathBuf::from("/tmp/~/a.pdf"));
+        assert_eq!(expand_tilde("notes/a.pdf"), PathBuf::from("notes/a.pdf"));
     }
 
     #[test]

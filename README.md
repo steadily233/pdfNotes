@@ -113,6 +113,18 @@ Mouse: wheel scrolls, pinch/`Ctrl`+scroll zooms, dragging on a page draws/erases
 dragging on the grey margin pans; PDFs can also be dropped onto the window. Annotations
 are saved inside the PDF (Cmd/Ctrl+S, autosave 15 s after the last edit, on quit/close).
 
+File sidebar (`Cmd/Ctrl+Shift+O`, or the folder button in the tab bar): a lightweight
+file browser on the left — **Recent** (last 8 opened PDFs, click to reopen, `×` removes an
+entry) above the PDFs and subfolders of the current folder. Folders navigate on click,
+PDFs open in a new tab (already-open documents are focused). The header has a parent-folder
+button, a folder picker and an editable path field (`Cmd/Ctrl+L` focuses it; Enter opens a
+typed PDF or navigates to a typed folder). A hovered row offers a delete action with an
+inline confirmation. The tab bar's page-sidebar button (and `Cmd/Ctrl+Shift+O`) switches
+between the page thumbnails and the file list; the current folder and the recent list are
+remembered across launches (`workspace.txt` / `recent.txt` in the pdfnotes config folder).
+With no document open, a small start screen offers Open PDF / New notebook / File sidebar
+and the recent files.
+
 ## Layout
 
 | Crate | Purpose |
@@ -124,6 +136,7 @@ are saved inside the PDF (Cmd/Ctrl+S, autosave 15 s after the last edit, on quit
 | `pdfnotes-ink` | ink model + tool state machine (pen, highlighter, eraser, lasso, undo) |
 | `pdfnotes-pdf` | native `/Ink` annotation writer/reader (`lopdf`): appearances, `/PieceInfo`, `/OC` layer, incremental + compacting save |
 | `pdfnotes-session` | headless document session: load annotations, dirty tracking, debounced autosave, atomic save to the same PDF |
+| `pdfnotes-library` | recent-documents list (MRU) and folder listings for the file sidebar |
 | `pdfnotes-testkit` | test-only PDF fixture builder |
 | `apps/pdfnotes-desktop` | desktop preview GUI (`eframe`/`egui`) |
 

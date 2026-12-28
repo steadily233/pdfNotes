@@ -12,6 +12,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use pdfnotes_library::Recent;
+
 /// File name inside the per-user config directory.
 pub const FILE_NAME: &str = "workspace.txt";
 /// Header line identifying the format and version.
@@ -90,6 +92,10 @@ pub struct WorkspacePrefs {
     pub fit_width_per_page: bool,
     /// Per-document drawing settings, keyed by the document path.
     pub documents: Vec<DocumentPrefs>,
+    /// Recently opened documents, newest first (the file sidebar).
+    pub recent: Vec<PathBuf>,
+    /// Folder shown by the file sidebar (persisted across launches).
+    pub folder: Option<PathBuf>,
 }
 
 /// Serializes `prefs` into its line-based text format.
@@ -125,6 +131,12 @@ pub fn encode(prefs: &WorkspacePrefs) -> String {
             doc.eraser_mode,
             doc.shape_kind
         ));
+    }
+    for path in &prefs.recent {
+        out.push_str(&format!("recent {}\n", path.display()));
+    }
+    if let Some(folder) = &prefs.folder {
+        out.push_str(&format!("folder {}\n", folder.display()));
     }
     out
 }
@@ -168,6 +180,14 @@ pub fn decode(text: &str) -> Option<WorkspacePrefs> {
                     shape_kind: fields[7].to_string(),
                 });
             }
+        } else if let Some(rest) = line.strip_prefix("recent ")
+            && !rest.is_empty()
+        {
+            prefs.recent.push(PathBuf::from(rest));
+        } else if let Some(rest) = line.strip_prefix("folder ")
+            && !rest.is_empty()
+        {
+            prefs.folder = Some(PathBuf::from(rest));
         } else if let Some(rest) = line.strip_prefix("tab ")
             && !rest.is_empty()
         {
@@ -198,9 +218,45 @@ pub fn state_dir() -> Option<PathBuf> {
     }
 }
 
+/// File name of the recent-documents list in the config directory.
+pub const RECENT_FILE: &str = "recent.txt";
+
 /// Full path of the workspace state file, if a config directory is available.
 pub fn state_file() -> Option<PathBuf> {
     state_dir().map(|dir| dir.join(FILE_NAME))
+}
+
+/// Full path of the recent-documents file, if a config directory is available.
+pub fn recent_file() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join(RECENT_FILE))
+}
+
+/// Writes the recent-documents list to the config directory (atomic temp
+/// rename with an in-place fallback, like the workspace prefs).
+pub fn save_recent(recent: &Recent) {
+    let Some(path) = recent_file() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let bytes = recent.encode();
+    let temp = parent.join(format!(".{RECENT_FILE}.tmp"));
+    if fs::write(&temp, &bytes).is_ok() {
+        if fs::rename(&temp, &path).is_ok() {
+            return;
+        }
+        let _ = fs::remove_file(&temp);
+    }
+    let _ = fs::write(path, bytes);
+}
+
+/// Loads the recent-documents list from the config directory.
+pub fn load_recent() -> Option<Recent> {
+    Recent::decode(&fs::read_to_string(recent_file()?).ok()?)
 }
 
 /// Reads preferences from `path`; `None` when missing or unreadable.
@@ -268,6 +324,11 @@ mod tests {
                 eraser_mode: "split".to_string(),
                 shape_kind: "arrow".to_string(),
             }],
+            recent: vec![
+                PathBuf::from("/tmp/Notebook.pdf"),
+                PathBuf::from("/tmp/Lecture notes.pdf"),
+            ],
+            folder: Some(PathBuf::from("/tmp/Documents")),
         };
 
         let decoded = decode(&encode(&prefs)).unwrap();
@@ -336,6 +397,31 @@ mod toolbar_position_tests {
         };
         let decoded = decode(&encode(&prefs)).unwrap();
         assert_eq!(decoded.toolbar_position, ToolbarPosition::Bottom);
+    }
+
+    #[test]
+    fn recent_and_folder_roundtrip_and_default_when_missing() {
+        let prefs = WorkspacePrefs {
+            tabs: vec![PathBuf::from("/tmp/a.pdf")],
+            focused: 0,
+            split: false,
+            sidebar_open: true,
+            recent: vec![
+                PathBuf::from("/tmp/a.pdf"),
+                PathBuf::from("/tmp/with space.pdf"),
+            ],
+            folder: Some(PathBuf::from("/tmp/Documents")),
+            ..WorkspacePrefs::default()
+        };
+        let decoded = decode(&encode(&prefs)).unwrap();
+        assert_eq!(decoded.recent, prefs.recent);
+        assert_eq!(decoded.folder, prefs.folder);
+
+        // Workspace files from older versions have neither key.
+        let old = "pdfnotes-workspace v1\nfocused 0\nsplit 0\nsidebar 1\ntab /tmp/a.pdf\n";
+        let decoded = decode(old).unwrap();
+        assert!(decoded.recent.is_empty());
+        assert_eq!(decoded.folder, None);
     }
 
     #[test]

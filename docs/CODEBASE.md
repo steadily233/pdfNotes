@@ -53,6 +53,9 @@ crates/
     src/outline.rs             stroke_outline (mesh for live preview) + stroke_fill_path (polygon for raster ink)
     src/shapes.rs              ShapeKind + shape_points (rectangle, ellipse, line, arrow)
     src/canvas.rs              InkCanvas, Tool, constants (eraser radius, undo cap, ...)
+  pdfnotes-library/            recent-documents list (MRU) + folder listings, tiny std-only crate:
+                               Recent { touch, remove, prune, encode/decode }, EntryKind, FolderListing,
+                               list_folder / list_pdfs / default_folder
   notes-ffi/                   UniFFI facade for the mobile shells (Kotlin/Swift): Session + Viewer
                                objects over the cores, UDL in src/notes_ffi.udl, bindings via
                                `cargo run -p notes-ffi --bin uniffi-bindgen -- generate --library ...`
@@ -62,7 +65,8 @@ apps/
   pdfnotes-desktop/            eframe/egui preview GUI (binary `pdfnotes-desktop`)
     src/app.rs                 PreviewApp: floating toolbar, canvas, input -> ViewerState
     src/icons.rs               minimal vector icons drawn with egui's painter + icon buttons
-    src/prefs.rs               workspace preferences (last open tabs/focus/split), unit-tested
+    src/prefs.rs               workspace preferences (last open tabs/focus/split, file-browser folder)
+                               + recent.txt (Recent list), unit-tested
     src/thumbnails.rs          sidebar page thumbnails (background ThumbnailWorker, ThumbnailQueue, spec/order helpers)
     src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
     src/worker.rs              background render thread (mpsc): whole-page rasters + viewport tiles
@@ -78,13 +82,21 @@ Tests live in `crates/*/tests/` (integration-style, public API only):
 `smoothing.rs`, `tools.rs`, `roundtrip.rs`, `pages.rs`, `notebook.rs` (pdfnotes-pdf), `session.rs`, `page_ops.rs`
 (pdfnotes-session), `delete_reorder.rs` (pdfnotes-pdf), `page_ops.rs` (pdfnotes-viewer),
 `colors.rs`, `pressure.rs`, `partial_eraser.rs`, `lasso_scale.rs`, `lasso_rotate.rs`,
-`highlight_snap.rs` (pdfnotes-ink).
+`highlight_snap.rs` (pdfnotes-ink), `library.rs`, `folder.rs` (pdfnotes-library).
 
 ## 3. Public API (what to call)
 
+`pdfnotes-library` — `Recent` (MRU list, newest first, max `MAX_RECENT` = 8; `touch`, `entries`,
+`len`, `is_empty`, `remove`, `prune`, `encode`/`decode` with a `pdfnotes-recent v1` header, control
+chars `%XX`-escaped); `EntryKind { Folder, Pdf, Other }`; `FolderListing { entries: Vec<(name,
+kind)>, pdf_count }` (folders first, then PDFs, then other files, case-insensitive); `list_folder`
+(folders + PDFs + other files, hidden entries skipped), `list_pdfs` (PDFs only), `default_folder`
+(folder of the focused document or the home directory).
+
 Desktop preferences (`apps/pdfnotes-desktop/src/prefs.rs`): `WorkspacePrefs { tabs, focused, split,
 sidebar_open, toolbar_position, color_picker, page_overlay, fit_width_per_page, documents:
-Vec<DocumentPrefs> }`; `DocumentPrefs { path, tool, size, pen_color, highlighter_color,
+Vec<DocumentPrefs>, recent: Vec<PathBuf>, folder: Option<PathBuf> }`;
+`save_recent`/`load_recent` persist the MRU list in `recent.txt` next to `workspace.txt`; `DocumentPrefs { path, tool, size, pen_color, highlighter_color,
 stabilizer, eraser_mode, shape_kind }` (one `doc path|tool|size|pen|highlighter|stabilizer|eraser|shape`
 line per document). `color_picker` = free colour picker button in the toolbar (Settings → Toolbar),
 `page_overlay` = page overview overlay, `fit_width_per_page` = per-page fit-width.

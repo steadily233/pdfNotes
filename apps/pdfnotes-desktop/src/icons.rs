@@ -69,6 +69,10 @@ pub enum Icon {
     ColorPicker,
     /// Grid of pages (page overview overlay).
     PageOverlay,
+    /// Document page (a PDF file row in the file sidebar).
+    File,
+    /// Arrow pointing up out of a folder (parent folder in the file sidebar).
+    Up,
     /// Empty page (blank page template).
     PageBlank,
     /// Squared page (grid page template).
@@ -509,6 +513,42 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     Stroke::new(1.2_f32, color),
                 );
             }
+        }
+        Icon::File => {
+            // A page with a folded corner and two text lines.
+            let page = vec![
+                norm(rect, 0.26, 0.10),
+                norm(rect, 0.60, 0.10),
+                norm(rect, 0.76, 0.26),
+                norm(rect, 0.76, 0.90),
+                norm(rect, 0.26, 0.90),
+            ];
+            painter.add(Shape::closed_line(page, stroke));
+            painter.line_segment([norm(rect, 0.60, 0.10), norm(rect, 0.60, 0.26)], stroke);
+            painter.line_segment([norm(rect, 0.60, 0.26), norm(rect, 0.76, 0.26)], stroke);
+            painter.line_segment(
+                [norm(rect, 0.36, 0.50), norm(rect, 0.66, 0.50)],
+                Stroke::new(1.2_f32, color),
+            );
+            painter.line_segment(
+                [norm(rect, 0.36, 0.64), norm(rect, 0.66, 0.64)],
+                Stroke::new(1.2_f32, color),
+            );
+            painter.line_segment(
+                [norm(rect, 0.36, 0.78), norm(rect, 0.56, 0.78)],
+                Stroke::new(1.2_f32, color),
+            );
+        }
+        Icon::Up => {
+            painter.line_segment([norm(rect, 0.50, 0.84), norm(rect, 0.50, 0.18)], stroke);
+            painter.add(Shape::line(
+                vec![
+                    norm(rect, 0.24, 0.44),
+                    norm(rect, 0.50, 0.18),
+                    norm(rect, 0.76, 0.44),
+                ],
+                stroke,
+            ));
         }
         Icon::Settings => {
             painter.circle_stroke(rect.center(), rect.width() * 0.20, stroke);

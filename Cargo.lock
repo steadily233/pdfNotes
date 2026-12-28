@@ -2928,6 +2928,7 @@ dependencies = [
  "jpeg-decoder",
  "pdfnotes-core",
  "pdfnotes-ink",
+ "pdfnotes-library",
  "pdfnotes-pdf",
  "pdfnotes-render",
  "pdfnotes-session",
@@ -2943,6 +2944,10 @@ version = "0.1.0"
 dependencies = [
  "pdfnotes-core",
 ]
+
+[[package]]
+name = "pdfnotes-library"
+version = "0.1.0"
 
 [[package]]
 name = "pdfnotes-pdf"
