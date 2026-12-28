@@ -335,8 +335,11 @@ impl Session {
     /// Rasterizes a page (content only — the shell draws the ink itself).
     pub fn render_page(&self, page: u32, dpi: f32) -> Result<RenderedImage, NotesError> {
         let spec = render_spec(dpi)?;
-        let session = self.lock();
-        let rendered = session.pdf().render_page_content(page as usize, spec)?;
+        // Take a handle to the rasterizer, then release the session lock before
+        // the (potentially slow) rasterization: pointer input, page queries
+        // and saves on the UI thread are not blocked while a page renders.
+        let pdf = { self.lock().pdf_arc() };
+        let rendered = pdf.render_page_content(page as usize, spec)?;
         Ok(rendered_to_ffi(rendered))
     }
 
@@ -347,8 +350,8 @@ impl Session {
         dpi: f32,
     ) -> Result<RenderedImage, NotesError> {
         let spec = render_spec(dpi)?;
-        let session = self.lock();
-        let rendered = session.pdf().render_page(page as usize, spec)?;
+        let pdf = { self.lock().pdf_arc() };
+        let rendered = pdf.render_page(page as usize, spec)?;
         Ok(rendered_to_ffi(rendered))
     }
 
