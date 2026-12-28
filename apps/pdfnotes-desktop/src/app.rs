@@ -571,7 +571,7 @@ impl PreviewApp {
                 opened.push(new_id);
             }
         }
-        self.sidebar_open = saved.sidebar_open;
+        self.sidebar_open = saved.sidebar_open && !saved.page_overlay;
         self.toolbar_position = saved.toolbar_position;
         self.color_picker = saved.color_picker;
         self.page_overlay = saved.page_overlay;
@@ -1844,6 +1844,10 @@ impl PreviewApp {
                 "Toggle the page sidebar",
             ) {
                 self.sidebar_open = !self.sidebar_open;
+                if self.sidebar_open {
+                    // The sidebar and the page overview exclude each other.
+                    self.page_overlay = false;
+                }
             }
             if icons::icon_button(
                 ui,
@@ -1853,6 +1857,11 @@ impl PreviewApp {
                 "Page overview (all pages as thumbnails)",
             ) {
                 self.page_overlay = !self.page_overlay;
+                if self.page_overlay {
+                    // The overview covers the whole canvas on top of the
+                    // sidebar: collapse the sidebar while it is open.
+                    self.sidebar_open = false;
+                }
             }
             ui.add_space(2.0);
             for tab in &self.tabs {
