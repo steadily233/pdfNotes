@@ -122,14 +122,14 @@ pub fn encode(prefs: &WorkspacePrefs) -> String {
     for doc in &prefs.documents {
         out.push_str(&format!(
             "doc {}|{}|{}|{}|{}|{}|{}|{}\n",
-            doc.path.display(),
-            doc.tool,
-            doc.size,
-            doc.pen_color,
-            doc.highlighter_color,
+            escape_field(&doc.path.display().to_string()),
+            escape_field(&doc.tool),
+            escape_field(&doc.size),
+            escape_field(&doc.pen_color),
+            escape_field(&doc.highlighter_color),
             doc.stabilizer,
-            doc.eraser_mode,
-            doc.shape_kind
+            escape_field(&doc.eraser_mode),
+            escape_field(&doc.shape_kind)
         ));
     }
     for path in &prefs.recent {
@@ -167,17 +167,17 @@ pub fn decode(text: &str) -> Option<WorkspacePrefs> {
         } else if let Some(rest) = line.strip_prefix("fit_width_per_page ") {
             prefs.fit_width_per_page = rest.trim() == "1";
         } else if let Some(rest) = line.strip_prefix("doc ") {
-            let fields: Vec<&str> = rest.split('|').collect();
+            let fields: Vec<String> = rest.split('|').map(unescape_field).collect();
             if fields.len() == 8 && !fields[0].is_empty() {
                 prefs.documents.push(DocumentPrefs {
-                    path: PathBuf::from(fields[0]),
-                    tool: fields[1].to_string(),
-                    size: fields[2].to_string(),
-                    pen_color: fields[3].to_string(),
-                    highlighter_color: fields[4].to_string(),
+                    path: PathBuf::from(&fields[0]),
+                    tool: fields[1].clone(),
+                    size: fields[2].clone(),
+                    pen_color: fields[3].clone(),
+                    highlighter_color: fields[4].clone(),
                     stabilizer: fields[5].parse().unwrap_or(50),
-                    eraser_mode: fields[6].to_string(),
-                    shape_kind: fields[7].to_string(),
+                    eraser_mode: fields[6].clone(),
+                    shape_kind: fields[7].clone(),
                 });
             }
         } else if let Some(rest) = line.strip_prefix("recent ")
@@ -201,6 +201,48 @@ pub fn decode(text: &str) -> Option<WorkspacePrefs> {
         prefs.sidebar_open = true;
     }
     Some(prefs)
+}
+
+/// Escapes `|`, `%` and control characters for a `|`-separated field.
+fn escape_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '|' => out.push_str("%7C"),
+            c if c.is_control() => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Reverses [`escape_field`]; invalid escapes are kept literally.
+fn unescape_field(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    let hex = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high << 4 | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Per-user configuration directory for pdfnotes (created on save).
@@ -334,6 +376,33 @@ mod tests {
         let decoded = decode(&encode(&prefs)).unwrap();
 
         assert_eq!(decoded, prefs);
+    }
+
+    #[test]
+    fn doc_paths_with_pipes_and_percent_signs_roundtrip() {
+        let prefs = WorkspacePrefs {
+            tabs: vec![PathBuf::from("/tmp/a|b.pdf")],
+            focused: 0,
+            split: false,
+            sidebar_open: true,
+            documents: vec![DocumentPrefs {
+                path: PathBuf::from("/tmp/a|b %20.pdf"),
+                tool: "pen".to_string(),
+                size: "medium".to_string(),
+                pen_color: "#1a1a1a".to_string(),
+                highlighter_color: "#ffe04d".to_string(),
+                stabilizer: 35,
+                eraser_mode: "whole".to_string(),
+                shape_kind: "rectangle".to_string(),
+            }],
+            ..WorkspacePrefs::default()
+        };
+        let decoded = decode(&encode(&prefs)).unwrap();
+        assert_eq!(decoded.documents[0].path, PathBuf::from("/tmp/a|b %20.pdf"));
+        // Old unescaped entries still parse.
+        let old = "pdfnotes-workspace v1\nfocused 0\nsplit 0\nsidebar 1\ndoc /tmp/plain.pdf|pen|medium|#1a1a1a|#ffe04d|35|whole|rectangle\n";
+        let decoded = decode(old).unwrap();
+        assert_eq!(decoded.documents[0].path, PathBuf::from("/tmp/plain.pdf"));
     }
 
     #[test]

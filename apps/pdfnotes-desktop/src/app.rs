@@ -722,6 +722,11 @@ impl PreviewApp {
     }
 
     /// Writes the workspace preferences if they changed since the last write.
+    ///
+    /// Called every frame (the snapshot also captures per-document drawing
+    /// settings, which change from any input, so there is no cheap event gate);
+    /// `encode` keeps it allocation-light and the disk write is skipped while
+    /// the text is unchanged.
     fn persist_workspace(&mut self) {
         let snapshot = self.workspace_snapshot();
         let encoded = prefs::encode(&snapshot);
@@ -1036,6 +1041,32 @@ impl PreviewApp {
             *existing = entry;
         } else {
             self.documents.push(entry);
+        }
+        // The per-document settings of closed documents are remembered so they
+        // keep their drawing settings when reopened, but the list is bounded:
+        // keep the most recent entries (open tabs are re-added by
+        // documents_snapshot() and never dropped).
+        const MAX_DOCUMENT_PREFS: usize = 64;
+        if self.documents.len() > MAX_DOCUMENT_PREFS {
+            let live: std::collections::HashSet<PathBuf> = self
+                .tabs
+                .iter()
+                .flat_map(|tab| {
+                    let canonical =
+                        fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone());
+                    [tab.path.clone(), canonical]
+                })
+                .collect();
+            // Drop the oldest entries for closed documents only.
+            let mut drop_budget = self.documents.len() - MAX_DOCUMENT_PREFS;
+            self.documents.retain(|doc| {
+                if drop_budget > 0 && !live.contains(&doc.path) {
+                    drop_budget -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         let remaining: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
 
