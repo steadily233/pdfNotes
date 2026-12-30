@@ -65,7 +65,9 @@ apps/
     src/prefs.rs               workspace preferences (last open tabs/focus/split), unit-tested
     src/thumbnails.rs          sidebar page thumbnails (background ThumbnailWorker, ThumbnailQueue, spec/order helpers)
     src/theme.rs               light + dark theme (Mode, Palette, colors, shadows, frames)
-    src/worker.rs              background render thread (mpsc): whole-page rasters + viewport tiles
+    src/worker.rs              background render pool (2..=4 threads, mpsc): whole-page rasters +
+                               viewport tiles; converts the raster to an egui texture on the worker
+                               thread (theme pixel treatment + load_texture off the UI thread)
     src/save_worker.rs         background exit writer: writes saved PDF bytes to disk off the UI
                                thread (incremental append when the disk matches, atomic replace
                                otherwise); the window closes when the last write finished
@@ -444,7 +446,7 @@ one undo step per erase gesture).
   textures, pending, failed, failed_save_revision }` (one session + renderer per tab) and
   `panes: [Pane; 2]` with `Pane { tab: Option<u64>, state: ViewerState }`. Page textures are keyed
   per `(pane, page)` (`textures: HashMap<(usize, usize), PageTexture>`, `pending`/`failed` are
-  per-pane arrays; `RenderJob.pane` routes results) and retained ink layers per
+  per-pane vectors; `RenderJob.pane` routes results) and retained ink layers per
   `(tab, pane, page)`: a split view can show the same page at two zooms, and a shared texture/layer
   made the panes fight over the resolution (the other pane went blurry and flickered). `split: bool`
   shows pane 0 (left) and pane 1 (right) adjacent, separated by a single 1 px draggable divider line on
@@ -463,8 +465,20 @@ one undo step per erase gesture).
   appearances) so ink is always drawn from the editable canvas; `draw_pane` sets the pane viewport,
   handles wheel/pinch zoom at the cursor (Shift+wheel pans horizontally), pointer gestures and
   per-pane scrollbars (ids `("h-scrollbar", pane)`, `("v-scrollbar", pane)`), requests renders for
-  the visible pages (`DocumentTab::request_renders`, one in flight per tab) and paints page
-  backgrounds, loading shimmer and ink (`stroke_outline` + `egui::Mesh`) clipped to the pane.
+  the visible pages (`DocumentTab::request_renders`, up to `render_worker_count() + 2` jobs in
+  flight) and paints page backgrounds, loading shimmer and ink (`stroke_outline` + `egui::Mesh`)
+  clipped to the pane.
+- **Scroll performance**: the worker is a pool of `render_worker_count()` threads (2..=4, bounded
+  by the CPU count) that renders pages in parallel and converts each raster into its `egui` texture
+  (dark/offwhite pixel treatment included) before handing it back, so the UI thread does no
+  per-pixel work. `request_renders` submits the visible pages first, then **prefetches** the
+  neighbours (current ± 1/± 2, only pages with no cached texture, never while zooming) so one
+  scroll step lands on a ready texture. Page textures and ink layers are cached in a window around
+  the current page (`TEXTURE_KEEP_BEHIND` = 1, `TEXTURE_KEEP_AHEAD` = 2, plus every visible page;
+  `page_kept_in_cache` / `prune_textures_to_visible_panes`) instead of only the visible pages, so
+  scrolling back and forth reuses rasters instead of re-rendering from scratch. `[profile.dev.package."*"]
+  opt-level = 3` in the workspace `Cargo.toml` keeps the rasterizer fast in debug builds (hayro and
+  vello_cpu are ~20× slower unoptimized).
 - **Deep zoom sharpness**: (1) *Ink*: the retained ink layer texture is capped at 2048 px side / 6M px
   (`ink_layer::fit_scale`), so at deep zoom its resolution is below the screen's. When the desired
   scale (zoom × pixels_per_point, physical px per pt) exceeds the texture scale by more than 1.4×

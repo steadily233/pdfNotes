@@ -40,6 +40,11 @@ const KEYBOARD_SCROLL_STEP_PX: f32 = 64.0;
 const ROTATE_HANDLE_OFFSET_PT: f32 = 26.0;
 /// Number of pages a newly created notebook starts with.
 const NOTEBOOK_INITIAL_PAGES: usize = 1;
+/// Page-texture cache window around the current page: pages this far before /
+/// after the current page keep their raster (and ink layer) cached, so
+/// scrolling back and forth reuses them instead of re-rendering.
+const TEXTURE_KEEP_BEHIND: usize = 1;
+const TEXTURE_KEEP_AHEAD: usize = 2;
 
 struct PageTexture {
     key: RenderKey,
@@ -134,10 +139,12 @@ struct DocumentTab {
     /// (a shared texture would make the two panes fight over the DPI and
     /// flicker).
     textures: HashMap<(usize, usize), PageTexture>,
-    /// Render request currently being processed by the worker, per pane.
-    pending: [Option<RenderKey>; 2],
+    /// Render requests currently queued/being processed by the worker pool,
+    /// per pane (multiple pages render in parallel, including prefetched
+    /// neighbours).
+    pending: [Vec<RenderKey>; 2],
     /// Keys whose render failed, per pane; not retried until zoom/page change.
-    failed: [Option<RenderKey>; 2],
+    failed: [Vec<RenderKey>; 2],
     /// Ink revision at which the last autosave failed; autosave is not retried
     /// for the same revision (manual save and new edits retry again).
     failed_save_revision: Option<u64>,
@@ -187,8 +194,8 @@ impl DocumentTab {
             session,
             worker,
             textures: HashMap::new(),
-            pending: [None, None],
-            failed: [None, None],
+            pending: [Vec::new(), Vec::new()],
+            failed: [Vec::new(), Vec::new()],
             failed_save_revision: None,
             thumbnails: vec![None; thumb_page_count],
             thumb_page_count,
@@ -210,7 +217,7 @@ impl DocumentTab {
     }
 
     /// Drains finished render jobs. Returns `(any_success, first_error)`.
-    fn poll_worker(&mut self, ctx: &egui::Context) -> (bool, Option<String>) {
+    fn poll_worker(&mut self, _ctx: &egui::Context) -> (bool, Option<String>) {
         let mut results = Vec::new();
         while let Some(done) = self.worker.try_recv() {
             results.push(done);
@@ -218,7 +225,6 @@ impl DocumentTab {
         let mut any_success = false;
         let mut error = None;
         for done in results {
-            let mode = theme::current(ctx);
             if let Some(region) = done.job.region {
                 // A viewport tile for the pane that requested it.
                 let pane = self
@@ -229,15 +235,7 @@ impl DocumentTab {
                     .map(|(pane, _, _)| pane);
                 self.tile_pending = None;
                 match done.result {
-                    Ok(page) => {
-                        let image = page_color_image(
-                            page.width() as usize,
-                            page.height() as usize,
-                            page.rgba(),
-                            mode,
-                        );
-                        let texture =
-                            ctx.load_texture("pdf-tile", image, egui::TextureOptions::LINEAR);
+                    Ok(texture) => {
                         if let Some(pane) = pane {
                             self.tiles.insert(
                                 (pane, done.job.key.page),
@@ -245,7 +243,7 @@ impl DocumentTab {
                                     key: done.job.key,
                                     region,
                                     texture,
-                                    mode,
+                                    mode: done.job.mode,
                                 },
                             );
                         }
@@ -253,38 +251,33 @@ impl DocumentTab {
                         any_success = true;
                     }
                     Err(err) => {
-                        error = Some(err.to_string());
+                        error = Some(err);
                         self.tile_failed = Some((done.job.key, region));
                     }
                 }
                 continue;
             }
             let pane = done.job.pane.min(1);
-            self.pending[pane] = None;
+            self.pending[pane].retain(|key| *key != done.job.key);
             match done.result {
-                Ok(page) => {
-                    let image = page_color_image(
-                        page.width() as usize,
-                        page.height() as usize,
-                        page.rgba(),
-                        mode,
-                    );
-                    let texture = ctx.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
+                Ok(texture) => {
                     self.textures.insert(
                         (pane, done.job.key.page),
                         PageTexture {
                             key: done.job.key,
                             texture,
-                            dark: mode == theme::Mode::Dark,
-                            mode,
+                            dark: done.job.mode == theme::Mode::Dark,
+                            mode: done.job.mode,
                         },
                     );
-                    self.failed[pane] = None;
+                    self.failed[pane].retain(|key| *key != done.job.key);
                     any_success = true;
                 }
                 Err(err) => {
-                    error = Some(err.to_string());
-                    self.failed[pane] = Some(done.job.key);
+                    error = Some(err);
+                    if !self.failed[pane].contains(&done.job.key) {
+                        self.failed[pane].push(done.job.key);
+                    }
                 }
             }
         }
@@ -332,6 +325,10 @@ impl DocumentTab {
     fn has_thumbnail(&self, page: usize) -> bool {
         self.thumbnails.get(page).is_some_and(Option::is_some)
     }
+    /// Requests page rasters: the visible pages first (nearest the current
+    /// page first), then the neighbours as prefetch so scrolling one page
+    /// lands on a ready texture. Up to `render_worker_count() + 2` jobs may be
+    /// in flight at once (the worker pool renders them in parallel).
     fn request_renders(
         &mut self,
         pane: usize,
@@ -345,15 +342,21 @@ impl DocumentTab {
         // document in both panes at different zooms, and each pane needs its
         // own resolution (sharing one texture made the panes fight over the
         // DPI — the other pane got blurry and flickered).
-        if self.pending[pane.min(1)].is_some() {
-            return None;
-        }
+        let pane = pane.min(1);
         let ppp = ctx.pixels_per_point();
-        let mut candidates = visible.to_vec();
-        candidates.sort_by_key(|page| (*page != current_page, page.abs_diff(current_page)));
-        let dark = theme::is_dark(ctx);
         let mode = theme::current(ctx);
-        for page in candidates {
+        let dark = mode == theme::Mode::Dark;
+        let page_count = self.session.page_count();
+        let max_in_flight = crate::worker::render_worker_count() + 2;
+
+        let mut visible_sorted = visible.to_vec();
+        visible_sorted.sort_by_key(|page| (*page != current_page, page.abs_diff(current_page)));
+
+        // How many pages may be queued at once for this pane: visible pages
+        // are always submitted; prefetch jobs (neighbours not visible yet)
+        // only fill the remaining slots while no visible page is waiting.
+        let mut visible_covered = true;
+        for &page in &visible_sorted {
             // The full-page raster is capped to the pixel budget of the page
             // size; at deep zoom the sharp detail comes from a viewport tile.
             let Some(page_size) = self.session.pdf().page_size(page).ok() else {
@@ -361,31 +364,86 @@ impl DocumentTab {
             };
             let spec = render_spec_for_page(zoom, ppp, page_size);
             let wanted = RenderKey { page, spec };
-            let up_to_date = self.textures.get(&(pane, page)).is_some_and(|cached| {
+            let cached = self.textures.get(&(pane, page));
+            let up_to_date = cached.is_some_and(|cached| {
                 !needs_rerender(Some(cached.key), wanted)
                     && cached.dark == dark
                     && cached.mode == mode
             });
-            if up_to_date || self.failed[pane] == Some(wanted) {
+            if up_to_date {
+                continue;
+            }
+            if self.pending[pane].iter().any(|key| key.page == page) {
+                // Already queued (possibly at a slightly older spec).
                 continue;
             }
             // While a zoom gesture is in progress keep showing the existing
             // texture scaled instead of uploading freshly rasterized pages on
             // every zoom step (pages without any texture are still rendered).
-            if !allow_dpi_upgrade && self.textures.contains_key(&(pane, page)) {
+            if !allow_dpi_upgrade && cached.is_some() {
+                visible_covered = false;
+                continue;
+            }
+            if self.failed[pane].contains(&wanted) || self.pending[pane].len() >= max_in_flight {
+                visible_covered = false;
                 continue;
             }
             let job = RenderJob {
                 key: wanted,
                 region: None,
                 pane,
+                mode,
             };
             if self.worker.submit(job) {
-                self.pending[pane.min(1)] = Some(wanted);
+                self.pending[pane].push(wanted);
             } else {
                 return Some("render worker is not running".to_string());
             }
-            break;
+        }
+
+        // Prefetch the neighbouring pages (the ones a scroll is most likely to
+        // reveal next) once the visible pages are covered. Only pages without
+        // any cached texture are prefetched, and never while zooming.
+        if visible_covered && allow_dpi_upgrade {
+            for delta in [1usize, 2] {
+                let mut neighbours = [None, None];
+                if let Some(page) = current_page.checked_add(delta) {
+                    neighbours[0] = Some(page);
+                }
+                neighbours[1] = current_page.checked_sub(delta);
+                for page in neighbours.into_iter().flatten() {
+                    if page >= page_count || visible.contains(&page) {
+                        continue;
+                    }
+                    if self.textures.contains_key(&(pane, page))
+                        || self.pending[pane].iter().any(|key| key.page == page)
+                    {
+                        continue;
+                    }
+                    let Some(page_size) = self.session.pdf().page_size(page).ok() else {
+                        continue;
+                    };
+                    let spec = render_spec_for_page(zoom, ppp, page_size);
+                    let wanted = RenderKey { page, spec };
+                    if self.failed[pane].contains(&wanted) {
+                        continue;
+                    }
+                    if self.pending[pane].len() >= max_in_flight {
+                        break;
+                    }
+                    let job = RenderJob {
+                        key: wanted,
+                        region: None,
+                        pane,
+                        mode,
+                    };
+                    if self.worker.submit(job) {
+                        self.pending[pane].push(wanted);
+                    } else {
+                        return Some("render worker is not running".to_string());
+                    }
+                }
+            }
         }
         None
     }
@@ -2480,8 +2538,8 @@ impl PreviewApp {
             tab.worker = RenderWorker::spawn(tab.session.pdf_arc(), ctx.clone());
             tab.textures.clear();
             tab.tiles.clear();
-            tab.pending = [None, None];
-            tab.failed = [None, None];
+            tab.pending = [Vec::new(), Vec::new()];
+            tab.failed = [Vec::new(), Vec::new()];
             tab.tile_pending = None;
             tab.tile_failed = None;
             // Thumbnails: the page list changed, rebuild them lazily.
@@ -2632,8 +2690,8 @@ impl PreviewApp {
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.worker = RenderWorker::spawn(pdf, ctx.clone());
                     tab.textures.clear();
-                    tab.pending = [None, None];
-                    tab.failed = [None, None];
+                    tab.pending = [Vec::new(), Vec::new()];
+                    tab.failed = [Vec::new(), Vec::new()];
                     tab.session.ink_mut().set_page(new_index);
                 }
                 self.status = Some(("Page added".to_string(), self.now_secs));
@@ -2725,41 +2783,40 @@ impl PreviewApp {
     /// Drops page textures of tabs/pages that no pane needs right now.
     /// Textures are still only *requested* for pages visible in some pane;
     /// `request_renders` no longer evicts per pane.
+    /// Drops page textures and deep-zoom tiles that are no longer needed.
+    ///
+    /// Textures are kept in a small window around the current page
+    /// (`KEEP_BEHIND` before, `KEEP_AHEAD` after) plus every visible page,
+    /// instead of only the currently visible pages: scrolling back and forth
+    /// reuses cached rasters and the prefetched neighbours stay cached, so
+    /// scrolling does not re-render each page from scratch.
     fn prune_textures_to_visible_panes(&mut self) {
         let pane_count = if self.split { 2 } else { 1 };
-        let mut needed: HashMap<u64, std::collections::HashSet<usize>> = HashMap::new();
-        // Deep-zoom tiles are keyed by (pane, page) and only needed for pages
-        // visible in that pane.
+        // Per (pane, tab): the current page and the visible pages.
+        let mut current_pages: HashMap<(usize, u64), usize> = HashMap::new();
+        let mut visible_pages: HashMap<(usize, u64), std::collections::HashSet<usize>> =
+            HashMap::new();
         let mut needed_tiles: HashMap<usize, (u64, std::collections::HashSet<usize>)> =
             HashMap::new();
         for (pane_index, pane) in self.panes[..pane_count].iter().enumerate() {
             if let Some(tab_id) = pane.tab {
-                needed
-                    .entry(tab_id)
-                    .or_default()
-                    .extend(pane.state.visible_pages());
-                needed_tiles.insert(
-                    pane_index,
-                    (tab_id, pane.state.visible_pages().into_iter().collect()),
-                );
-            }
-        }
-        // Page textures are keyed (pane, page): keep the pages each pane shows.
-        let mut needed_by_pane: HashMap<(usize, u64), std::collections::HashSet<usize>> =
-            HashMap::new();
-        for (pane_index, pane) in self.panes[..pane_count].iter().enumerate() {
-            if let Some(tab_id) = pane.tab {
-                needed_by_pane.insert(
-                    (pane_index, tab_id),
-                    pane.state.visible_pages().into_iter().collect(),
-                );
+                current_pages.insert((pane_index, tab_id), pane.state.current_page());
+                let visible: std::collections::HashSet<usize> =
+                    pane.state.visible_pages().into_iter().collect();
+                needed_tiles.insert(pane_index, (tab_id, visible.clone()));
+                visible_pages.insert((pane_index, tab_id), visible);
             }
         }
         for tab in &mut self.tabs {
             tab.textures.retain(|(pane_index, page), _| {
-                needed_by_pane
-                    .get(&(*pane_index, tab.id))
-                    .is_some_and(|pages| pages.contains(page))
+                let key = (*pane_index, tab.id);
+                let Some(current) = current_pages.get(&key) else {
+                    return false;
+                };
+                let is_visible = visible_pages
+                    .get(&key)
+                    .is_some_and(|pages| pages.contains(page));
+                page_kept_in_cache(*page, *current, is_visible)
             });
             tab.tiles.retain(|(pane_index, page), _| {
                 needed_tiles
@@ -3839,6 +3896,7 @@ impl PreviewApp {
             key: wanted,
             region: Some(region),
             pane: pane_index,
+            mode,
         };
         if tab.worker.submit(job) {
             tab.tile_pending = Some((pane_index, wanted, region));
@@ -4128,11 +4186,18 @@ impl eframe::App for PreviewApp {
                 self.workspace(ctx, ui);
             });
 
-        // Drop ink layers of pages that are no longer visible in any pane
-        // (layers are per (tab, pane, page): a split view has its own layers).
+        // Drop ink layers that no longer belong to a cached page texture or a
+        // visible page (layers are per (tab, pane, page): a split view has its
+        // own layers). Keeping them for the cached texture window avoids
+        // re-rasterizing the ink layer on every scroll step.
         let pane_count = if self.split { 2 } else { 1 };
         let mut needed_layers: std::collections::HashSet<(u64, usize, usize)> =
             std::collections::HashSet::new();
+        for tab in &self.tabs {
+            for (pane_index, page) in tab.textures.keys() {
+                needed_layers.insert((tab.id, *pane_index, *page));
+            }
+        }
         for (pane_index, pane) in self.panes[..pane_count].iter().enumerate() {
             if let Some(tab_id) = pane.tab {
                 for page in pane.state.visible_pages() {
@@ -4204,6 +4269,15 @@ impl eframe::App for PreviewApp {
         }
         self.persist_workspace();
     }
+}
+
+/// Whether a page's cached raster / ink layer is kept: every visible page and
+/// the window around the current page (`TEXTURE_KEEP_BEHIND` before,
+/// `TEXTURE_KEEP_AHEAD` after).
+fn page_kept_in_cache(page: usize, current: usize, visible: bool) -> bool {
+    visible
+        || (page >= current.saturating_sub(TEXTURE_KEEP_BEHIND)
+            && page <= current.saturating_add(TEXTURE_KEEP_AHEAD))
 }
 
 fn truncate_title(title: &str, max_chars: usize) -> String {
@@ -4902,6 +4976,22 @@ mod document_prefs_tests {
         ] {
             assert_eq!(parse_shape_key(shape_key(kind)), Some(kind));
         }
+    }
+
+    #[test]
+    fn page_cache_window_keeps_neighbours_and_visible_pages() {
+        // Window around page 10: 9..=12.
+        assert!(page_kept_in_cache(9, 10, false));
+        assert!(page_kept_in_cache(10, 10, false));
+        assert!(page_kept_in_cache(12, 10, false));
+        assert!(!page_kept_in_cache(8, 10, false));
+        assert!(!page_kept_in_cache(13, 10, false));
+        // Visible pages are always kept, even outside the window.
+        assert!(page_kept_in_cache(30, 10, true));
+        // At the top of the document the window clamps.
+        assert!(page_kept_in_cache(0, 0, false));
+        assert!(page_kept_in_cache(2, 0, false));
+        assert!(!page_kept_in_cache(3, 0, false));
     }
 
     #[test]

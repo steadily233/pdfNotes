@@ -38,3 +38,10 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The rasterizer (hayro/vello) and the PDF parser are ~20x slower without
+# optimizations: scrolling a document in an unoptimized debug build stalls for
+# seconds per page. Optimize the dependencies in dev builds so the debug app
+# stays usable; the workspace crates stay unoptimized for debugging.
+[profile.dev.package."*"]
+opt-level = 3
