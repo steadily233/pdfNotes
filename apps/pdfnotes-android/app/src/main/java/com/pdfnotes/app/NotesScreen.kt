@@ -3,6 +3,7 @@ package com.pdfnotes.app
 import android.app.Activity
 import android.net.Uri
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -107,6 +108,12 @@ private val TEMPLATES = listOf(
 
 private data class PageBitmap(val dpi: Int, val image: ImageBitmap)
 
+/** Non-composable gesture state (fling animation job + velocity tracker). */
+private class GestureHolder {
+    var flingJob: kotlinx.coroutines.Job? = null
+    var velocityTracker: VelocityTracker? = null
+}
+
 private enum class TouchMode { None, Draw, Pan, Pinch, Scale, Rotate }
 
 private class TouchState {
@@ -131,6 +138,9 @@ private class TouchState {
         lastDist = 0f
     }
 }
+
+/** Resolution of the page-overview thumbnails (also used as instant placeholder). */
+private const val THUMB_DPI = 48f
 
 /** Resolution step (dpi) for page rasters; avoids re-rendering while zooming. */
 private fun dpiBucket(zoom: Float): Int {
@@ -217,6 +227,10 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
     var pendingExport by remember { mutableStateOf<ByteArray?>(null) }
 
     val pageBitmaps = remember { mutableStateMapOf<UInt, PageBitmap>() }
+    // Persistent low-res thumbnails (page overview): they also serve as an
+    // instant placeholder after jumping to a page while its full raster loads.
+    val thumbnails = remember { mutableStateMapOf<UInt, ImageBitmap>() }
+    val gesture = remember { GestureHolder() }
     val strokeCache = remember { mutableMapOf<UInt, List<CachedStroke>>() }
     val renderJobs = remember { mutableMapOf<UInt, kotlinx.coroutines.Job>() }
     val renderSemaphore = remember { Semaphore(2) }
@@ -291,12 +305,30 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
         val visible = runCatching { v.visiblePages() }.getOrDefault(emptyList())
         val current = runCatching { v.currentPage() }.getOrDefault(0u).toInt()
         val count = pageCount.toInt()
+
+        // Instant placeholder: a page that came from the page overview already
+        // has a thumbnail — show it while the full raster renders.
+        for (page in visible) {
+            if (pageBitmaps[page] == null) {
+                val thumb = thumbnails[page]
+                if (thumb != null) {
+                    pageBitmaps[page] = PageBitmap(THUMB_DPI.toInt(), thumb)
+                    tick += 1
+                }
+            }
+        }
+
+        val visibleReady = visible.all { page ->
+            (pageBitmaps[page]?.dpi ?: 0) >= bucket
+        }
         val wanted = LinkedHashSet<UInt>()
         visible.forEach { wanted.add(it) }
         wanted.add(current.toUInt())
-        for (delta in 1..2) {
-            if (current + delta < count) wanted.add((current + delta).toUInt())
-            if (current - delta >= 0) wanted.add((current - delta).toUInt())
+        if (visibleReady) {
+            for (delta in 1..2) {
+                if (current + delta < count) wanted.add((current + delta).toUInt())
+                if (current - delta >= 0) wanted.add((current - delta).toUInt())
+            }
         }
         val ordered = wanted.toList().sortedBy { if (it in visible) 0 else 1 }
         // Cancel renders of pages that scrolled away: the workers should
@@ -312,47 +344,45 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
             if (existing != null && existing.dpi >= bucket) continue
             if (renderJobs[page]?.isActive == true) continue
             val job = scope.launch {
-                // Fast first pass: when a page has no raster yet (a page that
-                // just scrolled into view), render it at a low resolution
-                // first so something is visible immediately, then refine to
-                // the screen resolution.
-                if (bucket > 96 && pageBitmaps[page] == null) {
-                    renderSemaphore.acquire()
-                    if (!isActive) {
-                        renderSemaphore.release()
-                        return@launch
+                renderSemaphore.acquire()
+                try {
+                    // Fast first pass: when a page has no raster yet (a page
+                    // that just scrolled into view), render it at a low
+                    // resolution first so something is visible immediately,
+                    // then refine to the screen resolution.
+                    if (bucket > 96 && pageBitmaps[page] == null) {
+                        if (!isActive) return@launch
+                        val quick = withContext(Dispatchers.Default) {
+                            runCatching {
+                                val rendered = s.renderPage(page, 72f)
+                                rgbaToImageBitmap(rendered)
+                            }.getOrNull()
+                        }
+                        if (quick != null && pageBitmaps[page] == null) {
+                            pageBitmaps[page] = PageBitmap(72, quick)
+                            tick += 1
+                        }
                     }
-                    val quick = withContext(Dispatchers.Default) {
+                    if (!isActive) return@launch
+                    val image = withContext(Dispatchers.Default) {
                         runCatching {
-                            val rendered = s.renderPage(page, 72f)
+                            val rendered = s.renderPage(page, bucket.toFloat())
                             rgbaToImageBitmap(rendered)
                         }.getOrNull()
                     }
-                    renderSemaphore.release()
-                    if (quick != null && pageBitmaps[page] == null) {
-                        pageBitmaps[page] = PageBitmap(72, quick)
-                        tick += 1
+                    if (image != null) {
+                        val prev = pageBitmaps[page]
+                        if (prev == null || prev.dpi <= bucket) {
+                            pageBitmaps[page] = PageBitmap(bucket, image)
+                        }
                     }
-                }
-                renderSemaphore.acquire()
-                if (!isActive) {
+                    tick += 1
+                } finally {
                     renderSemaphore.release()
-                    return@launch
                 }
-                val image = withContext(Dispatchers.Default) {
-                    runCatching {
-                        val rendered = s.renderPage(page, bucket.toFloat())
-                        rgbaToImageBitmap(rendered)
-                    }.getOrNull()
-                }
-                renderSemaphore.release()
-                if (image != null) {
-                    val prev = pageBitmaps[page]
-                    if (prev == null || prev.dpi <= bucket) {
-                        pageBitmaps[page] = PageBitmap(bucket, image)
-                    }
-                }
-                tick += 1
+                // Kick the next step (prefetch once the visible pages are
+                // ready, or remaining visible pages).
+                if (isActive) scheduleRender(s, v)
             }
             renderJobs[page] = job
         }
@@ -393,6 +423,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                 pageCount = s.pageCount()
                 currentPage = 0u
                 pageBitmaps.clear()
+                thumbnails.clear()
                 strokeCache.clear()
                 inkRevision = -1L
                 touch.reset()
@@ -425,6 +456,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                 pageCount = s.pageCount()
                 currentPage = 0u
                 pageBitmaps.clear()
+                thumbnails.clear()
                 strokeCache.clear()
                 inkRevision = -1L
                 touch.reset()
@@ -452,6 +484,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
         currentPage = page
         s.setInkPage(page)
         pageBitmaps.clear()
+        thumbnails.clear()
         strokeCache.clear()
         inkRevision = -1L
         touch.reset()
@@ -715,12 +748,58 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
 
     // --- touch handling -----------------------------------------------------
 
+    /** Decelerating scroll after a fast pan gesture (fling inertia). */
+    fun startFling(initialVy: Float, initialVx: Float) {
+        val s = session ?: return
+        val v = viewer ?: return
+        gesture.flingJob?.cancel()
+        gesture.flingJob = scope.launch {
+            var vy = initialVy
+            var vx = initialVx
+            var last = System.nanoTime()
+            var lastRender = 0L
+            while (isActive && (abs(vy) > 60f || abs(vx) > 60f)) {
+                kotlinx.coroutines.delay(16)
+                val now = System.nanoTime()
+                val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                last = now
+                if (dt > 0f) {
+                    v.scrollByPx(-vy * dt)
+                    v.panXBy(vx * dt)
+                    val decay = Math.pow(0.90, (dt * 60f).toDouble()).toFloat()
+                    vy *= decay
+                    vx *= decay
+                    val cp = v.currentPage()
+                    if (cp != currentPage) {
+                        currentPage = cp
+                        runCatching { s.setInkPage(cp) }
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastRender > 80) {
+                        lastRender = nowMs
+                        scheduleRender(s, v)
+                    }
+                    tick += 1
+                }
+            }
+            gesture.flingJob = null
+        }
+    }
+
     fun onTouchEvent(event: MotionEvent): Boolean {
         val s = session ?: return false
         val v = viewer ?: return false
         val x = event.x
         val y = event.y
         val touchRadius = 22f * density
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // A touch stops any fling and starts a fresh velocity sample.
+            gesture.flingJob?.cancel()
+            gesture.flingJob = null
+            gesture.velocityTracker?.recycle()
+            gesture.velocityTracker = VelocityTracker.obtain()
+        }
+        gesture.velocityTracker?.addMovement(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 var handled = false
@@ -868,6 +947,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val endingMode = touch.mode
                 when (touch.mode) {
                     TouchMode.Draw -> {
                         runCatching { s.pointerUp() }
@@ -886,8 +966,21 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                 }
                 touch.mode = TouchMode.None
                 touch.lastDist = 0f
+                if (endingMode == TouchMode.Pan && event.actionMasked == MotionEvent.ACTION_UP) {
+                    val tracker = gesture.velocityTracker
+                    if (tracker != null) {
+                        tracker.computeCurrentVelocity(1000)
+                        val vy = tracker.yVelocity
+                        val vx = tracker.xVelocity
+                        if (abs(vy) > 150f || abs(vx) > 150f) {
+                            startFling(vy, vx)
+                        }
+                    }
+                }
+                gesture.velocityTracker?.recycle()
+                gesture.velocityTracker = null
                 val z = v.zoom()
-                if (z != zoom) zoom = z
+                if (z != zoom) zoom = v.zoom()
                 scheduleRender(s, v)
             }
         }
@@ -1017,7 +1110,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                 if (frameTick == Int.MIN_VALUE) return@Canvas
             }
 
-            // --- floating toolbar -------------------------------------------
+            // --- floating toolbar (single pill, desktop order) --------------
             Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -1025,70 +1118,25 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                     .padding(horizontal = 8.dp, vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                // Row 1: document + edit actions (essential buttons stay visible).
                 Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(palette.toolbar)
-                        .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(16.dp))
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                        .padding(horizontal = 5.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ToolIcon(AppIcon.Open, false, true, palette) {
                         pickPdf.launch(arrayOf("application/pdf"))
                     }
+                    ToolIcon(AppIcon.Save, false, true, palette) { saveNow() }
                     ToolIcon(AppIcon.Hand, hand, true, palette) { hand = !hand }
                     ToolbarSeparator(palette)
-                    ToolIcon(AppIcon.Undo, false, canUndo, palette) {
-                        runCatching { s.undo() }
-                        refreshInkAfterEdit(s)
-                    }
-                    ToolIcon(AppIcon.Redo, false, canRedo, palette) {
-                        runCatching { s.redo() }
-                        refreshInkAfterEdit(s)
-                    }
-                    ToolIcon(AppIcon.Trash, false, hasSelection, palette) {
-                        runCatching { s.deleteSelection() }
-                        refreshInkAfterEdit(s)
-                    }
-                    ToolbarSeparator(palette)
-                    ToolIcon(AppIcon.AddPage, showAddPage, true, palette) {
-                        showAddPage = !showAddPage
-                        showShapePicker = false
-                    }
-                    PageIndicator(currentPage, pageCount, palette) { showOverview = true }
-                    ToolIcon(AppIcon.Save, false, true, palette) { saveNow() }
-                    ToolIcon(AppIcon.Settings, showSettings, true, palette) {
-                        showSettings = !showSettings
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                // Row 2: tools, stroke sizes and colour swatches (scrollable).
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(palette.toolbar)
-                        .border(1.dp, palette.border, RoundedCornerShape(14.dp))
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
                     for ((name, icon) in TOOL_BUTTONS) {
-                        ToolIcon(icon, tool == name, true, palette, buttonSize = 28, iconSize = 18) {
-                            selectTool(name)
-                        }
+                        ToolIcon(icon, tool == name, true, palette) { selectTool(name) }
                     }
-                    ToolIcon(
-                        shapeIcon(shapeKind),
-                        tool == "shape",
-                        true,
-                        palette,
-                        buttonSize = 28,
-                        iconSize = 18,
-                    ) {
+                    ToolIcon(shapeIcon(shapeKind), tool == "shape", true, palette) {
                         if (tool == "shape") {
                             showShapePicker = !showShapePicker
                         } else {
@@ -1115,9 +1163,32 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                             palette = palette,
                         ) { selectColor(hex) }
                     }
+                    ToolbarSeparator(palette)
+                    ToolIcon(AppIcon.Undo, false, canUndo, palette) {
+                        runCatching { s.undo() }
+                        refreshInkAfterEdit(s)
+                    }
+                    ToolIcon(AppIcon.Redo, false, canRedo, palette) {
+                        runCatching { s.redo() }
+                        refreshInkAfterEdit(s)
+                    }
+                    ToolIcon(AppIcon.Trash, false, hasSelection, palette) {
+                        runCatching { s.deleteSelection() }
+                        refreshInkAfterEdit(s)
+                    }
+                    ToolbarSeparator(palette)
+                    ToolIcon(AppIcon.AddPage, showAddPage, true, palette) {
+                        showAddPage = !showAddPage
+                        showShapePicker = false
+                    }
+                    PageIndicator(currentPage, pageCount, palette) { showOverview = true }
+                    Spacer(Modifier.width(2.dp))
+                    ToolIcon(AppIcon.Settings, showSettings, true, palette) {
+                        showSettings = !showSettings
+                    }
                 }
                 if (showShapePicker && tool == "shape") {
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
                     PopupRow(palette) {
                         for (kind in SHAPE_KINDS) {
                             ToolIcon(shapeIcon(kind), shapeKind == kind, true, palette) {
@@ -1127,7 +1198,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                     }
                 }
                 if (showAddPage) {
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1150,13 +1221,15 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                     .padding(horizontal = 2.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ToolIcon(AppIcon.FitWidth, false, true, palette) {
+                PageIndicator(currentPage, pageCount, palette) { showOverview = true }
+                ToolbarSeparator(palette)
+                ToolIcon(AppIcon.FitWidth, false, true, palette, buttonSize = 34, iconSize = 20) {
                     v.fitWidth()
                     zoom = v.zoom()
                     scheduleRender(s, v)
                     tick += 1
                 }
-                ToolIcon(AppIcon.ZoomOut, false, true, palette) {
+                ToolIcon(AppIcon.ZoomOut, false, true, palette, buttonSize = 34, iconSize = 20) {
                     v.zoomOut()
                     zoom = v.zoom()
                     scheduleRender(s, v)
@@ -1168,7 +1241,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                     fontSize = 11.sp,
                     modifier = Modifier.padding(horizontal = 2.dp),
                 )
-                ToolIcon(AppIcon.ZoomIn, false, true, palette) {
+                ToolIcon(AppIcon.ZoomIn, false, true, palette, buttonSize = 34, iconSize = 20) {
                     v.zoomIn()
                     zoom = v.zoom()
                     scheduleRender(s, v)
@@ -1200,6 +1273,8 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                     inkRevision = inkRevision,
                     themeMode = themeMode,
                     palette = palette,
+                    thumbs = thumbnails,
+                    renderSemaphore = renderSemaphore,
                     onClose = { showOverview = false },
                     onSelect = { page ->
                         showOverview = false
@@ -1239,8 +1314,8 @@ private fun ToolIcon(
     active: Boolean,
     enabled: Boolean,
     palette: Palette,
-    buttonSize: Int = 34,
-    iconSize: Int = 21,
+    buttonSize: Int = 40,
+    iconSize: Int = 24,
     onClick: () -> Unit,
 ) {
     val background = if (active && enabled) palette.accent else Color.Transparent
@@ -1265,9 +1340,9 @@ private fun ToolIcon(
 private fun ToolbarSeparator(palette: Palette) {
     Box(
         modifier = Modifier
-            .padding(horizontal = 3.dp)
+            .padding(horizontal = 4.dp)
             .width(1.dp)
-            .height(20.dp)
+            .height(26.dp)
             .background(palette.border)
     )
 }
@@ -1281,9 +1356,9 @@ private fun SizeDotButton(
     onClick: () -> Unit,
 ) {
     val radius = when (sizeName) {
-        "small" -> 2.5f
-        "large" -> 6.5f
-        else -> 4.5f
+        "small" -> 3f
+        "large" -> 8f
+        else -> 5.5f
     }
     val color = when {
         !enabled -> palette.iconDisabled
@@ -1292,13 +1367,13 @@ private fun SizeDotButton(
     }
     Box(
         modifier = Modifier
-            .size(26.dp)
+            .size(30.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (selected && enabled) palette.accentSoft else Color.Transparent)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(16.dp)) {
+        Canvas(Modifier.size(20.dp)) {
             drawCircle(color = color, radius = radius.dp.toPx())
         }
     }
@@ -1318,22 +1393,22 @@ private fun ColorSwatchButton(
     val alpha = if (enabled) 1f else 0.35f
     Box(
         modifier = Modifier
-            .size(24.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .size(32.dp)
+            .clip(RoundedCornerShape(16.dp))
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(18.dp)) {
+        Canvas(Modifier.size(24.dp)) {
             drawCircle(color = fill.copy(alpha = fill.alpha * alpha))
             drawCircle(
                 color = palette.textWeak.copy(alpha = 0.6f * alpha),
-                radius = 8.5.dp.toPx(),
+                radius = 11.5.dp.toPx(),
                 style = Stroke(width = 1.dp.toPx()),
             )
             if (selected) {
                 drawCircle(
                     color = palette.accent.copy(alpha = alpha),
-                    radius = 8.5.dp.toPx(),
+                    radius = 11.5.dp.toPx(),
                     style = Stroke(width = 2.dp.toPx()),
                 )
             }
@@ -1345,12 +1420,12 @@ private fun ColorSwatchButton(
 private fun PageIndicator(current: UInt, count: UInt, palette: Palette, onClick: () -> Unit) {
     Text(
         "${current + 1u} / $count",
-        color = palette.textWeak,
-        fontSize = 12.sp,
+        color = palette.text,
+        fontSize = 14.sp,
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 10.dp),
     )
 }
 
@@ -1425,15 +1500,14 @@ private fun PageOverview(
     inkRevision: Long,
     themeMode: ThemeMode,
     palette: Palette,
+    thumbs: MutableMap<UInt, ImageBitmap>,
+    renderSemaphore: Semaphore,
     onClose: () -> Unit,
     onSelect: (UInt) -> Unit,
     onInsert: (String) -> Unit,
     onDelete: (UInt) -> Unit,
     onMove: (UInt, UInt) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
-    val thumbs = remember(pageSizes, pageCount) { mutableStateMapOf<UInt, ImageBitmap>() }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1522,9 +1596,14 @@ private fun PageOverview(
                             LaunchedEffect(page, pageSizes, pageCount) {
                                 if (!thumbs.containsKey(page)) {
                                     val bmp = withContext(Dispatchers.Default) {
-                                        runCatching {
-                                            rgbaToImageBitmap(session.renderPage(page, 40f))
-                                        }.getOrNull()
+                                        renderSemaphore.acquire()
+                                        try {
+                                            runCatching {
+                                                rgbaToImageBitmap(session.renderPage(page, THUMB_DPI))
+                                            }.getOrNull()
+                                        } finally {
+                                            renderSemaphore.release()
+                                        }
                                     }
                                     if (bmp != null) thumbs[page] = bmp
                                 }
