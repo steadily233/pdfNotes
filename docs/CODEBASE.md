@@ -588,24 +588,31 @@ Android shell (`apps/pdfnotes-android/`): Kotlin/Compose project mirroring the d
 behaviour — `Theme.kt` (the same Dark/Offwhite/Light palettes + page filter: dark inverts paper,
 offwhite tints it), `Icons.kt` (vector icons drawn with Canvas, same glyphs as the desktop),
 `Ink.kt` (vector ink: cached `Path` strokes in page points, `rgbaToImageBitmap`), `NotesScreen.kt`
-(two-row floating toolbar with Open/Hand/Undo/Redo/Trash/AddPage/page indicator/Save/Settings and
-tools Pen/Fineliner/Marker/Eraser/Lasso/Shape + S/M/L sizes + the pen/highlighter colour swatches;
-shape picker row; add-page template row; page overview grid with thumbnails and per-row move/delete
-actions; settings dialog for theme, eraser mode, new notebook; zoom pill fit/±/%), `MainActivity`
+(single floating pill toolbar in the desktop order and sizes: 40 dp buttons / 24 dp icons for
+Open, Save, Hand, Pen, Fineliner, Marker, Eraser, Lasso, Shape, undo/redo/trash, add page,
+page indicator, settings, with S/M/L sizes (30 dp) and the pen/highlighter colour swatches
+(32 dp); shape picker row; add-page template row; page overview grid with thumbnails and per-row
+move/delete actions; settings dialog for theme, eraser mode, new notebook; bottom-left pill with
+page indicator + fit/± zoom), `MainActivity`
 (edge-to-edge, dark/light system bar icons follow the theme).
 - Rendering: page rasters come from `Session.renderPage(page, dpi)` (content only) at a dpi bucket
   derived from the zoom (`zoom*72`, 8-dpi steps) and are cached per page; committed ink is drawn as
   vector paths from `Session.strokesOnPage` (cached per `ink_revision`), the live stroke / snapped
   highlight from `activePreview`, shapes from `activeShape`, the lasso polygon from `lassoPath` and
   the selection handles from `selectionBounds`/`selectionHandles` — drawing or erasing never
-  re-rasterizes the page. A newly visible page first renders at 72 dpi (fast first pass) then at
-  the screen bucket; neighbours ±2 are prefetched with a 2-permit semaphore, stale renders of pages
-  that scrolled away are cancelled, and at most 7 bitmaps are kept.
+  re-rasterizes the page. Page-overview thumbnails (48 dpi) are cached persistently in
+  `thumbnails` and also seed `pageBitmaps` as an instant placeholder when jumping to a page whose
+  full raster is still loading. A newly visible page renders a quick 72-dpi pass then the screen
+  bucket; one semaphore permit covers both passes per page, visible pages come first, neighbours
+  ±2 are prefetched only once every visible page is at the bucket (the finishing render calls
+  `scheduleRender` to kick the next step), thumbnail renders share the same semaphore, stale
+  renders of pages that scrolled away are cancelled, and at most 7 bitmaps are kept.
 - Touch: one finger draws/erases/selects with the active tool (stylus/eraser `MotionEvent` pressure
-  forwarded, fingers = no pressure); **Hand** mode (or touching outside a page) pans/scrolls; two
-  fingers pinch-zoom anchored at the midpoint and pan; lasso selection has scale (bottom-right) and
-  rotate (top) handles. Every interaction bumps a `tick` state read in the Canvas draw block, so
-  the canvas redraws (earlier the Viewer changes never invalidated the Compose draw).
+  forwarded, fingers = no pressure); **Hand** mode (or touching outside a page) pans/scrolls and a
+  `VelocityTracker`-driven decelerating fling continues fast drags (cancelled by the next touch);
+  two fingers pinch-zoom anchored at the midpoint and pan; lasso selection has scale (bottom-right)
+  and rotate (top) handles. Every interaction bumps a `tick` state read in the Canvas draw block,
+  so the canvas redraws (earlier the Viewer changes never invalidated the Compose draw).
 - Persistence: SAF picker with persistable write permission; the picked URI is remembered
   (`SharedPreferences` `last_uri`) and reopened on launch, the theme is persisted (`theme`); manual
   Save writes back to the URI (or `CreateDocument` save-as for documents without a writable URI);
