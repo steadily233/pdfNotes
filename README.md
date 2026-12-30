@@ -23,7 +23,7 @@ if SmartScreen/Defender warns, choose "More info → Run anyway". The C runtime 
 needed.
 
 **Android** — `pdfnotes-android.apk` (Android 8.0+, arm64-v8a / armeabi-v7a / x86_64,
-31411292 bytes, SHA-256 `b47309e24014e1fc9d0c73baffc756e78d0b4507b6aa1a02bd3be766cadb6360`).
+31427676 bytes, SHA-256 `2d97d7b37b0d1aac01c52440dfa2d0334c854294c11b0b68d4de526daec88b92`).
 Debug-signed: allow installing from unknown sources.
 
 **macOS** — there is no prebuilt macOS binary in the release yet; build it locally in a minute
