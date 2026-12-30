@@ -6,9 +6,10 @@ the PDF.
 
 ## What is here
 
-- `app/src/main/java/com/pdfnotes/app/` — `MainActivity` and `NotesScreen`
-  (toolbar, SAF picker, page canvas painting a `Bitmap` rendered by the Rust
-  core, touch input forwarded as pointer events).
+- `app/src/main/java/com/pdfnotes/app/` — `MainActivity`, `NotesScreen` (dark
+  chrome toolbar like the desktop app, SAF picker, page canvas painting a
+  `Bitmap` rendered by the Rust core, touch input forwarded as pointer events,
+  start screen when no document is open) and `Theme` (Tokyo Night palette).
 - `app/src/main/jniLibs/` — the compiled `libnotes_ffi.so` per ABI (built by
   `scripts/android-apk.sh`, not checked in).
 
@@ -35,3 +36,7 @@ push to `main` and attaches the APK to the `v0.1.0` release
 - Ink is rendered on top by re-rendering the page with annotations
   (`renderPageWithAnnotations`) after each committed gesture — simple and
   exact, at the cost of a full page raster per stroke.
+- Touch: one finger draws with the active tool (stylus pressure is forwarded);
+  dragging with **Hand** active or outside a page scrolls; two fingers pinch
+  zoom (anchored at the midpoint); a double tap jumps to the next page. The
+  page rasters of the visible pages and the neighbours are kept cached.
