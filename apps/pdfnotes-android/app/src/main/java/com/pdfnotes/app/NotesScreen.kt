@@ -397,6 +397,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                 inkRevision = -1L
                 touch.reset()
                 zoom = v.zoom()
+                tool = runCatching { s.tool() }.getOrDefault("pen")
                 updateToolState(s)
                 status = "Opened ${s.pageCount()} pages"
                 tick += 1
@@ -428,6 +429,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                 inkRevision = -1L
                 touch.reset()
                 zoom = v.zoom()
+                tool = runCatching { s.tool() }.getOrDefault("pen")
                 updateToolState(s)
                 status = "New notebook"
                 tick += 1
@@ -723,7 +725,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
             MotionEvent.ACTION_DOWN -> {
                 var handled = false
                 val currentTool = runCatching { s.tool() }.getOrDefault("pen")
-                if (currentTool == "lasso") {
+                if (currentTool == "lasso" && !hand) {
                     val handles = runCatching { s.selectionHandles() }.getOrNull()
                     val inkPage = s.inkPage()
                     if (handles != null && handles.size >= 6) {
