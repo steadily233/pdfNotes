@@ -222,10 +222,11 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
     fun save(s: Session) {
         scope.launch {
             val bytes = withContext(Dispatchers.IO) {
-                runCatching { s.save() }.getOrElse {
-                    status = "Save failed: ${it.message}"
-                    return@launch
-                }
+                runCatching { s.save() }.getOrNull()
+            }
+            if (bytes == null) {
+                status = "Save failed"
+                return@launch
             }
             if (bytes.isEmpty()) {
                 status = "Nothing to save"
@@ -309,7 +310,7 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
             ) {
                 Text(status, color = PdfTheme.textWeak, fontSize = 11.sp)
                 Text(
-                    "${currentPage + 1} / $pageCount  ·  ${(zoom * 100).roundToInt()}%",
+                    "${currentPage + 1u} / $pageCount  ·  ${(zoom * 100).roundToInt()}%",
                     color = PdfTheme.textWeak,
                     fontSize = 11.sp,
                 )
