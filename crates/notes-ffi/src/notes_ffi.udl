@@ -49,6 +49,13 @@ dictionary PageHit {
     f32 y;
 };
 
+/// Live shape being dragged (shape tool): kind + flattened page-point
+/// polyline `[x0, y0, x1, y1, ...]`.
+dictionary ShapePreview {
+    string kind;
+    sequence<f32> points;
+};
+
 dictionary PageRect {
     f32 x;
     f32 y;
@@ -110,6 +117,8 @@ interface Session {
     CommitResult pointer_up();
 
     void cancel();
+    boolean can_undo();
+    boolean can_redo();
     boolean undo();
     boolean redo();
     boolean delete_selection();
@@ -138,6 +147,17 @@ interface Session {
     /// The live preview strokes: the active stroke while drawing, or for a
     /// highlighter over text the snapped highlight(s) that releasing commits.
     sequence<PreviewStroke> active_preview();
+    /// Monotonic ink revision: changes whenever the committed strokes or
+    /// images changed (stroke committed, erased, undone, redone, page ops).
+    /// Shells cache the committed strokes per page and refresh on change.
+    u64 ink_revision();
+    /// The committed strokes of one page, drawn as vector paths by the shell
+    /// (so no page re-rasterization is needed after a stroke).
+    sequence<PreviewStroke> strokes_on_page(u32 page);
+    /// The shape being dragged right now (shape tool), or none.
+    ShapePreview? active_shape();
+    /// The lasso polygon being drawn right now, flattened `[x0, y0, ...]`.
+    sequence<f32>? lasso_path();
     /// The lasso selection handles: `[handle_x, handle_y, centre_x, centre_y]`
     /// (scale handle at the bottom-right of the bounds, rotation handle 26 pt
     /// above the top edge), or none without a selection.
@@ -173,6 +193,10 @@ interface Viewer {
     constructor(sequence<f32> page_sizes);
     void set_viewport_size(f32 width, f32 height);
     f32 zoom();
+    void set_zoom(f32 zoom);
+    void zoom_in();
+    void zoom_out();
+    void fit_width();
     f32 scroll_pt();
     void scroll_by_px(f32 delta_px);
     f32 pan_x();

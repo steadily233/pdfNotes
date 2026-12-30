@@ -1,31 +1,42 @@
 package com.pdfnotes.app
 
-import android.graphics.Bitmap
+import android.app.Activity
 import android.net.Uri
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,151 +49,546 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import uniffi.notes_ffi.PointerEvent
 import uniffi.notes_ffi.Session
 import uniffi.notes_ffi.Viewer
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** Drawing tools, in toolbar order (the string names match the FFI `set_tool`). */
-private val TOOLS = listOf(
-    "pen" to "Pen",
-    "highlighter" to "Marker",
-    "eraser" to "Eraser",
-    "lasso" to "Lasso",
+/** Drawing tools in toolbar order (the names match the FFI `set_tool`). */
+private val TOOL_BUTTONS: List<Pair<String, AppIcon>> = listOf(
+    "pen" to AppIcon.Pen,
+    "fineliner" to AppIcon.Fineliner,
+    "highlighter" to AppIcon.Marker,
+    "eraser" to AppIcon.Eraser,
+    "lasso" to AppIcon.Lasso,
 )
 
+/** Pen colour palette (same swatches as the desktop app). */
+private val PEN_PALETTE = listOf("#1a1a1a", "#1f5ed6", "#ce2e2e", "#26964a", "#7e40be")
+
+/** Highlighter colour palette (translucent in the core regardless of the hex). */
+private val HIGHLIGHTER_PALETTE = listOf("#ffe04d", "#78e884", "#ff7ab2", "#78c4ff", "#ffaa46")
+
+/** Shape kinds in picker order. */
+private val SHAPE_KINDS = listOf("rectangle", "ellipse", "line", "arrow")
+
+/** Page templates offered by "add page" (same as the desktop templates). */
+private val TEMPLATES = listOf(
+    "blank" to "Blank",
+    "grid" to "Grid",
+    "ruled" to "Ruled",
+    "dotted" to "Dotted",
+    "isometric" to "Iso",
+    "hexagonal" to "Hex",
+)
+
+private data class PageBitmap(val dpi: Int, val image: ImageBitmap)
+
+private enum class TouchMode { None, Draw, Pan, Pinch, Scale, Rotate }
+
+private class TouchState {
+    var mode = TouchMode.None
+    var lastX = 0f
+    var lastY = 0f
+    var lastDist = 0f
+    var lastMidX = 0f
+    var lastMidY = 0f
+    var activePage = 0u
+    var pageW = 595f
+    var pageH = 842f
+    var centreX = 0f
+    var centreY = 0f
+    var startDist = 1f
+    var startAngle = 0f
+    var lastRenderAt = 0L
+    var lastInkRefreshAt = 0L
+
+    fun reset() {
+        mode = TouchMode.None
+        lastDist = 0f
+    }
+}
+
+/** Resolution step (dpi) for page rasters; avoids re-rendering while zooming. */
+private fun dpiBucket(zoom: Float): Int {
+    val raw = zoom * 72f
+    return ((raw / 8f).roundToInt() * 8).coerceIn(64, 320)
+}
+
+/** Pen width (pt) for the stabilizer shape preview (same base as the core). */
+private fun penWidthPt(sizeName: String): Float {
+    val scale = when (sizeName) {
+        "small" -> 0.6f
+        "large" -> 1.8f
+        else -> 1.0f
+    }
+    return 2.2f * scale
+}
+
+/** Pressure only for real styluses / erasers; fingers report a constant 1.0. */
+private fun stylusPressure(event: MotionEvent): Float? {
+    val toolType = event.getToolType(0)
+    if (toolType != MotionEvent.TOOL_TYPE_STYLUS && toolType != MotionEvent.TOOL_TYPE_ERASER) {
+        return null
+    }
+    return event.pressure.takeIf { it in 0.01f..1f }
+}
+
+private fun writeToUri(activity: ComponentActivity, uri: Uri, bytes: ByteArray): Boolean = runCatching {
+    activity.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: return@runCatching false
+    true
+}.getOrDefault(false)
+
 /**
- * The note-taking screen: a dark chrome toolbar above a continuously scrolling
- * page canvas (the same look as the desktop app).
+ * The note-taking screen, matching the desktop app's look and behaviour: a
+ * floating dark toolbar with vector icons, size presets and colour swatches
+ * above a continuously scrolling page canvas.
  *
- * The Rust core (`Session`) owns the PDF and the ink; the `Viewer` (also Rust)
- * owns scroll position, zoom and page projection. This composable only
- * translates touch input into pointer events (drawing tools) or scroll deltas
- * (hand), and paints the page rasters (`renderPageWithAnnotations`, RGBA
- * bytes) as Android `Bitmap`s.
+ * The Rust core (`Session`) owns the PDF and the ink; `Viewer` (also Rust)
+ * owns scroll position, zoom and page projection. Page rasters are rendered
+ * *without* annotations (`renderPage`) and the committed ink strokes are drawn
+ * as vector paths on top, so drawing a stroke never re-rasterizes the page and
+ * zooming keeps the ink crisp.
  *
- * Touch: with a drawing tool active, touching a page draws / erases / selects
- * there (stylus pressure is forwarded to the core); dragging outside a page or
- * with **Hand** active scrolls. Two fingers pinch-zoom (anchored at the
- * midpoint); a double tap jumps to the next page.
+ * Touch: one finger draws / erases / selects with the active tool (stylus
+ * pressure is forwarded); dragging outside a page or with **Hand** active
+ * scrolls; two fingers pinch-zoom and pan; the lasso selection has scale /
+ * rotate handles.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
     val scope = rememberCoroutineScope()
+    val density = activity.resources.displayMetrics.density
+
+    val prefs = remember { activity.getSharedPreferences("pdfnotes", android.content.Context.MODE_PRIVATE) }
     var session by remember { mutableStateOf<Session?>(null) }
     var viewer by remember { mutableStateOf<Viewer?>(null) }
-    val pageBitmaps = remember { mutableStateMapOf<UInt, ImageBitmap>() }
+    var pageCount by remember { mutableStateOf(0u) }
+    var currentPage by remember { mutableStateOf(0u) }
+    var pageSizes by remember { mutableStateOf<List<Pair<Float, Float>>>(emptyList()) }
+    var zoom by remember { mutableStateOf(1f) }
     var status by remember { mutableStateOf("Open a PDF to start") }
+    var documentUri by remember { mutableStateOf<Uri?>(null) }
+    var themeMode by remember {
+        mutableStateOf(ThemeMode.entries.getOrNull(prefs.getInt("theme", 0)) ?: ThemeMode.Dark)
+    }
     var tool by remember { mutableStateOf("pen") }
     var hand by remember { mutableStateOf(false) }
-    var currentPage by remember { mutableStateOf(0u) }
-    var pageCount by remember { mutableStateOf(0u) }
-    var documentUri by remember { mutableStateOf<Uri?>(null) }
+    var sizeName by remember { mutableStateOf("medium") }
+    var penColor by remember { mutableStateOf(PEN_PALETTE[0]) }
+    var highlighterColor by remember { mutableStateOf(HIGHLIGHTER_PALETTE[0]) }
+    var eraserMode by remember { mutableStateOf("whole") }
+    var shapeKind by remember { mutableStateOf("rectangle") }
+    var canUndo by remember { mutableStateOf(false) }
+    var canRedo by remember { mutableStateOf(false) }
+    var hasSelection by remember { mutableStateOf(false) }
+    var showOverview by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showShapePicker by remember { mutableStateOf(false) }
+    var showAddPage by remember { mutableStateOf(false) }
+    var inkRevision by remember { mutableStateOf(-1L) }
     var viewportWidth by remember { mutableStateOf(1f) }
     var viewportHeight by remember { mutableStateOf(1f) }
-    var zoom by remember { mutableStateOf(1f) }
-    val touch = remember { TouchState() }
+    var tick by remember { mutableIntStateOf(0) }
+    var pendingExport by remember { mutableStateOf<ByteArray?>(null) }
 
-    /** Renders one page (with the ink annotations) into the bitmap cache. */
-    fun renderPage(s: Session, page: UInt) {
-        scope.launch {
-            val image = withContext(Dispatchers.Default) {
-                try {
-                    val rendered = s.renderPageWithAnnotations(page, 144f)
-                    val width = rendered.width.toInt()
-                    val height = rendered.height.toInt()
-                    if (width <= 0 || height <= 0) return@withContext null
-                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                    val pixels = IntArray(rendered.rgba.size / 4)
-                    var i = 0
-                    for (p in pixels.indices) {
-                        val r = rendered.rgba[i].toInt() and 0xFF
-                        val g = rendered.rgba[i + 1].toInt() and 0xFF
-                        val b = rendered.rgba[i + 2].toInt() and 0xFF
-                        val a = rendered.rgba[i + 3].toInt() and 0xFF
-                        pixels[p] = (a shl 24) or (r shl 16) or (g shl 8) or b
-                        i += 4
-                    }
-                    bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
-                    bitmap.asImageBitmap()
-                } catch (e: Exception) {
-                    status = "Render failed: ${e.message}"
-                    null
-                }
-            }
-            if (image != null) {
-                pageBitmaps[page] = image
-                // Keep the bitmaps of the visible pages and the neighbours
-                // (scroll back and forth stays instant without re-rendering).
-                val keep = (viewer?.visiblePages()?.toSet() ?: emptySet()) + page
-                val window = (page.toInt() - 1..page.toInt() + 2).map { it.toUInt() }.toSet()
-                pageBitmaps.keys.retainAll { it in keep || it in window }
+    val pageBitmaps = remember { mutableStateMapOf<UInt, PageBitmap>() }
+    val strokeCache = remember { mutableMapOf<UInt, List<CachedStroke>>() }
+    val renderJobs = remember { mutableMapOf<UInt, kotlinx.coroutines.Job>() }
+    val renderSemaphore = remember { Semaphore(2) }
+    val touch = remember { TouchState() }
+    val palette = palette(themeMode)
+
+    // Status/navigation bar icons follow the theme: light icons on the dark
+    // chrome, dark icons on the light/offwhite chrome.
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? Activity)?.window
+        if (window != null) {
+            WindowCompat.getInsetsController(window, view).apply {
+                val light = themeMode != ThemeMode.Dark
+                isAppearanceLightStatusBars = light
+                isAppearanceLightNavigationBars = light
             }
         }
     }
 
-    fun renderVisible(s: Session, v: Viewer) {
-        val visible = v.visiblePages() + v.currentPage()
-        for (page in visible) {
-            if (page !in pageBitmaps) renderPage(s, page)
+    /** Refreshes the undo/redo/selection flags from the core. */
+    fun updateToolState(s: Session) {
+        canUndo = runCatching { s.canUndo() }.getOrDefault(false)
+        canRedo = runCatching { s.canRedo() }.getOrDefault(false)
+        hasSelection = runCatching { s.selectionBounds() != null }.getOrDefault(false)
+    }
+
+    /** Rebuilds the cached vector strokes for the given pages if the ink changed. */
+    fun refreshStrokes(s: Session, pages: Collection<UInt>) {
+        val rev = runCatching { s.inkRevision().toLong() }.getOrDefault(inkRevision)
+        if (rev != inkRevision) {
+            strokeCache.clear()
+            inkRevision = rev
         }
-        // Prefetch the neighbours so scrolling reveals a ready raster.
-        val current = v.currentPage().toInt()
-        for (delta in listOf(1, 2)) {
-            for (page in listOf(current + delta, current - delta)) {
-                if (page >= 0 && page < pageCount.toInt() && page.toUInt() !in pageBitmaps) {
-                    renderPage(s, page.toUInt())
-                }
+        var changed = false
+        for (page in pages) {
+            if (!strokeCache.containsKey(page)) {
+                strokeCache[page] = buildStrokes(
+                    runCatching { s.strokesOnPage(page) }.getOrDefault(emptyList())
+                )
+                changed = true
             }
         }
+        if (changed) tick += 1
+    }
+
+    /** Re-reads the ink after an edit and rebuilds the visible vector caches. */
+    fun refreshInkAfterEdit(s: Session) {
+        strokeCache.clear()
+        inkRevision = runCatching { s.inkRevision().toLong() }.getOrDefault(-1L)
+        val v = viewer
+        if (v != null) {
+            val pages = runCatching { v.visiblePages() + s.inkPage() }.getOrDefault(listOf(s.inkPage()))
+            for (page in pages) {
+                strokeCache[page] = buildStrokes(
+                    runCatching { s.strokesOnPage(page) }.getOrDefault(emptyList())
+                )
+            }
+        }
+        updateToolState(s)
+        tick += 1
+    }
+
+    /**
+     * Requests page rasters for the visible pages (nearest/current first) and
+     * prefetches the neighbours. Textures at a higher dpi than needed are
+     * kept (zoom out reuses them); lower-dpi ones are re-rendered.
+     */
+    fun scheduleRender(s: Session, v: Viewer) {
+        val zoomNow = runCatching { v.zoom() }.getOrDefault(1f)
+        val bucket = dpiBucket(zoomNow)
+        val visible = runCatching { v.visiblePages() }.getOrDefault(emptyList())
+        val current = runCatching { v.currentPage() }.getOrDefault(0u).toInt()
+        val count = pageCount.toInt()
+        val wanted = LinkedHashSet<UInt>()
+        visible.forEach { wanted.add(it) }
+        wanted.add(current.toUInt())
+        for (delta in 1..2) {
+            if (current + delta < count) wanted.add((current + delta).toUInt())
+            if (current - delta >= 0) wanted.add((current - delta).toUInt())
+        }
+        val ordered = wanted.toList().sortedBy { if (it in visible) 0 else 1 }
+        // Cancel renders of pages that scrolled away: the workers should
+        // spend their time on the pages the user is looking at.
+        val wantedSet = wanted.toSet()
+        for (page in renderJobs.keys.toList()) {
+            if (page !in wantedSet) {
+                renderJobs.remove(page)?.cancel()
+            }
+        }
+        for (page in ordered) {
+            val existing = pageBitmaps[page]
+            if (existing != null && existing.dpi >= bucket) continue
+            if (renderJobs[page]?.isActive == true) continue
+            val job = scope.launch {
+                // Fast first pass: when a page has no raster yet (a page that
+                // just scrolled into view), render it at a low resolution
+                // first so something is visible immediately, then refine to
+                // the screen resolution.
+                if (bucket > 96 && pageBitmaps[page] == null) {
+                    renderSemaphore.acquire()
+                    if (!isActive) {
+                        renderSemaphore.release()
+                        return@launch
+                    }
+                    val quick = withContext(Dispatchers.Default) {
+                        runCatching {
+                            val rendered = s.renderPage(page, 72f)
+                            rgbaToImageBitmap(rendered)
+                        }.getOrNull()
+                    }
+                    renderSemaphore.release()
+                    if (quick != null && pageBitmaps[page] == null) {
+                        pageBitmaps[page] = PageBitmap(72, quick)
+                        tick += 1
+                    }
+                }
+                renderSemaphore.acquire()
+                if (!isActive) {
+                    renderSemaphore.release()
+                    return@launch
+                }
+                val image = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val rendered = s.renderPage(page, bucket.toFloat())
+                        rgbaToImageBitmap(rendered)
+                    }.getOrNull()
+                }
+                renderSemaphore.release()
+                if (image != null) {
+                    val prev = pageBitmaps[page]
+                    if (prev == null || prev.dpi <= bucket) {
+                        pageBitmaps[page] = PageBitmap(bucket, image)
+                    }
+                }
+                tick += 1
+            }
+            renderJobs[page] = job
+        }
+        refreshStrokes(s, visible + current.toUInt())
+        // Drop bitmaps far from the viewport to keep memory bounded.
+        val keep = wanted.toSet()
+        val stale = pageBitmaps.keys.filter { it !in keep }
+        for (page in stale) pageBitmaps.remove(page)
+    }
+
+    fun applyPageSizes(s: Session): List<Pair<Float, Float>> {
+        val count = s.pageCount().toInt()
+        val result = ArrayList<Pair<Float, Float>>(count)
+        for (i in 0 until count) {
+            val info = runCatching { s.page(i.toUInt()) }.getOrNull()
+            result.add((info?.widthPt ?: 595f) to (info?.heightPt ?: 842f))
+        }
+        return result
     }
 
     fun open(bytes: ByteArray, uri: Uri?) {
         scope.launch {
             try {
                 val s = withContext(Dispatchers.Default) { Session(bytes) }
-                session = s
-                documentUri = uri
-                val sizes = mutableListOf<Float>()
-                for (i in 0 until s.pageCount().toInt()) {
-                    val info = runCatching { s.page(i.toUInt()) }.getOrNull() ?: break
-                    sizes.add(info.widthPt)
-                    sizes.add(info.heightPt)
+                val sizes = withContext(Dispatchers.Default) { applyPageSizes(s) }
+                val v = withContext(Dispatchers.Default) {
+                    Viewer(sizes.flatMap { listOf(it.first, it.second) })
                 }
-                val v = withContext(Dispatchers.Default) { Viewer(sizes) }
                 v.setViewportSize(viewportWidth, viewportHeight)
-                viewer = v
                 s.setInkPage(0u)
+                session = s
+                viewer = v
+                documentUri = uri
+                if (uri != null) {
+                    prefs.edit().putString("last_uri", uri.toString()).apply()
+                }
+                pageSizes = sizes
                 pageCount = s.pageCount()
                 currentPage = 0u
                 pageBitmaps.clear()
+                strokeCache.clear()
+                inkRevision = -1L
+                touch.reset()
                 zoom = v.zoom()
+                updateToolState(s)
                 status = "Opened ${s.pageCount()} pages"
-                renderVisible(s, v)
+                tick += 1
+                scheduleRender(s, v)
             } catch (e: Exception) {
                 status = "Open failed: ${e.message}"
             }
         }
     }
 
-    // SAF picker: the user picks a PDF; we read its bytes and hand them to the
-    // Rust core (the PDF is the only file format — no sidecars). The URI is
-    // kept (with a persistable permission) so Save can write back into it.
+    /** Replaces the viewer after a page operation (the page list changed). */
+    /** Creates a fresh single-page notebook (blank or grid A4) in memory. */
+    fun newNotebook(template: String) {
+        scope.launch {
+            try {
+                val s = withContext(Dispatchers.Default) { Session.createNotebook(1u, template) }
+                val sizes = withContext(Dispatchers.Default) { applyPageSizes(s) }
+                val v = Viewer(sizes.flatMap { listOf(it.first, it.second) })
+                v.setViewportSize(viewportWidth, viewportHeight)
+                s.setInkPage(0u)
+                session = s
+                viewer = v
+                documentUri = null
+                pageSizes = sizes
+                pageCount = s.pageCount()
+                currentPage = 0u
+                pageBitmaps.clear()
+                strokeCache.clear()
+                inkRevision = -1L
+                touch.reset()
+                zoom = v.zoom()
+                updateToolState(s)
+                status = "New notebook"
+                tick += 1
+                scheduleRender(s, v)
+            } catch (e: Exception) {
+                status = "New notebook failed: ${e.message}"
+            }
+        }
+    }
+
+    fun rebuildViewer(s: Session, targetPage: UInt) {
+        val sizes = applyPageSizes(s)
+        val v = Viewer(sizes.flatMap { listOf(it.first, it.second) })
+        v.setViewportSize(viewportWidth, viewportHeight)
+        pageSizes = sizes
+        pageCount = s.pageCount()
+        val page = targetPage.coerceAtMost((pageCount - 1u).coerceAtLeast(0u))
+        v.gotoPage(page)
+        viewer = v
+        currentPage = page
+        s.setInkPage(page)
+        pageBitmaps.clear()
+        strokeCache.clear()
+        inkRevision = -1L
+        touch.reset()
+        zoom = v.zoom()
+        updateToolState(s)
+        tick += 1
+        scheduleRender(s, v)
+    }
+
+    fun insertPage(template: String) {
+        val s = session ?: return
+        val after = currentPage
+        scope.launch {
+            val index = withContext(Dispatchers.Default) {
+                runCatching { s.insertPage(after, template) }.getOrNull()
+            }
+            if (index != null) {
+                showAddPage = false
+                showOverview = false
+                rebuildViewer(s, index)
+                status = "Page added"
+            } else {
+                status = "Add page failed"
+            }
+        }
+    }
+
+    fun deletePage(page: UInt) {
+        val s = session ?: return
+        if (pageCount <= 1u) {
+            status = "The only page cannot be deleted"
+            return
+        }
+        scope.launch {
+            val ok = withContext(Dispatchers.Default) {
+                runCatching { s.deletePage(page) }.isSuccess
+            }
+            if (ok) {
+                val target = if (page + 1u >= pageCount) page - 1u else page
+                rebuildViewer(s, target)
+                status = "Page deleted"
+            } else {
+                status = "Delete failed"
+            }
+        }
+    }
+
+    fun movePage(from: UInt, to: UInt) {
+        val s = session ?: return
+        if (to >= pageCount) return
+        scope.launch {
+            val ok = withContext(Dispatchers.Default) {
+                runCatching { s.movePage(from, to) }.isSuccess
+            }
+            if (ok) {
+                rebuildViewer(s, to)
+                status = "Page moved"
+            }
+        }
+    }
+
+    val saveAsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri: Uri? ->
+        val bytes = pendingExport
+        if (uri != null && bytes != null) {
+            pendingExport = null
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { writeToUri(activity, uri, bytes) }
+                if (ok) {
+                    documentUri = uri
+                    prefs.edit().putString("last_uri", uri.toString()).apply()
+                    status = "Saved ${bytes.size / 1024} KB"
+                } else {
+                    status = "Save failed"
+                }
+            }
+        }
+    }
+
+    fun saveBytes(s: Session, bytes: ByteArray, uri: Uri) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { writeToUri(activity, uri, bytes) }
+            status = if (ok) "Saved ${bytes.size / 1024} KB" else "Save failed (no write access)"
+            if (!ok) {
+                pendingExport = bytes
+                saveAsLauncher.launch("notes.pdf")
+            }
+            tick += 1
+        }
+    }
+
+    fun saveNow() {
+        val s = session ?: return
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) { runCatching { s.save() }.getOrNull() }
+            if (bytes == null) {
+                status = "Save failed"
+                return@launch
+            }
+            if (bytes.isEmpty()) {
+                status = "Nothing to save"
+                return@launch
+            }
+            val uri = documentUri
+            if (uri != null) {
+                saveBytes(s, bytes, uri)
+            } else {
+                pendingExport = bytes
+                saveAsLauncher.launch("notes.pdf")
+            }
+        }
+    }
+
+    /** Synchronous best-effort save when the app goes to the background. */
+    fun flushSave() {
+        val s = session ?: return
+        val uri = documentUri ?: return
+        if (runCatching { s.isDirty() }.getOrDefault(false)) {
+            val bytes = runCatching { s.save() }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                writeToUri(activity, uri, bytes)
+            }
+        }
+    }
+
+    // Save when the app leaves the foreground (home button / task switch).
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                flushSave()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // SAF picker: reads the PDF on a background thread and opens it.
     val pickPdf = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -200,14 +606,12 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                         activity.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     }.getOrNull()
                 }
-                if (bytes != null) open(bytes, uri)
-                else status = "Could not read the PDF"
+                if (bytes != null) open(bytes, uri) else status = "Could not read the PDF"
             }
         }
     }
 
-    // Opened through a VIEW intent (e.g. from a file manager): read the bytes
-    // on a background thread and show the document.
+    // Opened through a VIEW intent: read the bytes off the UI thread.
     if (session == null && initialUri != null) {
         LaunchedEffect(initialUri) {
             val bytes = withContext(Dispatchers.IO) {
@@ -219,317 +623,1017 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
         }
     }
 
-    fun save(s: Session) {
-        scope.launch {
+    LaunchedEffect(themeMode) {
+        prefs.edit().putInt("theme", themeMode.ordinal).apply()
+    }
+
+    // Reopen the last document on launch (if its URI is still readable).
+    if (session == null && initialUri == null) {
+        LaunchedEffect(Unit) {
+            val saved = prefs.getString("last_uri", null) ?: return@LaunchedEffect
+            val uri = runCatching { Uri.parse(saved) }.getOrNull() ?: return@LaunchedEffect
             val bytes = withContext(Dispatchers.IO) {
-                runCatching { s.save() }.getOrNull()
+                runCatching {
+                    activity.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }.getOrNull()
             }
-            if (bytes == null) {
-                status = "Save failed"
-                return@launch
-            }
-            if (bytes.isEmpty()) {
-                status = "Nothing to save"
-                return@launch
-            }
-            val uri = documentUri
-            if (uri != null) {
-                val ok = withContext(Dispatchers.IO) {
-                    runCatching {
-                        activity.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
-                            ?: return@runCatching false
-                        true
-                    }.getOrDefault(false)
+            if (bytes != null) open(bytes, uri)
+        }
+    }
+
+    // Autosave: syncs the edit clock and saves 15 s after the last edit (to
+    // the opened document URI; documents without a writable URI are exported
+    // manually with Save).
+    LaunchedEffect(session) {
+        val s = session ?: return@LaunchedEffect
+        while (isActive) {
+            kotlinx.coroutines.delay(2000)
+            val now = System.currentTimeMillis().toULong()
+            runCatching { s.sync(now) }
+            if (runCatching { s.autosaveDue(now) }.getOrDefault(false)) {
+                val uri = documentUri
+                if (uri != null) {
+                    val bytes = withContext(Dispatchers.IO) {
+                        runCatching { s.save() }.getOrNull()
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val ok = withContext(Dispatchers.IO) { writeToUri(activity, uri, bytes) }
+                        status = if (ok) "Autosaved" else "Autosave failed"
+                        tick += 1
+                    }
                 }
-                status = if (ok) "Saved ${bytes.size / 1024} KB" else "Save failed (no write access)"
-            } else {
-                // No document URI (opened from a VIEW intent): export into the
-                // app's own files directory instead.
-                val dir = activity.getExternalFilesDir(null)
-                val target = java.io.File(dir, "notes-${System.currentTimeMillis()}.pdf")
-                val ok = withContext(Dispatchers.IO) {
-                    runCatching { target.writeBytes(bytes) }.isSuccess
-                }
-                status = if (ok) "Exported to ${target.name}" else "Save failed"
             }
         }
     }
 
-    /** Re-renders the page the current stroke touched. */
-    fun refreshPage(page: UInt) {
+    fun selectTool(name: String) {
         val s = session ?: return
-        pageBitmaps.remove(page)
-        renderPage(s, page)
+        runCatching { s.setTool(name) }
+        tool = name
+        if (name != "shape") showShapePicker = false
+        val colour = runCatching { s.color() }.getOrNull()
+        if (colour != null) {
+            if (name == "highlighter") highlighterColor = colour else penColor = colour
+        }
+        tick += 1
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(PdfTheme.canvas)) {
-        // --- toolbar ---------------------------------------------------------
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(PdfTheme.toolbar)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (session == null) {
-                ToolButton("Open PDF…", active = true) { pickPdf.launch(arrayOf("application/pdf")) }
-            }
-            if (session != null) {
-                ToolButton("Hand", active = hand) { hand = !hand }
-                for ((name, label) in TOOLS) {
-                    ToolButton(label, active = tool == name) {
-                        runCatching { session?.setTool(name) }
-                        tool = name
-                    }
-                }
-                ToolButton("Undo", active = false) {
-                    val s = session ?: return@ToolButton
-                    if (s.undo()) {
-                        refreshPage(s.inkPage())
-                    }
-                }
-                ToolButton("Redo", active = false) {
-                    val s = session ?: return@ToolButton
-                    if (s.redo()) {
-                        refreshPage(s.inkPage())
-                    }
-                }
-                ToolButton("Save", active = false) { session?.let { save(it) } }
-            }
-        }
+    fun selectColor(hex: String) {
+        val s = session ?: return
+        runCatching { s.setColor(hex) }
+        if (tool == "highlighter") highlighterColor = hex else penColor = hex
+        tick += 1
+    }
 
-        // --- page indicator / status ------------------------------------------
-        if (session != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(status, color = PdfTheme.textWeak, fontSize = 11.sp)
-                Text(
-                    "${currentPage + 1u} / $pageCount  ·  ${(zoom * 100).roundToInt()}%",
-                    color = PdfTheme.textWeak,
-                    fontSize = 11.sp,
-                )
-            }
-        }
+    fun selectSize(name: String) {
+        val s = session ?: return
+        runCatching { s.setSize(name) }
+        sizeName = name
+        tick += 1
+    }
 
-        // --- canvas / empty state ---------------------------------------------
-        Box(modifier = Modifier.weight(1f).fillMaxWidth().background(PdfTheme.canvas)) {
-            val s = session
-            val v = viewer
-            if (s == null || v == null) {
-                EmptyState(
-                    status = status,
-                    onOpen = { pickPdf.launch(arrayOf("application/pdf")) },
-                )
-            } else {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .onSizeChanged { size ->
-                            viewportWidth = size.width.toFloat().coerceAtLeast(1f)
-                            viewportHeight = size.height.toFloat().coerceAtLeast(1f)
+    fun selectShape(kind: String) {
+        val s = session ?: return
+        runCatching { s.setShapeKind(kind) }
+        shapeKind = kind
+        showShapePicker = false
+        tick += 1
+    }
+
+    fun gotoPage(page: UInt) {
+        val s = session ?: return
+        val v = viewer ?: return
+        val target = page.coerceAtMost((pageCount - 1u).coerceAtLeast(0u))
+        v.gotoPage(target)
+        s.setInkPage(target)
+        currentPage = target
+        tick += 1
+        scheduleRender(s, v)
+    }
+
+    // --- touch handling -----------------------------------------------------
+
+    fun onTouchEvent(event: MotionEvent): Boolean {
+        val s = session ?: return false
+        val v = viewer ?: return false
+        val x = event.x
+        val y = event.y
+        val touchRadius = 22f * density
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                var handled = false
+                val currentTool = runCatching { s.tool() }.getOrDefault("pen")
+                if (currentTool == "lasso") {
+                    val handles = runCatching { s.selectionHandles() }.getOrNull()
+                    val inkPage = s.inkPage()
+                    if (handles != null && handles.size >= 6) {
+                        val pageRect = v.pageRect(inkPage)
+                        val zoomNow = v.zoom()
+                        if (pageRect != null) {
+                            fun handleScreen(px: Float, py: Float) =
+                                Offset(pageRect.x + px * zoomNow, pageRect.y + py * zoomNow)
+                            val scalePos = handleScreen(handles[0], handles[1])
+                            val centrePos = handleScreen(handles[2], handles[3])
+                            val rotatePos = handleScreen(handles[4], handles[5])
+                            val pos = Offset(x, y)
+                            val info = runCatching { s.page(inkPage) }.getOrNull()
+                            if (info != null && (pos - scalePos).getDistance() <= touchRadius) {
+                                s.beginScale()
+                                touch.mode = TouchMode.Scale
+                                touch.centreX = centrePos.x
+                                touch.centreY = centrePos.y
+                                touch.startDist = max(1f, (pos - centrePos).getDistance())
+                                touch.activePage = inkPage
+                                touch.pageW = info.widthPt
+                                touch.pageH = info.heightPt
+                                handled = true
+                            } else if (info != null && (pos - rotatePos).getDistance() <= touchRadius) {
+                                s.beginRotate()
+                                touch.mode = TouchMode.Rotate
+                                touch.centreX = centrePos.x
+                                touch.centreY = centrePos.y
+                                touch.startAngle = atan2(y - centrePos.y, x - centrePos.x)
+                                touch.activePage = inkPage
+                                touch.pageW = info.widthPt
+                                touch.pageH = info.heightPt
+                                handled = true
+                            }
                         }
-                        .pointerInteropFilter { event ->
-                            handleTouch(event, s, v, touch, hand) { page, x, y, p, phase ->
-                                runCatching {
-                                    val info = s.page(page)
-                                    when (phase) {
-                                        0 -> s.pointerDown(
-                                            PointerEvent(page, x, y, p),
-                                            info.widthPt,
-                                            info.heightPt,
-                                        )
-                                        1 -> s.pointerMove(
-                                            PointerEvent(page, x, y, p),
-                                            info.widthPt,
-                                            info.heightPt,
-                                        )
-                                        else -> {
-                                            s.pointerUp()
-                                            s.sync(System.currentTimeMillis().toULong())
-                                            refreshPage(page)
-                                        }
-                                    }
+                    }
+                }
+                if (!handled) {
+                    val hit = v.pageAt(x, y)
+                    if (hit != null && !hand) {
+                        val info = runCatching { s.page(hit.page) }.getOrNull()
+                        if (info != null) {
+                            s.setInkPage(hit.page)
+                            runCatching {
+                                s.pointerDown(
+                                    PointerEvent(hit.page, hit.x, hit.y, stylusPressure(event)),
+                                    info.widthPt,
+                                    info.heightPt,
+                                )
+                            }
+                            touch.mode = TouchMode.Draw
+                            touch.activePage = hit.page
+                            touch.pageW = info.widthPt
+                            touch.pageH = info.heightPt
+                        }
+                    } else {
+                        touch.mode = TouchMode.Pan
+                        touch.lastX = x
+                        touch.lastY = y
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                when (touch.mode) {
+                    TouchMode.Draw -> runCatching { s.cancel() }
+                    TouchMode.Scale -> s.cancelScale()
+                    TouchMode.Rotate -> s.cancelRotate()
+                    else -> {}
+                }
+                touch.mode = TouchMode.Pinch
+                touch.lastDist = 0f
+                touch.lastMidX = x
+                touch.lastMidY = y
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount >= 2 && touch.mode == TouchMode.Pinch) {
+                    val x0 = event.getX(0)
+                    val y0 = event.getY(0)
+                    val x1 = event.getX(1)
+                    val y1 = event.getY(1)
+                    val dist = hypot(x1 - x0, y1 - y0)
+                    val midX = (x0 + x1) / 2f
+                    val midY = (y0 + y1) / 2f
+                    if (touch.lastDist > 0f) {
+                        val factor = (dist / touch.lastDist).coerceIn(0.5f, 2f)
+                        v.zoomByAt(factor, midX, midY)
+                        v.panXBy(midX - touch.lastMidX)
+                        v.scrollByPx(-(midY - touch.lastMidY))
+                    }
+                    touch.lastDist = dist
+                    touch.lastMidX = midX
+                    touch.lastMidY = midY
+                } else if (touch.mode == TouchMode.Draw) {
+                    val mapped = v.screenToPage(touch.activePage, x, y)
+                    if (mapped != null) {
+                        runCatching {
+                            s.pointerMove(
+                                PointerEvent(touch.activePage, mapped.x, mapped.y, stylusPressure(event)),
+                                touch.pageW,
+                                touch.pageH,
+                            )
+                        }
+                    }
+                    // The eraser removes strokes during the drag: refresh the
+                    // vector cache (throttled) so the erase is visible live.
+                    if (tool == "eraser") {
+                        val now = System.currentTimeMillis()
+                        if (now - touch.lastInkRefreshAt > 60) {
+                            touch.lastInkRefreshAt = now
+                            refreshInkAfterEdit(s)
+                        }
+                    }
+                } else if (touch.mode == TouchMode.Pan) {
+                    v.scrollByPx(-(y - touch.lastY))
+                    v.panXBy(x - touch.lastX)
+                    touch.lastX = x
+                    touch.lastY = y
+                    val now = System.currentTimeMillis()
+                    if (now - touch.lastRenderAt > 100) {
+                        touch.lastRenderAt = now
+                        scheduleRender(s, v)
+                    }
+                } else if (touch.mode == TouchMode.Scale) {
+                    val dist = hypot(x - touch.centreX, y - touch.centreY)
+                    runCatching {
+                        s.scaleGesture(max(0.01f, dist / touch.startDist), touch.pageW, touch.pageH)
+                    }
+                } else if (touch.mode == TouchMode.Rotate) {
+                    val angle = atan2(y - touch.centreY, x - touch.centreX) - touch.startAngle
+                    runCatching { s.rotateGesture(angle, touch.pageW, touch.pageH) }
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (touch.mode == TouchMode.Pinch) {
+                    val remaining = if (event.actionIndex == 0) 1 else 0
+                    touch.mode = TouchMode.Pan
+                    touch.lastX = event.getX(remaining)
+                    touch.lastY = event.getY(remaining)
+                    touch.lastDist = 0f
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                when (touch.mode) {
+                    TouchMode.Draw -> {
+                        runCatching { s.pointerUp() }
+                        runCatching { s.sync(System.currentTimeMillis().toULong()) }
+                        refreshInkAfterEdit(s)
+                    }
+                    TouchMode.Scale -> {
+                        s.endScale()
+                        refreshInkAfterEdit(s)
+                    }
+                    TouchMode.Rotate -> {
+                        s.endRotate()
+                        refreshInkAfterEdit(s)
+                    }
+                    else -> {}
+                }
+                touch.mode = TouchMode.None
+                touch.lastDist = 0f
+                val z = v.zoom()
+                if (z != zoom) zoom = z
+                scheduleRender(s, v)
+            }
+        }
+        // Keep the ink page / page indicator in sync with the viewer.
+        val cp = v.currentPage()
+        if (cp != currentPage) {
+            currentPage = cp
+            runCatching { s.setInkPage(cp) }
+            scheduleRender(s, v)
+        }
+        tick += 1
+        return true
+    }
+
+    // --- UI ------------------------------------------------------------------
+
+    Box(modifier = Modifier.fillMaxSize().background(palette.canvas).systemBarsPadding()) {
+        val s = session
+        val v = viewer
+        if (s == null || v == null) {
+            EmptyState(
+                palette = palette,
+                status = status,
+                onOpen = { pickPdf.launch(arrayOf("application/pdf")) },
+                onNewNotebook = { newNotebook("blank") },
+            )
+        } else {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { size ->
+                        viewportWidth = size.width.toFloat().coerceAtLeast(1f)
+                        viewportHeight = size.height.toFloat().coerceAtLeast(1f)
+                        v.setViewportSize(viewportWidth, viewportHeight)
+                        zoom = v.zoom()
+                        scheduleRender(s, v)
+                        tick += 1
+                    }
+                    .pointerInteropFilter { event -> onTouchEvent(event) }
+            ) {
+                // Reading `tick` makes every interaction invalidate this draw.
+                val frameTick = tick
+                val mode = themeMode
+                val pal = palette
+                val filter = pageColorFilter(pal)
+                val zoomNow = v.zoom()
+                val visible = v.visiblePages()
+                val inkP = s.inkPage()
+                val penWidth = penWidthPt(sizeName)
+                val penColorValue = parseHexColor(penColor)
+                for (page in visible) {
+                    val rect = v.pageRect(page) ?: continue
+                    val left = rect.x
+                    val top = rect.y
+                    val pw = rect.width
+                    val ph = rect.height
+                    drawRect(pal.pageBackground, topLeft = Offset(left, top), size = Size(pw, ph))
+                    val bmp = pageBitmaps[page]
+                    if (bmp != null) {
+                        drawImage(
+                            image = bmp.image,
+                            dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                            dstSize = IntSize(
+                                pw.roundToInt().coerceAtLeast(1),
+                                ph.roundToInt().coerceAtLeast(1),
+                            ),
+                            colorFilter = filter,
+                            filterQuality = FilterQuality.Low,
+                        )
+                    }
+                    withTransform({
+                        translate(left, top)
+                        scale(zoomNow, zoomNow, pivot = Offset.Zero)
+                    }) {
+                        val strokes = strokeCache[page]
+                        if (strokes != null) {
+                            for (stroke in strokes) drawInkStroke(stroke, mode)
+                        }
+                        if (page == inkP) {
+                            for (preview in runCatching { s.activePreview() }.getOrDefault(emptyList())) {
+                                drawPreviewStroke(preview, mode)
+                            }
+                            val shape = runCatching { s.activeShape() }.getOrNull()
+                            if (shape != null && shape.points.size >= 4) {
+                                drawPolyline(
+                                    shape.points,
+                                    darkInkColor(penColorValue, mode),
+                                    penWidth,
+                                )
+                            }
+                            val lasso = runCatching { s.lassoPath() }.getOrNull()
+                            if (lasso != null && lasso.size >= 4) {
+                                drawPolyline(lasso, pal.accent, 1.5f / zoomNow, close = true)
+                            }
+                            val bounds = runCatching { s.selectionBounds() }.getOrNull()
+                            if (bounds != null) {
+                                drawRect(
+                                    color = pal.selection,
+                                    topLeft = Offset(bounds.x, bounds.y),
+                                    size = Size(bounds.width, bounds.height),
+                                    style = Stroke(width = 1.5f / zoomNow),
+                                )
+                                val handles = runCatching { s.selectionHandles() }.getOrNull()
+                                if (handles != null && handles.size >= 6) {
+                                    val hs = 5f / zoomNow
+                                    drawRect(
+                                        pal.accent,
+                                        topLeft = Offset(handles[0] - hs, handles[1] - hs),
+                                        size = Size(hs * 2f, hs * 2f),
+                                    )
+                                    drawLine(
+                                        pal.selection,
+                                        Offset(handles[2], handles[3]),
+                                        Offset(handles[4], handles[5]),
+                                        strokeWidth = 1f / zoomNow,
+                                    )
+                                    drawCircle(
+                                        pal.accent,
+                                        radius = hs,
+                                        center = Offset(handles[4], handles[5]),
+                                    )
                                 }
                             }
                         }
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onDoubleTap = {
-                                    val count = pageCount.coerceAtLeast(1u)
-                                    val next = (v.currentPage() + 1u) % count
-                                    v.gotoPage(next)
-                                    s.setInkPage(next)
-                                    currentPage = next
-                                }
-                            )
-                        }
+                    }
+                }
+                if (frameTick == Int.MIN_VALUE) return@Canvas
+            }
+
+            // --- floating toolbar -------------------------------------------
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                // Row 1: document + edit actions (essential buttons stay visible).
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.toolbar)
+                        .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    for (page in v.visiblePages()) {
-                        val rect = v.pageRect(page) ?: continue
-                        val image = pageBitmaps[page]
-                        val dst = IntOffset(rect.x.roundToInt(), rect.y.roundToInt())
-                        val sizePx = IntSize(
-                            rect.width.roundToInt().coerceAtLeast(1),
-                            rect.height.roundToInt().coerceAtLeast(1),
-                        )
-                        if (image != null) {
-                            drawImage(image, dstOffset = dst, dstSize = sizePx)
+                    ToolIcon(AppIcon.Open, false, true, palette) {
+                        pickPdf.launch(arrayOf("application/pdf"))
+                    }
+                    ToolIcon(AppIcon.Hand, hand, true, palette) { hand = !hand }
+                    ToolbarSeparator(palette)
+                    ToolIcon(AppIcon.Undo, false, canUndo, palette) {
+                        runCatching { s.undo() }
+                        refreshInkAfterEdit(s)
+                    }
+                    ToolIcon(AppIcon.Redo, false, canRedo, palette) {
+                        runCatching { s.redo() }
+                        refreshInkAfterEdit(s)
+                    }
+                    ToolIcon(AppIcon.Trash, false, hasSelection, palette) {
+                        runCatching { s.deleteSelection() }
+                        refreshInkAfterEdit(s)
+                    }
+                    ToolbarSeparator(palette)
+                    ToolIcon(AppIcon.AddPage, showAddPage, true, palette) {
+                        showAddPage = !showAddPage
+                        showShapePicker = false
+                    }
+                    PageIndicator(currentPage, pageCount, palette) { showOverview = true }
+                    ToolIcon(AppIcon.Save, false, true, palette) { saveNow() }
+                    ToolIcon(AppIcon.Settings, showSettings, true, palette) {
+                        showSettings = !showSettings
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                // Row 2: tools, stroke sizes and colour swatches (scrollable).
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.toolbar)
+                        .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for ((name, icon) in TOOL_BUTTONS) {
+                        ToolIcon(icon, tool == name, true, palette, buttonSize = 28, iconSize = 18) {
+                            selectTool(name)
+                        }
+                    }
+                    ToolIcon(
+                        shapeIcon(shapeKind),
+                        tool == "shape",
+                        true,
+                        palette,
+                        buttonSize = 28,
+                        iconSize = 18,
+                    ) {
+                        if (tool == "shape") {
+                            showShapePicker = !showShapePicker
                         } else {
-                            drawRect(
-                                color = PdfTheme.border,
-                                topLeft = Offset(rect.x, rect.y),
-                                size = Size(rect.width, rect.height),
-                            )
+                            selectTool("shape")
+                            showShapePicker = true
+                        }
+                    }
+                    ToolbarSeparator(palette)
+                    val sizeEnabled = tool == "pen" || tool == "fineliner" || tool == "highlighter"
+                    for (name in listOf("small", "medium", "large")) {
+                        SizeDotButton(name, sizeName == name, sizeEnabled, palette) { selectSize(name) }
+                    }
+                    ToolbarSeparator(palette)
+                    val paletteColors = if (tool == "highlighter") HIGHLIGHTER_PALETTE else PEN_PALETTE
+                    val activeColor = if (tool == "highlighter") highlighterColor else penColor
+                    val swatchEnabled = tool == "pen" || tool == "fineliner" ||
+                        tool == "highlighter" || tool == "shape"
+                    for (hex in paletteColors) {
+                        ColorSwatchButton(
+                            hex = hex,
+                            selected = activeColor == hex,
+                            enabled = swatchEnabled,
+                            highlighter = tool == "highlighter",
+                            palette = palette,
+                        ) { selectColor(hex) }
+                    }
+                }
+                if (showShapePicker && tool == "shape") {
+                    Spacer(Modifier.height(4.dp))
+                    PopupRow(palette) {
+                        for (kind in SHAPE_KINDS) {
+                            ToolIcon(shapeIcon(kind), shapeKind == kind, true, palette) {
+                                selectShape(kind)
+                            }
                         }
                     }
                 }
-                // The viewer must know the viewport: fit-width zoom and scroll
-                // clamping depend on it. Re-run whenever the canvas resizes.
-                LaunchedEffect(s, v, viewportWidth, viewportHeight) {
-                    v.setViewportSize(viewportWidth, viewportHeight)
-                    zoom = v.zoom()
-                    renderVisible(s, v)
-                }
-                // Keep the page indicator and the canvas page in sync with the
-                // viewer's current page (after scrolls).
-                LaunchedEffect(s, v, currentPage, viewportHeight) {
-                    val page = v.currentPage()
-                    if (page != currentPage) {
-                        currentPage = page
-                        s.setInkPage(page)
-                        renderVisible(s, v)
+                if (showAddPage) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for ((template, label) in TEMPLATES) {
+                            TextButtonPill(label, false, palette) { insertPage(template) }
+                        }
                     }
                 }
+            }
+
+            // --- zoom controls (bottom left) --------------------------------
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.toolbar)
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ToolIcon(AppIcon.FitWidth, false, true, palette) {
+                    v.fitWidth()
+                    zoom = v.zoom()
+                    scheduleRender(s, v)
+                    tick += 1
+                }
+                ToolIcon(AppIcon.ZoomOut, false, true, palette) {
+                    v.zoomOut()
+                    zoom = v.zoom()
+                    scheduleRender(s, v)
+                    tick += 1
+                }
+                Text(
+                    "${(zoom * 100).roundToInt()}%",
+                    color = palette.textWeak,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+                ToolIcon(AppIcon.ZoomIn, false, true, palette) {
+                    v.zoomIn()
+                    zoom = v.zoom()
+                    scheduleRender(s, v)
+                    tick += 1
+                }
+            }
+
+            // --- status message (bottom right) ------------------------------
+            if (status.isNotEmpty()) {
+                Text(
+                    status,
+                    color = palette.textWeak,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.toolbar)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+
+            if (showOverview) {
+                PageOverview(
+                    session = s,
+                    pageCount = pageCount,
+                    currentPage = currentPage,
+                    pageSizes = pageSizes,
+                    inkRevision = inkRevision,
+                    themeMode = themeMode,
+                    palette = palette,
+                    onClose = { showOverview = false },
+                    onSelect = { page ->
+                        showOverview = false
+                        gotoPage(page)
+                    },
+                    onInsert = { template -> insertPage(template) },
+                    onDelete = { page -> deletePage(page) },
+                    onMove = { from, to -> movePage(from, to) },
+                )
+            }
+
+            if (showSettings) {
+                SettingsOverlay(
+                    mode = themeMode,
+                    onMode = { themeMode = it },
+                    eraserMode = eraserMode,
+                    onEraserMode = {
+                        eraserMode = it
+                        runCatching { s.setEraserMode(it) }
+                    },
+                    palette = palette,
+                    onNewNotebook = { template ->
+                        showSettings = false
+                        newNotebook(template)
+                    },
+                    onClose = { showSettings = false },
+                )
             }
         }
     }
 }
 
-/** A small pill button in the dark toolbar (accent-filled while active). */
+/** A toolbar icon button (accent-filled while active, faded while disabled). */
 @Composable
-private fun ToolButton(label: String, active: Boolean, onClick: () -> Unit) {
+private fun ToolIcon(
+    icon: AppIcon,
+    active: Boolean,
+    enabled: Boolean,
+    palette: Palette,
+    buttonSize: Int = 34,
+    iconSize: Int = 21,
+    onClick: () -> Unit,
+) {
+    val background = if (active && enabled) palette.accent else Color.Transparent
+    val tint = when {
+        !enabled -> palette.iconDisabled
+        active -> palette.iconActive
+        else -> palette.text
+    }
+    Box(
+        modifier = Modifier
+            .size(buttonSize.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(background)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        AppIconView(icon, tint, size = iconSize)
+    }
+}
+
+@Composable
+private fun ToolbarSeparator(palette: Palette) {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 3.dp)
+            .width(1.dp)
+            .height(20.dp)
+            .background(palette.border)
+    )
+}
+
+@Composable
+private fun SizeDotButton(
+    sizeName: String,
+    selected: Boolean,
+    enabled: Boolean,
+    palette: Palette,
+    onClick: () -> Unit,
+) {
+    val radius = when (sizeName) {
+        "small" -> 2.5f
+        "large" -> 6.5f
+        else -> 4.5f
+    }
+    val color = when {
+        !enabled -> palette.iconDisabled
+        selected -> palette.accent
+        else -> palette.text
+    }
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected && enabled) palette.accentSoft else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(16.dp)) {
+            drawCircle(color = color, radius = radius.dp.toPx())
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatchButton(
+    hex: String,
+    selected: Boolean,
+    enabled: Boolean,
+    highlighter: Boolean,
+    palette: Palette,
+    onClick: () -> Unit,
+) {
+    val base = parseHexColor(hex)
+    val fill = if (highlighter) base.copy(alpha = 0.7f) else base
+    val alpha = if (enabled) 1f else 0.35f
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(18.dp)) {
+            drawCircle(color = fill.copy(alpha = fill.alpha * alpha))
+            drawCircle(
+                color = palette.textWeak.copy(alpha = 0.6f * alpha),
+                radius = 8.5.dp.toPx(),
+                style = Stroke(width = 1.dp.toPx()),
+            )
+            if (selected) {
+                drawCircle(
+                    color = palette.accent.copy(alpha = alpha),
+                    radius = 8.5.dp.toPx(),
+                    style = Stroke(width = 2.dp.toPx()),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PageIndicator(current: UInt, count: UInt, palette: Palette, onClick: () -> Unit) {
+    Text(
+        "${current + 1u} / $count",
+        color = palette.textWeak,
+        fontSize = 12.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+    )
+}
+
+@Composable
+private fun PopupRow(palette: Palette, content: @Composable () -> Unit) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.toolbar)
+            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun TextButtonPill(label: String, active: Boolean, palette: Palette, onClick: () -> Unit) {
     val shape = RoundedCornerShape(8.dp)
     Box(
         modifier = Modifier
             .clip(shape)
-            .background(if (active) PdfTheme.accent else PdfTheme.toolbar)
-            .border(1.dp, if (active) PdfTheme.accent else PdfTheme.border, shape)
+            .background(if (active) palette.accent else palette.toolbar)
+            .border(1.dp, if (active) palette.accent else palette.border, shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         BasicText(
             text = label,
             style = androidx.compose.ui.text.TextStyle(
-                color = if (active) Color(0xFF1A1B26) else PdfTheme.text,
+                color = palette.text,
                 fontSize = 12.sp,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                fontWeight = FontWeight.Medium,
             ),
         )
     }
 }
 
-/** The start screen shown when no document is open. */
 @Composable
-private fun EmptyState(status: String, onOpen: () -> Unit) {
+private fun EmptyState(
+    palette: Palette,
+    status: String,
+    onOpen: () -> Unit,
+    onNewNotebook: () -> Unit,
+) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("pdfnotes", color = PdfTheme.text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        Text("pdfnotes", color = palette.text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
-        Text(
-            "Open a PDF to start drawing.",
-            color = PdfTheme.textWeak,
-            fontSize = 13.sp,
-        )
+        Text("Open a PDF or create a notebook.", color = palette.textWeak, fontSize = 13.sp)
         Spacer(Modifier.height(16.dp))
-        ToolButton("Open PDF…", active = true, onClick = onOpen)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButtonPill("Open PDF…", true, palette) { onOpen() }
+            TextButtonPill("New notebook", false, palette) { onNewNotebook() }
+        }
         Spacer(Modifier.height(12.dp))
-        Text(status, color = PdfTheme.textWeak, fontSize = 11.sp)
+        Text(status, color = palette.textWeak, fontSize = 11.sp)
     }
 }
 
-private class TouchState {
-    var lastY: Float? = null
-    var drawing: Boolean = false
-    var pinchDistance: Float? = null
+/** Full-screen page overview: thumbnails grid with row actions + add page. */
+@Composable
+private fun PageOverview(
+    session: Session,
+    pageCount: UInt,
+    currentPage: UInt,
+    pageSizes: List<Pair<Float, Float>>,
+    inkRevision: Long,
+    themeMode: ThemeMode,
+    palette: Palette,
+    onClose: () -> Unit,
+    onSelect: (UInt) -> Unit,
+    onInsert: (String) -> Unit,
+    onDelete: (UInt) -> Unit,
+    onMove: (UInt, UInt) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val thumbs = remember(pageSizes, pageCount) { mutableStateMapOf<UInt, ImageBitmap>() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.82f))
+            .clickable(onClick = onClose),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Pages  ${currentPage + 1u} / $pageCount",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.weight(1f))
+                TextButtonPill("+ Blank", false, palette) { onInsert("blank") }
+                Spacer(Modifier.width(4.dp))
+                TextButtonPill("+ Grid", false, palette) { onInsert("grid") }
+                Spacer(Modifier.width(4.dp))
+                ToolIcon(AppIcon.Close, false, true, palette) { onClose() }
+            }
+            Spacer(Modifier.height(8.dp))
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(pageCount.toInt()) { index ->
+                    val page = index.toUInt()
+                    val pageSize = pageSizes.getOrNull(index) ?: (595f to 842f)
+                    val aspect = (pageSize.second / pageSize.first).coerceIn(0.4f, 2.5f)
+                    val selected = page == currentPage
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.toolbar)
+                            .padding(4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f / aspect)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(palette.pageBackground)
+                                .clickable { onSelect(page) },
+                        ) {
+                            val thumb = thumbs[page]
+                            if (thumb != null) {
+                                Image(
+                                    bitmap = thumb,
+                                    contentDescription = "Page ${index + 1}",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Fit,
+                                    colorFilter = pageColorFilter(palette),
+                                )
+                            }
+                            // Committed ink strokes drawn over the content raster.
+                            val strokes = remember(page, inkRevision, pageSizes) {
+                                buildStrokes(
+                                    runCatching { session.strokesOnPage(page) }
+                                        .getOrDefault(emptyList())
+                                )
+                            }
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val scaleX = this.size.width / pageSize.first
+                                val scaleY = this.size.height / pageSize.second
+                                withTransform({ scale(scaleX, scaleY, pivot = Offset.Zero) }) {
+                                    for (stroke in strokes) drawInkStroke(stroke, themeMode)
+                                }
+                            }
+                            if (selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .border(2.dp, palette.accent, RoundedCornerShape(4.dp)),
+                                )
+                            }
+                            LaunchedEffect(page, pageSizes, pageCount) {
+                                if (!thumbs.containsKey(page)) {
+                                    val bmp = withContext(Dispatchers.Default) {
+                                        runCatching {
+                                            rgbaToImageBitmap(session.renderPage(page, 40f))
+                                        }.getOrNull()
+                                    }
+                                    if (bmp != null) thumbs[page] = bmp
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${index + 1}",
+                                color = if (selected) palette.accent else palette.textWeak,
+                                fontSize = 10.sp,
+                                modifier = Modifier.padding(start = 2.dp),
+                            )
+                            Spacer(Modifier.weight(1f))
+                            SmallIconButton(AppIcon.MoveUp, page > 0u, palette) {
+                                onMove(page, page - 1u)
+                            }
+                            SmallIconButton(AppIcon.MoveDown, page + 1u < pageCount, palette) {
+                                onMove(page, page + 1u)
+                            }
+                            SmallIconButton(AppIcon.DeletePage, pageCount > 1u, palette) {
+                                onDelete(page)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-/**
- * Translates a raw `MotionEvent` into the session (drawing on a page) or into
- * viewer scrolling (touch outside any page / hand mode).
- *
- * `emit(page, x, y, pressure, phase)` with phase 0 = down, 1 = move, 2 = up;
- * `x`/`y` are page coordinates (PDF points), pressure is the `MotionEvent`
- * pressure when present. Returns `true` (the event is consumed).
- */
-private fun handleTouch(
-    event: MotionEvent,
-    s: Session,
-    v: Viewer,
-    touch: TouchState,
-    hand: Boolean,
-    emit: (page: UInt, x: Float, y: Float, pressure: Float?, phase: Int) -> Unit,
-): Boolean {
-    // Two-finger pinch zoom, anchored at the midpoint of the pointers.
-    if (event.pointerCount >= 2) {
-        val d = hypot(
-            event.getX(1) - event.getX(0),
-            event.getY(1) - event.getY(0),
-        )
-        val midX = (event.getX(0) + event.getX(1)) / 2f
-        val midY = (event.getY(0) + event.getY(1)) / 2f
-        val previous = touch.pinchDistance
-        if (previous != null && previous > 0f && d > 0f) {
-            v.zoomByAt(d / previous, midX, midY)
-        }
-        touch.pinchDistance = d
-        touch.drawing = false
-        touch.lastY = null
-        return true
+@Composable
+private fun SmallIconButton(
+    icon: AppIcon,
+    enabled: Boolean,
+    palette: Palette,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        AppIconView(icon, if (enabled) palette.text else palette.iconDisabled, size = 16)
     }
-    touch.pinchDistance = null
+}
 
-    val x = event.x
-    val y = event.y
-    val pressure = event.pressure.takeIf { event.pointerCount == 1 && it in 0.01f..1.0f }
-    val hit = v.pageAt(x, y)
-    when (event.actionMasked) {
-        MotionEvent.ACTION_DOWN -> {
-            if (hit != null && !hand) {
-                touch.drawing = true
-                emit(hit.page, hit.x, hit.y, pressure, 0)
-            } else {
-                // Hand mode or outside a page: drag scrolls the document.
-                touch.drawing = false
-                touch.lastY = y
+/** Theme + eraser mode settings dialog. */
+@Composable
+private fun SettingsOverlay(
+    mode: ThemeMode,
+    onMode: (ThemeMode) -> Unit,
+    eraserMode: String,
+    onEraserMode: (String) -> Unit,
+    palette: Palette,
+    onNewNotebook: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable(onClick = onClose),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(24.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.toolbar)
+                .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                .padding(16.dp),
+        ) {
+            Text("Settings", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(12.dp))
+            Text("Theme", color = palette.textWeak, fontSize = 12.sp)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (candidate in listOf(ThemeMode.Dark, ThemeMode.Light, ThemeMode.Offwhite)) {
+                    val label = when (candidate) {
+                        ThemeMode.Dark -> "Dark"
+                        ThemeMode.Light -> "Light"
+                        ThemeMode.Offwhite -> "Offwhite"
+                    }
+                    TextButtonPill(label, mode == candidate, palette) { onMode(candidate) }
+                }
             }
-        }
-        MotionEvent.ACTION_MOVE -> {
-            if (touch.drawing && hit != null) {
-                emit(hit.page, hit.x, hit.y, pressure, 1)
-            } else if (touch.lastY != null) {
-                // Scroll by the finger delta: dragging up moves the document
-                // forward (content follows the finger).
-                val delta = y - touch.lastY!!
-                v.scrollByPx(-delta)
-                touch.lastY = y
+            Spacer(Modifier.height(12.dp))
+            Text("Eraser mode", color = palette.textWeak, fontSize = 12.sp)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButtonPill("Whole stroke", eraserMode == "whole", palette) {
+                    onEraserMode("whole")
+                }
+                TextButtonPill("Split", eraserMode == "split", palette) {
+                    onEraserMode("split")
+                }
             }
-        }
-        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-            if (touch.drawing && hit != null) {
-                emit(hit.page, hit.x, hit.y, pressure, 2)
+            Spacer(Modifier.height(12.dp))
+            Text("New notebook", color = palette.textWeak, fontSize = 12.sp)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButtonPill("Blank", false, palette) { onNewNotebook("blank") }
+                TextButtonPill("Grid", false, palette) { onNewNotebook("grid") }
             }
-            touch.drawing = false
-            touch.lastY = null
+            Spacer(Modifier.height(16.dp))
+            TextButtonPill("Close", true, palette) { onClose() }
         }
     }
-    return true
 }

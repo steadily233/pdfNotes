@@ -558,8 +558,13 @@ one undo step per erase gesture).
   `selection_bounds()`, `scale_selection(factor, w, h)`, `rotate_selection(angle, w, h)`,
   `begin_scale()/scale_gesture(factor, w, h)/end_scale()/cancel_scale()`,
   `begin_rotate()/rotate_gesture(angle, w, h)/end_rotate()/cancel_rotate()`,
+  `can_undo()/can_redo()`,
   `active_preview() -> [PreviewStroke{points, width_pt, color, alpha, sharp}]` (live stroke or the
-  snapped highlights a highlighter over text will commit), `selection_handles() -> [scale_x, scale_y,
+  snapped highlights a highlighter over text will commit), `ink_revision() -> u64` (monotonic:
+  changes on commit/erase/undo/redo/page ops), `strokes_on_page(page) -> [PreviewStroke]` (the
+  committed strokes for vector drawing by the shell — no page re-rasterization needed after a
+  stroke), `active_shape() -> ShapePreview{kind, points}?` (live shape drag), `lasso_path() ->
+  [f32]?` (live lasso polygon), `selection_handles() -> [scale_x, scale_y,
   centre_x, centre_y, rotate_x, rotate_y]?` (rotate handle 26 pt above the top edge),
   `insert_image(bytes, w, h)` (PNG/JPEG centred at 60 % of the page width, switches to the lasso),
   `stroke_count()`, `insert_page(after, template)`, `delete_page(page)`, `move_page(from, to)`,
@@ -568,7 +573,8 @@ one undo step per erase gesture).
   pressure?}` is in page points (top-left origin); `PageInfo{index, width_pt, height_pt}`;
   `PageRect{x, y, width, height}`; errors are a flat `NotesError` enum
   (`InvalidPdf|PageOutOfRange|InvalidSpec|Render|Encode|Io`).
-- `Viewer(page_sizes: [w0, h0, w1, h1, ...])`: `set_viewport_size(w, h)`, `zoom()`, `scroll_pt()`,
+- `Viewer(page_sizes: [w0, h0, w1, h1, ...])`: `set_viewport_size(w, h)`, `zoom()`, `set_zoom(z)`,
+  `zoom_in()`, `zoom_out()`, `fit_width()`, `scroll_pt()`,
   `scroll_by_px(dy)`, `pan_x()`, `pan_x_by(dx)`, `zoom_by_at(factor, x, y)`, `goto_page(page)`,
   `current_page()`, `visible_pages()`, `page_rect(page)`, `page_at(x, y) -> PageHit?{page, x, y}`,
   `page_to_screen(page, x, y) -> PageRect?` (x/y of the rect hold the point),
@@ -578,16 +584,39 @@ one undo step per erase gesture).
   (`uniffi` feature `cli` in the crate; `unsafe_code` is only relaxed for the generated scaffolding —
   `#![allow(unsafe_code)]` at the top of `lib.rs`).
 
-Android shell (`apps/pdfnotes-android/`): Kotlin/Compose project (`MainActivity`, `NotesScreen` —
-toolbar with Open/Hand/Pen/Marker/Eraser/Lasso/Undo/Redo/Save, page indicator `n / m`, SAF picker
-with persistable write permission, canvas painting a `Bitmap` per visible page from
-`Session.renderPageWithAnnotations` via `Viewer.pageRect`, `MotionEvent` touches as `PointerEvent`s
-with pressure when present; **Hand** mode (or touching outside a page) drags scroll through
-`Viewer.scrollByPx`; Save writes the bytes back to the picked SAF URI (or exports to the app's files
-dir)). Uses the UniFFI bindings (`uniffi.notes_ffi`, JNA). The Rust library is built
-per ABI into `app/src/main/jniLibs/<abi>/libnotes_ffi.so` by `scripts/android-apk.sh` (needs
-`cargo-ndk` + Android SDK/NDK + Gradle) and by `.github/workflows/android.yml`, which attaches the
-APK to the `v0.1.0` release on `main` (`pdfnotes-android.apk`).
+Android shell (`apps/pdfnotes-android/`): Kotlin/Compose project mirroring the desktop look and
+behaviour — `Theme.kt` (the same Dark/Offwhite/Light palettes + page filter: dark inverts paper,
+offwhite tints it), `Icons.kt` (vector icons drawn with Canvas, same glyphs as the desktop),
+`Ink.kt` (vector ink: cached `Path` strokes in page points, `rgbaToImageBitmap`), `NotesScreen.kt`
+(two-row floating toolbar with Open/Hand/Undo/Redo/Trash/AddPage/page indicator/Save/Settings and
+tools Pen/Fineliner/Marker/Eraser/Lasso/Shape + S/M/L sizes + the pen/highlighter colour swatches;
+shape picker row; add-page template row; page overview grid with thumbnails and per-row move/delete
+actions; settings dialog for theme, eraser mode, new notebook; zoom pill fit/±/%), `MainActivity`
+(edge-to-edge, dark/light system bar icons follow the theme).
+- Rendering: page rasters come from `Session.renderPage(page, dpi)` (content only) at a dpi bucket
+  derived from the zoom (`zoom*72`, 8-dpi steps) and are cached per page; committed ink is drawn as
+  vector paths from `Session.strokesOnPage` (cached per `ink_revision`), the live stroke / snapped
+  highlight from `activePreview`, shapes from `activeShape`, the lasso polygon from `lassoPath` and
+  the selection handles from `selectionBounds`/`selectionHandles` — drawing or erasing never
+  re-rasterizes the page. A newly visible page first renders at 72 dpi (fast first pass) then at
+  the screen bucket; neighbours ±2 are prefetched with a 2-permit semaphore, stale renders of pages
+  that scrolled away are cancelled, and at most 7 bitmaps are kept.
+- Touch: one finger draws/erases/selects with the active tool (stylus/eraser `MotionEvent` pressure
+  forwarded, fingers = no pressure); **Hand** mode (or touching outside a page) pans/scrolls; two
+  fingers pinch-zoom anchored at the midpoint and pan; lasso selection has scale (bottom-right) and
+  rotate (top) handles. Every interaction bumps a `tick` state read in the Canvas draw block, so
+  the canvas redraws (earlier the Viewer changes never invalidated the Compose draw).
+- Persistence: SAF picker with persistable write permission; the picked URI is remembered
+  (`SharedPreferences` `last_uri`) and reopened on launch, the theme is persisted (`theme`); manual
+  Save writes back to the URI (or `CreateDocument` save-as for documents without a writable URI);
+  autosave every 15 s after an edit (`sync`/`autosaveDue`/`save`) and a best-effort save on
+  `ON_STOP`. `flushSave`/`saveBytes` are synchronous only in the lifecycle path.
+- Build: UniFFI bindings (`uniffi.notes_ffi`, JNA) generated from `crates/notes-ffi`; the Rust
+  library is built per ABI into `app/src/main/jniLibs/<abi>/libnotes_ffi.so` by
+  `scripts/android-apk.sh` (needs `cargo-ndk` + Android SDK/NDK + Gradle) and by
+  `.github/workflows/android.yml`, which attaches the APK to the `v0.1.0` release on `main`
+  (`pdfnotes-android.apk`). Generated bindings, `jniLibs/*.so`, `.gradle`, `app/build` and
+  `local.properties` are git-ignored.
 
 iOS shell (`apps/pdfnotes-ios/`): SwiftUI app (`NotesApp.swift`, `NotesScreen.swift`) with a
 `project.yml` XcodeGen spec. `NotesScreen` mirrors the Android shell: toolbar

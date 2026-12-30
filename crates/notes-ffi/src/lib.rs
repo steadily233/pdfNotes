@@ -102,6 +102,15 @@ pub struct PreviewStroke {
     pub sharp: bool,
 }
 
+/// Live shape being dragged (shape tool).
+#[derive(Debug, Clone)]
+pub struct ShapePreview {
+    /// Shape kind ("rectangle", "ellipse", "line", "arrow").
+    pub kind: String,
+    /// Flattened `[x0, y0, ...]` page points.
+    pub points: Vec<f32>,
+}
+
 /// A rectangle in page points.
 #[derive(Debug, Clone, Copy)]
 pub struct PageRect {
@@ -239,6 +248,22 @@ fn parse_hex(hex: &str) -> Result<pdfnotes_ink::Rgba8, NotesError> {
     let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| NotesError::InvalidSpec)?;
     let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| NotesError::InvalidSpec)?;
     Ok(pdfnotes_ink::Rgba8::new(r, g, b, 255))
+}
+
+/// Maps a stroke to the flat FFI preview form.
+fn preview_stroke(stroke: &pdfnotes_ink::Stroke) -> PreviewStroke {
+    let mut points = Vec::with_capacity(stroke.points.len() * 2);
+    for point in &stroke.points {
+        points.push(point.x);
+        points.push(point.y);
+    }
+    PreviewStroke {
+        points,
+        width_pt: stroke.style.width_pt,
+        color: hex_of(stroke.style.color),
+        alpha: stroke.style.color.a,
+        sharp: stroke.sharp,
+    }
 }
 
 fn hex_of(color: pdfnotes_ink::Rgba8) -> String {
@@ -497,6 +522,16 @@ impl Session {
         self.lock().ink_mut().cancel();
     }
 
+    /// Whether there is something to undo.
+    pub fn can_undo(&self) -> bool {
+        self.lock().ink().can_undo()
+    }
+
+    /// Whether there is something to redo.
+    pub fn can_redo(&self) -> bool {
+        self.lock().ink().can_redo()
+    }
+
     /// Undoes the last change.
     pub fn undo(&self) -> bool {
         self.lock().ink_mut().undo()
@@ -611,22 +646,58 @@ impl Session {
         self.lock()
             .ink()
             .active_preview()
-            .into_iter()
-            .map(|stroke| {
-                let mut points = Vec::with_capacity(stroke.points.len() * 2);
-                for point in &stroke.points {
-                    points.push(point.x);
-                    points.push(point.y);
-                }
-                PreviewStroke {
-                    points,
-                    width_pt: stroke.style.width_pt,
-                    color: hex_of(stroke.style.color),
-                    alpha: stroke.style.color.a,
-                    sharp: stroke.sharp,
-                }
-            })
+            .iter()
+            .map(preview_stroke)
             .collect()
+    }
+
+    /// Monotonic ink revision: changes whenever the committed strokes or
+    /// images changed.
+    pub fn ink_revision(&self) -> u64 {
+        self.lock().ink().revision()
+    }
+
+    /// The committed strokes of one page for vector drawing by the shell.
+    pub fn strokes_on_page(&self, page: u32) -> Vec<PreviewStroke> {
+        let session = self.lock();
+        session
+            .ink()
+            .strokes_on_page(page as usize)
+            .map(preview_stroke)
+            .collect()
+    }
+
+    /// The shape currently being dragged, or none.
+    pub fn active_shape(&self) -> Option<ShapePreview> {
+        let session = self.lock();
+        let (kind, points) = session.ink().active_shape()?;
+        let kind = match kind {
+            ShapeKind::Rectangle => "rectangle",
+            ShapeKind::Ellipse => "ellipse",
+            ShapeKind::Line => "line",
+            ShapeKind::Arrow => "arrow",
+        };
+        let mut flat = Vec::with_capacity(points.len() * 2);
+        for point in &points {
+            flat.push(point.x);
+            flat.push(point.y);
+        }
+        Some(ShapePreview {
+            kind: kind.to_string(),
+            points: flat,
+        })
+    }
+
+    /// The lasso polygon being drawn, flattened `[x0, y0, ...]`.
+    pub fn lasso_path(&self) -> Option<Vec<f32>> {
+        let session = self.lock();
+        let path = session.ink().lasso_path()?;
+        let mut flat = Vec::with_capacity(path.len() * 2);
+        for point in path {
+            flat.push(point.x);
+            flat.push(point.y);
+        }
+        Some(flat)
     }
 
     /// The lasso selection handles as
@@ -811,6 +882,26 @@ impl Viewer {
     /// Current zoom (logical pixels per PDF point).
     pub fn zoom(&self) -> f32 {
         self.lock().zoom()
+    }
+
+    /// Sets a manual zoom factor (anchored at the viewport centre).
+    pub fn set_zoom(&self, zoom: f32) {
+        self.lock().set_zoom(zoom);
+    }
+
+    /// Zooms in one step.
+    pub fn zoom_in(&self) {
+        self.lock().zoom_in();
+    }
+
+    /// Zooms out one step.
+    pub fn zoom_out(&self) {
+        self.lock().zoom_out();
+    }
+
+    /// Returns to fit-width mode.
+    pub fn fit_width(&self) {
+        self.lock().fit_width();
     }
 
     /// Vertical scroll offset in PDF points from the top of the document.

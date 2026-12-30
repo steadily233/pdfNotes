@@ -6,10 +6,13 @@ the PDF.
 
 ## What is here
 
-- `app/src/main/java/com/pdfnotes/app/` — `MainActivity`, `NotesScreen` (dark
-  chrome toolbar like the desktop app, SAF picker, page canvas painting a
-  `Bitmap` rendered by the Rust core, touch input forwarded as pointer events,
-  start screen when no document is open) and `Theme` (Tokyo Night palette).
+- `app/src/main/java/com/pdfnotes/app/` — `MainActivity`, `NotesScreen`
+  (two-row floating toolbar with vector icons, pen/fineliner/marker/eraser/
+  lasso/shape tools, S/M/L sizes, colour swatches, undo/redo/delete, add page
+  with templates, page indicator → page overview grid, zoom controls, settings
+  dialog; SAF picker; start screen), `Theme.kt` (Dark/Offwhite/Light palettes
+  like the desktop), `Icons.kt` (vector icons drawn with Compose Canvas) and
+  `Ink.kt` (vector ink stroke cache + RGBA page conversion).
 - `app/src/main/jniLibs/` — the compiled `libnotes_ffi.so` per ABI (built by
   `scripts/android-apk.sh`, not checked in).
 
@@ -33,10 +36,21 @@ push to `main` and attaches the APK to the `v0.1.0` release
   of the app (already in `app/build.gradle.kts`: `net.java.dev.jna:jna:5.14.0@aar`).
 - The Rust library is currently loaded by JNA from the APK's `jniLibs`
   (`libnotes_ffi.so` per ABI: `arm64-v8a`, `armeabi-v7a`, `x86_64`).
-- Ink is rendered on top by re-rendering the page with annotations
-  (`renderPageWithAnnotations`) after each committed gesture — simple and
-  exact, at the cost of a full page raster per stroke.
-- Touch: one finger draws with the active tool (stylus pressure is forwarded);
-  dragging with **Hand** active or outside a page scrolls; two fingers pinch
-  zoom (anchored at the midpoint); a double tap jumps to the next page. The
-  page rasters of the visible pages and the neighbours are kept cached.
+- Performance: page rasters come from `renderPage` (content only) at a
+  resolution bucket derived from the zoom (`zoom*72` dpi, 8-dpi steps) and
+  are cached per page; the committed ink is drawn as vector paths from
+  `strokesOnPage` (cached per `inkRevision`), the live stroke / shape / lasso
+  / selection handles via `activePreview`, `activeShape`, `lassoPath`,
+  `selectionBounds`+`selectionHandles`. Drawing, erasing, undo and zooming
+  never re-rasterize the page. A newly visible page renders a fast 72-dpi
+  first pass then the screen resolution; neighbours ±2 are prefetched (2
+  parallel renders), stale renders of pages that scrolled away are cancelled.
+- Touch: one finger draws with the active tool (stylus/eraser pressure is
+  forwarded; finger touch has no pressure); dragging with **Hand** active or
+  outside a page scrolls; two fingers pinch-zoom/pan (anchored at the
+  midpoint); the lasso selection has scale (bottom-right) and rotate (top)
+  handles.
+- Persistence: the picked SAF URI and the theme are remembered
+  (`SharedPreferences`) and restored on launch; Save writes back to the URI
+  (or asks for a destination), autosave runs 15 s after an edit and a
+  best-effort save runs when the app goes to the background.

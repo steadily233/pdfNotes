@@ -542,3 +542,74 @@ fn insert_image_places_a_png_and_it_relays_out_through_save() {
         bounds.width
     );
 }
+
+#[test]
+fn committed_strokes_and_revisions_support_vector_rendering() {
+    let session = Session::new(two_page_pdf()).unwrap();
+    assert!(session.strokes_on_page(0).is_empty());
+    assert!(!session.can_undo());
+    let revision = session.ink_revision();
+
+    press(&session, 0, 30.0, 40.0);
+    drag(&session, 0, 80.0, 90.0);
+    drag(&session, 0, 120.0, 60.0);
+    session.pointer_up();
+
+    assert_ne!(session.ink_revision(), revision);
+    assert!(session.can_undo());
+    assert!(!session.can_redo());
+    let strokes = session.strokes_on_page(0);
+    assert_eq!(strokes.len(), 1);
+    assert!(strokes[0].points.len() >= 4);
+    assert!(strokes[0].width_pt > 0.0);
+    assert!(session.strokes_on_page(1).is_empty());
+    assert_eq!(session.active_preview().len(), 0);
+
+    assert!(session.undo());
+    assert!(session.strokes_on_page(0).is_empty());
+    assert!(session.can_redo());
+    assert!(session.redo());
+    assert_eq!(session.strokes_on_page(0).len(), 1);
+}
+
+#[test]
+fn live_shape_and_lasso_previews_are_exposed() {
+    let session = Session::new(two_page_pdf()).unwrap();
+    assert!(session.active_shape().is_none());
+    assert!(session.lasso_path().is_none());
+
+    session.set_tool("shape".to_string()).unwrap();
+    press(&session, 0, 20.0, 30.0);
+    drag(&session, 0, 120.0, 90.0);
+    let shape = session
+        .active_shape()
+        .expect("shape preview while dragging");
+    assert_eq!(shape.kind, "rectangle");
+    assert!(shape.points.len() >= 8);
+    session.pointer_up();
+    assert!(session.active_shape().is_none());
+
+    session.set_tool("lasso".to_string()).unwrap();
+    press(&session, 0, 10.0, 10.0);
+    drag(&session, 0, 60.0, 15.0);
+    drag(&session, 0, 60.0, 70.0);
+    let path = session.lasso_path().expect("lasso path while dragging");
+    assert!(path.len() >= 4);
+    session.pointer_up();
+    assert!(session.lasso_path().is_none());
+}
+
+#[test]
+fn viewer_zoom_controls_work() {
+    let viewer = Viewer::new(vec![300.0, 400.0, 300.0, 400.0]);
+    viewer.set_viewport_size(300.0, 400.0);
+    let initial = viewer.zoom();
+    viewer.zoom_in();
+    assert!(viewer.zoom() > initial);
+    viewer.zoom_out();
+    assert!((viewer.zoom() - initial).abs() < 1e-3);
+    viewer.set_zoom(2.0);
+    assert!((viewer.zoom() - 2.0).abs() < 1e-3);
+    viewer.fit_width();
+    assert!((viewer.zoom() - initial).abs() < 1e-3);
+}

@@ -6,3 +6,10 @@
 
 # Built artifacts are published as GitHub release assets, not committed
 dist/
+
+# Android build outputs / generated files (built by scripts/android-apk.sh and CI)
+apps/pdfnotes-android/.gradle/
+apps/pdfnotes-android/app/build/
+apps/pdfnotes-android/local.properties
+apps/pdfnotes-android/app/src/main/java/uniffi/
+apps/pdfnotes-android/app/src/main/jniLibs/**/*.so
