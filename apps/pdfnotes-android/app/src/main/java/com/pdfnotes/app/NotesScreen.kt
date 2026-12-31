@@ -132,11 +132,39 @@ private class TouchState {
     var startAngle = 0f
     var lastRenderAt = 0L
     var lastInkRefreshAt = 0L
+    /** Whether the current Draw/Scale/Rotate gesture belongs to a stylus. */
+    var stylusGesture = false
+    /** Tool before a stylus eraser-button stroke switched to the eraser. */
+    var restoreTool: String? = null
+    /** After a stylus gesture ended while a palm/finger is still down, ignore
+     *  the remaining finger pointers until every pointer is lifted. */
+    var ignoreUntilUp = false
 
     fun reset() {
         mode = TouchMode.None
         lastDist = 0f
+        stylusGesture = false
+        ignoreUntilUp = false
     }
+}
+
+/** Whether an Android tool type is an active stylus (or its eraser end). */
+private fun isStylusTool(type: Int): Boolean =
+    type == MotionEvent.TOOL_TYPE_STYLUS || type == MotionEvent.TOOL_TYPE_ERASER
+
+/** Index of the stylus pointer in `event`, if any pointer is a stylus. */
+private fun stylusPointerIndex(event: MotionEvent): Int? {
+    for (index in 0 until event.pointerCount) {
+        if (isStylusTool(event.getToolType(index))) return index
+    }
+    return null
+}
+
+/** Whether a stylus pointer wants to erase (eraser end or side button held). */
+private fun stylusWantsEraser(event: MotionEvent, index: Int): Boolean {
+    if (event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER) return true
+    val buttons = event.buttonState
+    return (buttons and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0
 }
 
 /** Resolution of the page-overview thumbnails (also used as instant placeholder). */
@@ -156,15 +184,6 @@ private fun penWidthPt(sizeName: String): Float {
         else -> 1.0f
     }
     return 2.2f * scale
-}
-
-/** Pressure only for real styluses / erasers; fingers report a constant 1.0. */
-private fun stylusPressure(event: MotionEvent): Float? {
-    val toolType = event.getToolType(0)
-    if (toolType != MotionEvent.TOOL_TYPE_STYLUS && toolType != MotionEvent.TOOL_TYPE_ERASER) {
-        return null
-    }
-    return event.pressure.takeIf { it in 0.01f..1f }
 }
 
 private fun writeToUri(activity: ComponentActivity, uri: Uri, bytes: ByteArray): Boolean = runCatching {
@@ -212,6 +231,9 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
     var penColor by remember { mutableStateOf(PEN_PALETTE[0]) }
     var highlighterColor by remember { mutableStateOf(HIGHLIGHTER_PALETTE[0]) }
     var eraserMode by remember { mutableStateOf("whole") }
+    // Strokes are written with a stylus. Finger drawing is an opt-in fallback
+    // for devices without an active pen (off by default).
+    var fingerDraw by remember { mutableStateOf(prefs.getBoolean("finger_draw", false)) }
     var shapeKind by remember { mutableStateOf("rectangle") }
     var canUndo by remember { mutableStateOf(false) }
     var canRedo by remember { mutableStateOf(false) }
@@ -661,6 +683,9 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
     LaunchedEffect(themeMode) {
         prefs.edit().putInt("theme", themeMode.ordinal).apply()
     }
+    LaunchedEffect(fingerDraw) {
+        prefs.edit().putBoolean("finger_draw", fingerDraw).apply()
+    }
 
     // Reopen the last document on launch (if its URI is still readable).
     if (session == null && initialUri == null) {
@@ -789,135 +814,277 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
     fun onTouchEvent(event: MotionEvent): Boolean {
         val s = session ?: return false
         val v = viewer ?: return false
-        val x = event.x
-        val y = event.y
         val touchRadius = 22f * density
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+        val action = event.actionMasked
+
+        if (action == MotionEvent.ACTION_DOWN) {
             // A touch stops any fling and starts a fresh velocity sample.
             gesture.flingJob?.cancel()
             gesture.flingJob = null
             gesture.velocityTracker?.recycle()
             gesture.velocityTracker = VelocityTracker.obtain()
+            touch.ignoreUntilUp = false
         }
         gesture.velocityTracker?.addMovement(event)
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                var handled = false
-                val currentTool = runCatching { s.tool() }.getOrDefault("pen")
-                if (currentTool == "lasso" && !hand) {
-                    val handles = runCatching { s.selectionHandles() }.getOrNull()
-                    val inkPage = s.inkPage()
-                    if (handles != null && handles.size >= 6) {
-                        val pageRect = v.pageRect(inkPage)
-                        val zoomNow = v.zoom()
-                        if (pageRect != null) {
-                            fun handleScreen(px: Float, py: Float) =
-                                Offset(pageRect.x + px * zoomNow, pageRect.y + py * zoomNow)
-                            val scalePos = handleScreen(handles[0], handles[1])
-                            val centrePos = handleScreen(handles[2], handles[3])
-                            val rotatePos = handleScreen(handles[4], handles[5])
-                            val pos = Offset(x, y)
-                            val info = runCatching { s.page(inkPage) }.getOrNull()
-                            if (info != null && (pos - scalePos).getDistance() <= touchRadius) {
-                                s.beginScale()
-                                touch.mode = TouchMode.Scale
-                                touch.centreX = centrePos.x
-                                touch.centreY = centrePos.y
-                                touch.startDist = max(1f, (pos - centrePos).getDistance())
-                                touch.activePage = inkPage
-                                touch.pageW = info.widthPt
-                                touch.pageH = info.heightPt
-                                handled = true
-                            } else if (info != null && (pos - rotatePos).getDistance() <= touchRadius) {
-                                s.beginRotate()
-                                touch.mode = TouchMode.Rotate
-                                touch.centreX = centrePos.x
-                                touch.centreY = centrePos.y
-                                touch.startAngle = atan2(y - centrePos.y, x - centrePos.x)
-                                touch.activePage = inkPage
-                                touch.pageW = info.widthPt
-                                touch.pageH = info.heightPt
-                                handled = true
-                            }
-                        }
+
+        /** Ends a stroke / selection gesture and restores a temporary eraser. */
+        fun endPointerGesture(cancelled: Boolean) {
+            when (touch.mode) {
+                TouchMode.Draw -> {
+                    if (cancelled) {
+                        runCatching { s.cancel() }
+                    } else {
+                        runCatching { s.pointerUp() }
+                        runCatching { s.sync(System.currentTimeMillis().toULong()) }
                     }
+                    refreshInkAfterEdit(s)
                 }
-                if (!handled) {
-                    val hit = v.pageAt(x, y)
-                    if (hit != null && !hand) {
-                        val info = runCatching { s.page(hit.page) }.getOrNull()
-                        if (info != null) {
-                            s.setInkPage(hit.page)
-                            runCatching {
-                                s.pointerDown(
-                                    PointerEvent(hit.page, hit.x, hit.y, stylusPressure(event)),
-                                    info.widthPt,
-                                    info.heightPt,
-                                )
-                            }
-                            touch.mode = TouchMode.Draw
-                            touch.activePage = hit.page
+                TouchMode.Scale -> {
+                    if (cancelled) s.cancelScale() else s.endScale()
+                    refreshInkAfterEdit(s)
+                }
+                TouchMode.Rotate -> {
+                    if (cancelled) s.cancelRotate() else s.endRotate()
+                    refreshInkAfterEdit(s)
+                }
+                else -> {}
+            }
+            val restore = touch.restoreTool
+            if (restore != null) {
+                touch.restoreTool = null
+                selectTool(restore)
+            }
+            touch.mode = TouchMode.None
+            touch.lastDist = 0f
+            touch.stylusGesture = false
+        }
+
+        /**
+         * Starts a stylus (or opt-in finger) gesture at pointer `index`, or a
+         * pan when drawing is not allowed for this pointer / Hand is active.
+         */
+        fun startPointerGesture(event: MotionEvent, index: Int, allowDrawing: Boolean) {
+            val x = event.getX(index)
+            val y = event.getY(index)
+            val type = event.getToolType(index)
+            val stylus = isStylusTool(type)
+            if (!allowDrawing || hand) {
+                touch.mode = TouchMode.Pan
+                touch.lastX = x
+                touch.lastY = y
+                touch.stylusGesture = stylus
+                return
+            }
+            // The eraser end of a pen (or a held stylus side button) erases for
+            // this stroke, then the previous tool is restored.
+            if (stylus && stylusWantsEraser(event, index)) {
+                val current = runCatching { s.tool() }.getOrDefault("pen")
+                if (current != "eraser") {
+                    touch.restoreTool = current
+                    selectTool("eraser")
+                }
+            }
+            var handled = false
+            val currentTool = runCatching { s.tool() }.getOrDefault("pen")
+            if (currentTool == "lasso") {
+                val handles = runCatching { s.selectionHandles() }.getOrNull()
+                val inkPage = s.inkPage()
+                if (handles != null && handles.size >= 6) {
+                    val pageRect = v.pageRect(inkPage)
+                    val zoomNow = v.zoom()
+                    if (pageRect != null) {
+                        fun handleScreen(px: Float, py: Float) =
+                            Offset(pageRect.x + px * zoomNow, pageRect.y + py * zoomNow)
+                        val scalePos = handleScreen(handles[0], handles[1])
+                        val centrePos = handleScreen(handles[2], handles[3])
+                        val rotatePos = handleScreen(handles[4], handles[5])
+                        val pos = Offset(x, y)
+                        val info = runCatching { s.page(inkPage) }.getOrNull()
+                        if (info != null && (pos - scalePos).getDistance() <= touchRadius) {
+                            s.beginScale()
+                            touch.mode = TouchMode.Scale
+                            touch.stylusGesture = stylus
+                            touch.centreX = centrePos.x
+                            touch.centreY = centrePos.y
+                            touch.startDist = max(1f, (pos - centrePos).getDistance())
+                            touch.activePage = inkPage
                             touch.pageW = info.widthPt
                             touch.pageH = info.heightPt
+                            handled = true
+                        } else if (info != null && (pos - rotatePos).getDistance() <= touchRadius) {
+                            s.beginRotate()
+                            touch.mode = TouchMode.Rotate
+                            touch.stylusGesture = stylus
+                            touch.centreX = centrePos.x
+                            touch.centreY = centrePos.y
+                            touch.startAngle = atan2(y - centrePos.y, x - centrePos.x)
+                            touch.activePage = inkPage
+                            touch.pageW = info.widthPt
+                            touch.pageH = info.heightPt
+                            handled = true
                         }
-                    } else {
-                        touch.mode = TouchMode.Pan
-                        touch.lastX = x
-                        touch.lastY = y
                     }
                 }
             }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                when (touch.mode) {
-                    TouchMode.Draw -> runCatching { s.cancel() }
-                    TouchMode.Scale -> s.cancelScale()
-                    TouchMode.Rotate -> s.cancelRotate()
-                    else -> {}
-                }
-                touch.mode = TouchMode.Pinch
-                touch.lastDist = 0f
-                touch.lastMidX = x
-                touch.lastMidY = y
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount >= 2 && touch.mode == TouchMode.Pinch) {
-                    val x0 = event.getX(0)
-                    val y0 = event.getY(0)
-                    val x1 = event.getX(1)
-                    val y1 = event.getY(1)
-                    val dist = hypot(x1 - x0, y1 - y0)
-                    val midX = (x0 + x1) / 2f
-                    val midY = (y0 + y1) / 2f
-                    if (touch.lastDist > 0f) {
-                        val factor = (dist / touch.lastDist).coerceIn(0.5f, 2f)
-                        v.zoomByAt(factor, midX, midY)
-                        v.panXBy(midX - touch.lastMidX)
-                        v.scrollByPx(-(midY - touch.lastMidY))
-                    }
-                    touch.lastDist = dist
-                    touch.lastMidX = midX
-                    touch.lastMidY = midY
-                } else if (touch.mode == TouchMode.Draw) {
-                    val mapped = v.screenToPage(touch.activePage, x, y)
-                    if (mapped != null) {
+            if (!handled) {
+                val hit = v.pageAt(x, y)
+                if (hit != null) {
+                    val info = runCatching { s.page(hit.page) }.getOrNull()
+                    if (info != null) {
+                        s.setInkPage(hit.page)
+                        val pressure = if (stylus) {
+                            event.getPressure(index).takeIf { it in 0.01f..1f }
+                        } else {
+                            null
+                        }
                         runCatching {
-                            s.pointerMove(
-                                PointerEvent(touch.activePage, mapped.x, mapped.y, stylusPressure(event)),
-                                touch.pageW,
-                                touch.pageH,
+                            s.pointerDown(
+                                PointerEvent(hit.page, hit.x, hit.y, pressure),
+                                info.widthPt,
+                                info.heightPt,
                             )
                         }
+                        touch.mode = TouchMode.Draw
+                        touch.stylusGesture = stylus
+                        touch.activePage = hit.page
+                        touch.pageW = info.widthPt
+                        touch.pageH = info.heightPt
                     }
-                    // The eraser removes strokes during the drag: refresh the
-                    // vector cache (throttled) so the erase is visible live.
-                    if (tool == "eraser") {
-                        val now = System.currentTimeMillis()
-                        if (now - touch.lastInkRefreshAt > 60) {
-                            touch.lastInkRefreshAt = now
-                            refreshInkAfterEdit(s)
+                } else {
+                    touch.mode = TouchMode.Pan
+                    touch.lastX = x
+                    touch.lastY = y
+                    touch.stylusGesture = stylus
+                }
+            }
+        }
+
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                val stylus = isStylusTool(event.getToolType(0))
+                // Strokes only with a stylus by default; a finger pans/scrolls.
+                val allowDrawing = stylus || (fingerDraw && !stylus)
+                startPointerGesture(event, 0, allowDrawing)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val stylusIdx = stylusPointerIndex(event)
+                val stylusMode = touch.mode == TouchMode.Draw ||
+                    touch.mode == TouchMode.Scale ||
+                    touch.mode == TouchMode.Rotate
+                if (stylusMode && touch.stylusGesture) {
+                    // Palm/finger touched while the stylus is drawing: ignore.
+                } else if (stylusIdx != null) {
+                    // Stylus touched while fingers were panning/pinching: stop
+                    // the finger gesture and start the stylus gesture.
+                    if (touch.mode == TouchMode.Draw) runCatching { s.cancel() }
+                    if (touch.mode == TouchMode.Scale) s.cancelScale()
+                    if (touch.mode == TouchMode.Rotate) s.cancelRotate()
+                    touch.mode = TouchMode.None
+                    startPointerGesture(event, stylusIdx, allowDrawing = true)
+                } else {
+                    // Second finger: pinch zoom / pan.
+                    if (touch.mode == TouchMode.Draw && !touch.stylusGesture) {
+                        runCatching { s.cancel() }
+                    }
+                    if (touch.mode == TouchMode.Scale && !touch.stylusGesture) s.cancelScale()
+                    if (touch.mode == TouchMode.Rotate && !touch.stylusGesture) s.cancelRotate()
+                    touch.mode = TouchMode.Pinch
+                    touch.stylusGesture = false
+                    touch.lastDist = 0f
+                    touch.lastMidX = event.x
+                    touch.lastMidY = event.y
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (touch.ignoreUntilUp) {
+                    // Resting palm after a stylus stroke: wait for all pointers up.
+                } else if (touch.mode == TouchMode.Draw ||
+                    touch.mode == TouchMode.Scale ||
+                    touch.mode == TouchMode.Rotate
+                ) {
+                    val index = if (touch.stylusGesture) {
+                        stylusPointerIndex(event) ?: 0
+                    } else {
+                        0
+                    }
+                    val x = event.getX(index)
+                    val y = event.getY(index)
+                    when (touch.mode) {
+                        TouchMode.Draw -> {
+                            val mapped = v.screenToPage(touch.activePage, x, y)
+                            if (mapped != null) {
+                                val pressure = if (touch.stylusGesture) {
+                                    event.getPressure(index).takeIf { it in 0.01f..1f }
+                                } else {
+                                    null
+                                }
+                                runCatching {
+                                    s.pointerMove(
+                                        PointerEvent(touch.activePage, mapped.x, mapped.y, pressure),
+                                        touch.pageW,
+                                        touch.pageH,
+                                    )
+                                }
+                            }
+                            // The eraser removes strokes during the drag: refresh
+                            // the vector cache (throttled) so erasing is visible live.
+                            if (tool == "eraser") {
+                                val now = System.currentTimeMillis()
+                                if (now - touch.lastInkRefreshAt > 60) {
+                                    touch.lastInkRefreshAt = now
+                                    refreshInkAfterEdit(s)
+                                }
+                            }
                         }
+                        TouchMode.Scale -> {
+                            val dist = hypot(x - touch.centreX, y - touch.centreY)
+                            runCatching {
+                                s.scaleGesture(max(0.01f, dist / touch.startDist), touch.pageW, touch.pageH)
+                            }
+                        }
+                        TouchMode.Rotate -> {
+                            val angle = atan2(y - touch.centreY, x - touch.centreX) - touch.startAngle
+                            runCatching { s.rotateGesture(angle, touch.pageW, touch.pageH) }
+                        }
+                        else -> {}
+                    }
+                } else if (touch.mode == TouchMode.Pinch) {
+                    // Pick two finger pointers (skip any stylus pointer).
+                    val indices = (0 until event.pointerCount)
+                        .filter { !isStylusTool(event.getToolType(it)) }
+                    if (indices.size >= 2) {
+                        val i0 = indices[0]
+                        val i1 = indices[1]
+                        val x0 = event.getX(i0)
+                        val y0 = event.getY(i0)
+                        val x1 = event.getX(i1)
+                        val y1 = event.getY(i1)
+                        val dist = hypot(x1 - x0, y1 - y0)
+                        val midX = (x0 + x1) / 2f
+                        val midY = (y0 + y1) / 2f
+                        if (touch.lastDist > 0f) {
+                            val factor = (dist / touch.lastDist).coerceIn(0.5f, 2f)
+                            v.zoomByAt(factor, midX, midY)
+                            v.panXBy(midX - touch.lastMidX)
+                            v.scrollByPx(-(midY - touch.lastMidY))
+                        }
+                        touch.lastDist = dist
+                        touch.lastMidX = midX
+                        touch.lastMidY = midY
                     }
                 } else if (touch.mode == TouchMode.Pan) {
+                    val x = if (touch.stylusGesture) {
+                        val index = stylusPointerIndex(event) ?: 0
+                        event.getX(index)
+                    } else {
+                        event.getX(0)
+                    }
+                    val y = if (touch.stylusGesture) {
+                        val index = stylusPointerIndex(event) ?: 0
+                        event.getY(index)
+                    } else {
+                        event.getY(0)
+                    }
                     v.scrollByPx(-(y - touch.lastY))
                     v.panXBy(x - touch.lastX)
                     touch.lastX = x
@@ -927,60 +1094,62 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                         touch.lastRenderAt = now
                         scheduleRender(s, v)
                     }
-                } else if (touch.mode == TouchMode.Scale) {
-                    val dist = hypot(x - touch.centreX, y - touch.centreY)
-                    runCatching {
-                        s.scaleGesture(max(0.01f, dist / touch.startDist), touch.pageW, touch.pageH)
-                    }
-                } else if (touch.mode == TouchMode.Rotate) {
-                    val angle = atan2(y - touch.centreY, x - touch.centreX) - touch.startAngle
-                    runCatching { s.rotateGesture(angle, touch.pageW, touch.pageH) }
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (touch.mode == TouchMode.Pinch) {
-                    val remaining = if (event.actionIndex == 0) 1 else 0
-                    touch.mode = TouchMode.Pan
-                    touch.lastX = event.getX(remaining)
-                    touch.lastY = event.getY(remaining)
-                    touch.lastDist = 0f
+                val liftedIsStylus = isStylusTool(event.getToolType(event.actionIndex))
+                val stylusMode = touch.mode == TouchMode.Draw ||
+                    touch.mode == TouchMode.Scale ||
+                    touch.mode == TouchMode.Rotate
+                if (stylusMode && touch.stylusGesture && liftedIsStylus) {
+                    // Pen lifted while the palm/fingers are still on the glass:
+                    // finish the stroke and wait until every pointer is up.
+                    endPointerGesture(cancelled = false)
+                    touch.ignoreUntilUp = event.pointerCount > 1
+                } else if (touch.mode == TouchMode.Pinch) {
+                    val remaining = event.pointerCount - 1
+                    if (remaining >= 2) {
+                        touch.lastDist = 0f
+                    } else {
+                        val index = if (event.actionIndex == 0) 1 else 0
+                        touch.mode = TouchMode.Pan
+                        touch.stylusGesture = false
+                        touch.lastX = event.getX(index)
+                        touch.lastY = event.getY(index)
+                        touch.lastDist = 0f
+                    }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val cancelled = action == MotionEvent.ACTION_CANCEL
                 val endingMode = touch.mode
-                when (touch.mode) {
-                    TouchMode.Draw -> {
-                        runCatching { s.pointerUp() }
-                        runCatching { s.sync(System.currentTimeMillis().toULong()) }
-                        refreshInkAfterEdit(s)
-                    }
-                    TouchMode.Scale -> {
-                        s.endScale()
-                        refreshInkAfterEdit(s)
-                    }
-                    TouchMode.Rotate -> {
-                        s.endRotate()
-                        refreshInkAfterEdit(s)
-                    }
-                    else -> {}
-                }
-                touch.mode = TouchMode.None
-                touch.lastDist = 0f
-                if (endingMode == TouchMode.Pan && event.actionMasked == MotionEvent.ACTION_UP) {
-                    val tracker = gesture.velocityTracker
-                    if (tracker != null) {
-                        tracker.computeCurrentVelocity(1000)
-                        val vy = tracker.yVelocity
-                        val vx = tracker.xVelocity
-                        if (abs(vy) > 150f || abs(vx) > 150f) {
-                            startFling(vy, vx)
+                if (touch.ignoreUntilUp) {
+                    touch.ignoreUntilUp = false
+                    touch.mode = TouchMode.None
+                } else if (endingMode == TouchMode.Draw ||
+                    endingMode == TouchMode.Scale ||
+                    endingMode == TouchMode.Rotate
+                ) {
+                    endPointerGesture(cancelled)
+                } else {
+                    touch.mode = TouchMode.None
+                    touch.lastDist = 0f
+                    if (endingMode == TouchMode.Pan && !cancelled) {
+                        val tracker = gesture.velocityTracker
+                        if (tracker != null) {
+                            tracker.computeCurrentVelocity(1000)
+                            val vy = tracker.yVelocity
+                            val vx = tracker.xVelocity
+                            if (abs(vy) > 150f || abs(vx) > 150f) {
+                                startFling(vy, vx)
+                            }
                         }
                     }
                 }
                 gesture.velocityTracker?.recycle()
                 gesture.velocityTracker = null
                 val z = v.zoom()
-                if (z != zoom) zoom = v.zoom()
+                if (z != zoom) zoom = z
                 scheduleRender(s, v)
             }
         }
@@ -1295,6 +1464,8 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                         eraserMode = it
                         runCatching { s.setEraserMode(it) }
                     },
+                    fingerDraw = fingerDraw,
+                    onFingerDraw = { fingerDraw = it },
                     palette = palette,
                     onNewNotebook = { template ->
                         showSettings = false
@@ -1662,6 +1833,8 @@ private fun SettingsOverlay(
     onMode: (ThemeMode) -> Unit,
     eraserMode: String,
     onEraserMode: (String) -> Unit,
+    fingerDraw: Boolean,
+    onFingerDraw: (Boolean) -> Unit,
     palette: Palette,
     onNewNotebook: (String) -> Unit,
     onClose: () -> Unit,
@@ -1705,6 +1878,13 @@ private fun SettingsOverlay(
                 TextButtonPill("Split", eraserMode == "split", palette) {
                     onEraserMode("split")
                 }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text("Input", color = palette.textWeak, fontSize = 12.sp)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButtonPill("Stylus only", !fingerDraw, palette) { onFingerDraw(false) }
+                TextButtonPill("Finger drawing", fingerDraw, palette) { onFingerDraw(true) }
             }
             Spacer(Modifier.height(12.dp))
             Text("New notebook", color = palette.textWeak, fontSize = 12.sp)

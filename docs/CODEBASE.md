@@ -607,12 +607,20 @@ page indicator + fit/± zoom), `MainActivity`
   ±2 are prefetched only once every visible page is at the bucket (the finishing render calls
   `scheduleRender` to kick the next step), thumbnail renders share the same semaphore, stale
   renders of pages that scrolled away are cancelled, and at most 7 bitmaps are kept.
-- Touch: one finger draws/erases/selects with the active tool (stylus/eraser `MotionEvent` pressure
-  forwarded, fingers = no pressure); **Hand** mode (or touching outside a page) pans/scrolls and a
-  `VelocityTracker`-driven decelerating fling continues fast drags (cancelled by the next touch);
-  two fingers pinch-zoom anchored at the midpoint and pan; lasso selection has scale (bottom-right)
-  and rotate (top) handles. Every interaction bumps a `tick` state read in the Canvas draw block,
-  so the canvas redraws (earlier the Viewer changes never invalidated the Compose draw).
+- Input: strokes are written with an active **stylus only** by default
+  (`MotionEvent.getToolType` = `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER`; pressure from
+  `getPressure(index)` forwarded, fingers have no pressure). The eraser end or a held stylus side
+  button (`buttonState & BUTTON_STYLUS_PRIMARY|SECONDARY`) switches to the eraser for that stroke
+  and restores the previous tool on lift. Fingers never draw: a finger drag pans/scrolls (with a
+  `VelocityTracker`-driven decelerating fling, cancelled by the next touch) and two fingers
+  pinch-zoom anchored at the midpoint and pan. While a stylus gesture is active, finger/palm
+  pointers are ignored (including a pen-up that arrives as `ACTION_POINTER_UP` with a resting palm
+  still down — the stroke ends and the remaining pointers are ignored until all are lifted); a
+  stylus touch during a finger pan switches to drawing. **Hand** makes the stylus pan. Settings →
+  Input has an opt-in "Finger drawing" fallback (`SharedPreferences` `finger_draw`, default off;
+  off = "Stylus only"). Lasso selection has scale (bottom-right) and rotate (top) handles. Every
+  interaction bumps a `tick` state read in the Canvas draw block, so the canvas redraws (earlier
+  the Viewer changes never invalidated the Compose draw).
 - Persistence: SAF picker with persistable write permission; the picked URI is remembered
   (`SharedPreferences` `last_uri`) and reopened on launch, the theme is persisted (`theme`); manual
   Save writes back to the URI (or `CreateDocument` save-as for documents without a writable URI);

@@ -45,10 +45,17 @@ push to `main` and attaches the APK to the `v0.1.0` release
   never re-rasterize the page. A newly visible page renders a fast 72-dpi
   first pass then the screen resolution; neighbours ±2 are prefetched (2
   parallel renders), stale renders of pages that scrolled away are cancelled.
-- Touch: one finger draws with the active tool (stylus/eraser pressure is
-  forwarded; finger touch has no pressure); dragging with **Hand** active or
-  outside a page scrolls; two fingers pinch-zoom/pan (anchored at the
-  midpoint); the lasso selection has scale (bottom-right) and rotate (top)
+- Input: strokes are written **with a stylus** by default (`TOOL_TYPE_STYLUS`
+  / `TOOL_TYPE_ERASER`): pressure is forwarded (fingers have no pressure), the
+  pen's eraser end or a held stylus side button (`BUTTON_STYLUS_PRIMARY` /
+  `SECONDARY`) erases for that stroke and restores the previous tool, and
+  fingers never draw — a finger drag scrolls/pans and two fingers pinch-zoom
+  (anchored at the midpoint). Finger pointers are ignored while a stylus
+  stroke is in progress (a resting palm does not pan or lift the stroke); a
+  stylus touch during a finger pan switches to drawing. **Hand** makes the
+  stylus pan instead of drawing. Settings → Input has an opt-in
+  "Finger drawing" fallback for tablets/phones without an active pen (off by
+  default). The lasso selection has scale (bottom-right) and rotate (top)
   handles.
 - Persistence: the picked SAF URI and the theme are remembered
   (`SharedPreferences`) and restored on launch; Save writes back to the URI
