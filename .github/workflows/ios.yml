@@ -1,9 +1,9 @@
 name: iOS IPA
 
+# PAUSED: iOS builds are disabled until further notice (no automatic runs on
+# push/PR). Re-enable by restoring the push/pull_request triggers, or run it
+# manually from the Actions tab (workflow_dispatch).
 on:
-  push:
-    branches: [main, master]
-  pull_request:
   workflow_dispatch:
 
 permissions:
