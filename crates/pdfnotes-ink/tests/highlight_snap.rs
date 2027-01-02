@@ -226,6 +226,51 @@ fn snapping_uses_the_highlighter_width_tolerance() {
 }
 
 #[test]
+fn tightly_spaced_lines_highlight_only_the_line_the_stroke_follows() {
+    // 10 pt tall lines only 2 pt apart (12 pt pitch), like dense prose: the
+    // stroke runs along the first line and must not also highlight the next.
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_tool(Tool::Highlighter);
+    canvas.set_text_lines(vec![
+        TextLine::new(72.0, 100.0, 300.0, 110.0),
+        TextLine::new(72.0, 112.0, 300.0, 122.0),
+        TextLine::new(72.0, 124.0, 300.0, 134.0),
+    ]);
+    drag(
+        &mut canvas,
+        &[(100.0, 105.0), (180.0, 104.0), (250.0, 106.0)],
+    );
+
+    assert_eq!(canvas.strokes().len(), 1, "{:?}", canvas.strokes());
+    assert_close(canvas.strokes()[0].points[0].y, 105.0, "first line");
+}
+
+#[test]
+fn a_slightly_wobbly_stroke_stays_on_its_own_line() {
+    // A stroke that drifts into the gap between two tightly spaced lines still
+    // only snaps to the line it is nearest to; a stray sample near the other
+    // line must not create a second highlight.
+    let mut canvas = InkCanvas::new(0);
+    canvas.set_tool(Tool::Highlighter);
+    canvas.set_text_lines(vec![
+        TextLine::new(72.0, 100.0, 300.0, 110.0),
+        TextLine::new(72.0, 112.0, 300.0, 122.0),
+    ]);
+    drag(
+        &mut canvas,
+        &[
+            (100.0, 106.0),
+            (160.0, 108.0),
+            (220.0, 110.5),
+            (280.0, 107.0),
+        ],
+    );
+
+    assert_eq!(canvas.strokes().len(), 1, "{:?}", canvas.strokes());
+    assert_close(canvas.strokes()[0].points[0].y, 105.0, "first line");
+}
+
+#[test]
 fn set_page_clears_the_text_lines() {
     let mut canvas = highlighter_canvas();
     canvas.set_page(1);

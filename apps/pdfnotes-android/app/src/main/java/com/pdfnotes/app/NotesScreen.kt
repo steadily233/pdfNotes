@@ -173,7 +173,7 @@ private const val THUMB_DPI = 48f
 /** Resolution step (dpi) for page rasters; avoids re-rendering while zooming. */
 private fun dpiBucket(zoom: Float): Int {
     val raw = zoom * 72f
-    return ((raw / 8f).roundToInt() * 8).coerceIn(64, 320)
+    return ((raw / 8f).roundToInt() * 8).coerceIn(24, 320)
 }
 
 /** Pen width (pt) for the stabilizer shape preview (same base as the core). */
@@ -183,7 +183,7 @@ private fun penWidthPt(sizeName: String): Float {
         "large" -> 1.8f
         else -> 1.0f
     }
-    return 2.2f * scale
+    return 1.9f * scale
 }
 
 private fun writeToUri(activity: ComponentActivity, uri: Uri, bytes: ByteArray): Boolean = runCatching {
@@ -1063,10 +1063,14 @@ fun NotesScreen(activity: ComponentActivity, initialUri: Uri?) {
                         val midX = (x0 + x1) / 2f
                         val midY = (y0 + y1) / 2f
                         if (touch.lastDist > 0f) {
-                            val factor = (dist / touch.lastDist).coerceIn(0.5f, 2f)
-                            v.zoomByAt(factor, midX, midY)
+                            // Pan first (content follows the fingers), then zoom
+                            // anchored at the new midpoint. Zooming before the
+                            // pan double-moves the content and makes the page
+                            // wobble/jitter during a pinch.
                             v.panXBy(midX - touch.lastMidX)
                             v.scrollByPx(-(midY - touch.lastMidY))
+                            val factor = (dist / touch.lastDist).coerceIn(0.5f, 2f)
+                            v.zoomByAt(factor, midX, midY)
                         }
                         touch.lastDist = dist
                         touch.lastMidX = midX

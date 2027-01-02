@@ -205,7 +205,7 @@ fn appearance_stream_is_a_form_xobject_covering_the_ink() {
     // The form box starts at the origin and covers the ink extent:
     // 100..200 x 120..160 pt (a 100 x 40 box), padded by half the stroke width
     // plus one point of safety on every side.
-    let pad = 2.2 / 2.0 + 1.0;
+    let pad = pdfnotes_ink::StrokeStyle::PEN_WIDTH_PT / 2.0 + 1.0;
     assert_close(bbox[0].as_float().unwrap(), 0.0);
     assert_close(bbox[1].as_float().unwrap(), 0.0);
     assert_close(bbox[2].as_float().unwrap(), 100.0 + 2.0 * pad);

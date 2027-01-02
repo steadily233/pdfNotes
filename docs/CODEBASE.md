@@ -266,11 +266,11 @@ the new notebook PDF atomically to `path` and opens it clean). Re-exports `PageT
   distance_to_polyline, point_in_polygon (even-odd), segments_intersect}`.
 - `Stroke { id: StrokeId, page, style: StrokeStyle, points, pressures, sharp }` (`bounds() -> Option<(min_x,min_y,max_x,max_y)>`; `StrokeId::new(u64)` public);
   `StrokeStyle::{PEN, HIGHLIGHTER}` (= medium), `StrokeStyle::pen(size)`, `StrokeStyle::highlighter(size)`,
-  `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=2.2`,
-  `HIGHLIGHTER_WIDTH_PT=12.0`). `StrokeKind`.
+  `StrokeSize::{Small, Medium, Large}` with `scale()` 0.6 / 1.0 / 1.8 (`StrokeStyle::PEN_WIDTH_PT=1.9`,
+  `HIGHLIGHTER_WIDTH_PT=10.5`). `StrokeKind`.
 - `Tool { Pen, Highlighter, Eraser, Lasso, Shape, FixedPen }`; `Tool::stroke_style(size)`, `Tool::stroke_kind()`
   (`FixedPen` — the "fineliner"/focused mode — draws a `StrokeKind::FixedPen` stroke with
-  `StrokeStyle::fixed_pen(size)` (base width `FIXED_PEN_WIDTH_PT` 1.9 pt): constant width from start
+  `StrokeStyle::fixed_pen(size)` (base width `FIXED_PEN_WIDTH_PT` 1.6 pt): constant width from start
   to end, no taper, no pressure modulation (pressures are not stored), round caps; good for tidy
   notes). Shortcut `F`.
   (`Shape` draws with the pen style/colour at the current size).
@@ -350,14 +350,18 @@ one undo step per erase gesture).
   text, it is replaced by one straight highlight per touched text line — two points at the line's
   vertical centre (`TextLine::center_y`), spanning the line's text extent plus
   `HIGHLIGHT_LINE_PAD_PT` (2 pt) on each side, `sharp = true` (butt caps) and no pressures
-  (`pressures` cleared). A line counts as touched when a sample of the stroke (sampled every 1.5 pt
-  along the polyline) lies within the line box expanded vertically by half the line height plus
-  half the highlighter width, and horizontally by 0.75x the line height (min 6 pt). Several touched
-  lines yield several strokes (top to bottom; one undo step for the whole gesture, fresh ids).
-  Strokes that touch no text line stay free, pen strokes are never snapped. `set_page` clears the
-  text lines. This is a **line-box snapping heuristic** (it follows the line when the stroke is
-  near enough), not semantic text editing — the highlight is a normal highlighter stroke in the
-  PDF. Live preview while dragging shows the raw stroke; snapping happens on release.
+  (`pressures` cleared). The stroke is sampled every 1.5 pt along the polyline; every sample is
+  assigned to exactly one — the **nearest** — text line (vertical distance to the line box,
+  tie-broken horizontally; candidate lines must cover the sample's x within `0.75 * line height`
+  (min 6 pt) and be within `0.75 * line height + 4 pt` vertically). A line counts as touched when
+  at least 2 samples are assigned to it (1 for very short strokes), so a stroke along one line
+  highlights only that line even with tight line spacing, while a stroke wandering across lines
+  highlights each line it passes. Several touched lines yield several strokes (top to bottom; one
+  undo step for the whole gesture, fresh ids). Strokes that touch no text line stay free, pen
+  strokes are never snapped. `set_page` clears the text lines. This is a **line-box snapping
+  heuristic** (it follows the line when the stroke is near enough), not semantic text editing —
+  the highlight is a normal highlighter stroke in the PDF. The live preview while dragging shows the
+  snapped result for the touched lines; the same snapping runs on release.
 - Drawing pipeline: raw samples are clamped, run through the `Stabilizer` (default 0.35, adaptive
   catch-up above 14 pt), kept if >= `MIN_POINT_DISTANCE_PT` from the last sample; on `pointer_up`
   the last raw pointer position is appended (stroke ends at the pen). The centerline is stored

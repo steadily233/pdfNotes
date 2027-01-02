@@ -93,11 +93,11 @@ pub struct StrokeStyle {
 
 impl StrokeStyle {
     /// Base (medium) pen width in PDF points.
-    pub const PEN_WIDTH_PT: f32 = 2.2;
+    pub const PEN_WIDTH_PT: f32 = 1.9;
     /// Base (medium) highlighter width in PDF points.
-    pub const HIGHLIGHTER_WIDTH_PT: f32 = 12.0;
+    pub const HIGHLIGHTER_WIDTH_PT: f32 = 10.5;
 
-    /// Medium pen: near-black, 2.2 pt.
+    /// Medium pen: near-black, 1.9 pt.
     pub const PEN: Self = Self {
         kind: StrokeKind::Pen,
         color: Rgba8::new(26, 26, 26, 255),
@@ -128,7 +128,7 @@ impl StrokeStyle {
     }
 
     /// Base width of the constant-width fineliner in PDF points.
-    pub const FIXED_PEN_WIDTH_PT: f32 = 1.9;
+    pub const FIXED_PEN_WIDTH_PT: f32 = 1.6;
 
     /// Constant-width fineliner style for the given size preset.
     pub fn fixed_pen(size: StrokeSize) -> Self {

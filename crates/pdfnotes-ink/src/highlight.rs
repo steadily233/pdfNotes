@@ -26,6 +26,14 @@ pub const HIGHLIGHT_LINE_PAD_PT: f32 = 2.0;
 const SAMPLE_STEP_PT: f32 = 1.5;
 /// Minimum horizontal tolerance (PDF points) around a line's x extent.
 const MIN_X_TOLERANCE_PT: f32 = 6.0;
+/// Vertical reach beyond a line's own box (PDF points) from which a sample
+/// still counts as "near" the line; samples closer to a neighbouring line go
+/// to that neighbour.
+const EDGE_REACH_PT: f32 = 4.0;
+/// Minimum number of assigned samples before a line counts as touched (for
+/// strokes with enough samples): a single wobbly sample near an adjacent line
+/// must not create a whole extra highlight.
+const MIN_HIT_SAMPLES: usize = 2;
 
 /// Returns the snapped highlighter strokes for `stroke` against `lines`, or an
 /// empty vector when the stroke does not hit any text line (or is not a
@@ -39,36 +47,76 @@ const MIN_X_TOLERANCE_PT: f32 = 6.0;
 /// constant-width). The returned strokes keep `stroke`'s id, page and style;
 /// the canvas assigns fresh ids to all but the first.
 ///
-/// A line is touched when one of the stroke's samples lies within the line's
-/// box expanded by the line's half height plus half the highlighter width
-/// vertically and by three quarters of the line height horizontally (at least
-/// [`MIN_X_TOLERANCE_PT`]), so starting slightly beside or above the line
-/// still snaps. Result order: top line first, then left to right.
+/// Each sample of the stroke is assigned to the **single nearest** text line
+/// (box distance, i.e. vertical distance to the line's box, tie-broken
+/// horizontally). A line is snapped when enough samples are assigned to it —
+/// so a stroke drawn along one line highlights only that line even with tight
+/// line spacing, while a stroke wandering diagonally across two lines
+/// highlights both. Result order: top line first, then left to right.
 pub fn snap_highlighter_to_lines(stroke: &Stroke, lines: &[TextLine]) -> Vec<Stroke> {
     if stroke.style.kind != StrokeKind::Highlighter || stroke.points.is_empty() || lines.is_empty()
     {
         return Vec::new();
     }
     let samples = sample_polyline(&stroke.points, SAMPLE_STEP_PT);
-    let half_width = stroke.style.width_pt * 0.5;
 
-    let mut hit_lines: Vec<TextLine> = Vec::new();
-    for line in lines {
-        if line.width() <= 0.0 || line.height() <= 0.0 {
-            continue;
+    // For every sample, find the nearest line it is close enough to belong to.
+    let mut counts = vec![0usize; lines.len()];
+    for point in &samples {
+        let mut best: Option<(usize, f32, f32)> = None; // (line, vertical gap, horizontal gap)
+        for (index, line) in lines.iter().enumerate() {
+            if line.width() <= 0.0 || line.height() <= 0.0 {
+                continue;
+            }
+            let x_tolerance = (line.height() * 0.75).max(MIN_X_TOLERANCE_PT);
+            let dx = if point.x < line.x0 {
+                line.x0 - point.x
+            } else if point.x > line.x1 {
+                point.x - line.x1
+            } else {
+                0.0
+            };
+            if dx > x_tolerance {
+                continue;
+            }
+            let dy = if point.y < line.y0 {
+                line.y0 - point.y
+            } else if point.y > line.y1 {
+                point.y - line.y1
+            } else {
+                0.0
+            };
+            if dy > line.height() * 0.75 + EDGE_REACH_PT {
+                continue;
+            }
+            let closer = match best {
+                None => true,
+                Some((_, best_dy, best_dx)) => {
+                    dy < best_dy - 0.01 || ((dy - best_dy).abs() <= 0.01 && dx < best_dx)
+                }
+            };
+            if closer {
+                best = Some((index, dy, dx));
+            }
         }
-        let y_tolerance = line.height() * 0.5 + half_width;
-        let x_tolerance = (line.height() * 0.75).max(MIN_X_TOLERANCE_PT);
-        let touched = samples.iter().any(|point| {
-            point.x >= line.x0 - x_tolerance
-                && point.x <= line.x1 + x_tolerance
-                && point.y >= line.y0 - y_tolerance
-                && point.y <= line.y1 + y_tolerance
-        });
-        if touched {
-            hit_lines.push(*line);
+        if let Some((index, _, _)) = best {
+            counts[index] += 1;
         }
     }
+
+    let minimum = if samples.len() >= MIN_HIT_SAMPLES * 2 {
+        MIN_HIT_SAMPLES
+    } else {
+        1
+    };
+    let mut hit_lines: Vec<TextLine> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| {
+            line.width() > 0.0 && line.height() > 0.0 && counts[*index] >= minimum
+        })
+        .map(|(_, line)| *line)
+        .collect();
     if hit_lines.is_empty() {
         return Vec::new();
     }
